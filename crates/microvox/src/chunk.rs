@@ -4,9 +4,10 @@
 //! side (34³ bytes, packed four voxels per `u32`) so the mesh shader can test
 //! face visibility without looking outside its own chunk. Each chunk is also
 //! divided into 64 bricks of 8³ voxels, and the number of visible faces per
-//! brick is precomputed here. The task shader uses those counts to decide
-//! how many 64-face mesh workgroups each brick needs, so the CPU and GPU
-//! visibility rules must agree exactly.
+//! brick and face direction is precomputed here. The task shader adds up the
+//! directions that face the viewer to decide how many 64-face mesh
+//! workgroups each brick needs, so the CPU and GPU visibility rules must
+//! agree exactly.
 
 use bevy::prelude::*;
 
@@ -29,7 +30,8 @@ pub const PADDED_WORDS: usize = PADDED_VOXELS.div_ceil(4);
 /// Faces emitted by one mesh workgroup (256 vertices / 4).
 pub const FACES_PER_MESH_WORKGROUP: u32 = 64;
 
-const NEIGHBORS: [IVec3; 6] = [
+/// Face directions in the order the shaders use: -X, +X, -Y, +Y, -Z, +Z.
+pub const FACE_DIRECTIONS: [IVec3; 6] = [
     IVec3::NEG_X,
     IVec3::X,
     IVec3::NEG_Y,
@@ -45,8 +47,9 @@ pub struct ChunkData {
     pub local_origin: IVec3,
     /// Padded voxel data, four voxels per word, `PADDED_WORDS` long.
     pub words: Vec<u32>,
-    /// Visible faces per 8³ brick, indexed `bx + 4 * (by + 4 * bz)`.
-    pub brick_faces: [u32; BRICKS_PER_CHUNK],
+    /// Visible faces per 8³ brick (indexed `bx + 4 * (by + 4 * bz)`) and
+    /// per face direction (see [`FACE_DIRECTIONS`]).
+    pub brick_faces: [[u16; 6]; BRICKS_PER_CHUNK],
     /// Sum of `brick_faces`.
     pub face_count: u32,
 }
@@ -90,7 +93,7 @@ fn build_chunk(model: &VoxModel, local_origin: IVec3, bytes: &mut [u8]) -> Optio
 
     // Count visible faces per brick with the same rule the mesh shader uses:
     // a non-empty interior voxel emits a face toward every empty neighbor.
-    let mut brick_faces = [0u32; BRICKS_PER_CHUNK];
+    let mut brick_faces = [[0u16; 6]; BRICKS_PER_CHUNK];
     let mut face_count = 0u32;
     for z in 0..CHUNK_SIZE {
         for y in 0..CHUNK_SIZE {
@@ -99,17 +102,16 @@ fn build_chunk(model: &VoxModel, local_origin: IVec3, bytes: &mut [u8]) -> Optio
                 if bytes[padded_index(p)] == 0 {
                     continue;
                 }
-                let mut faces = 0u32;
-                for n in NEIGHBORS {
-                    let q = (p.as_ivec3() + n).as_uvec3();
+                let b = UVec3::new(x, y, z) / BRICK_SIZE;
+                let brick = &mut brick_faces
+                    [(b.x + BRICKS_PER_AXIS * (b.y + BRICKS_PER_AXIS * b.z)) as usize];
+                for (dir, n) in FACE_DIRECTIONS.iter().enumerate() {
+                    let q = (p.as_ivec3() + *n).as_uvec3();
                     if bytes[padded_index(q)] == 0 {
-                        faces += 1;
+                        brick[dir] += 1;
+                        face_count += 1;
                     }
                 }
-                let b = UVec3::new(x, y, z) / BRICK_SIZE;
-                brick_faces[(b.x + BRICKS_PER_AXIS * (b.y + BRICKS_PER_AXIS * b.z)) as usize] +=
-                    faces;
-                face_count += faces;
             }
         }
     }
@@ -145,8 +147,8 @@ mod tests {
         let chunks = chunk_model(&model);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].face_count, 6);
-        assert_eq!(chunks[0].brick_faces[0], 6);
-        assert!(chunks[0].brick_faces[1..].iter().all(|&f| f == 0));
+        assert_eq!(chunks[0].brick_faces[0], [1; 6]);
+        assert!(chunks[0].brick_faces[1..].iter().all(|f| *f == [0; 6]));
         // The voxel sits at padded (1, 1, 1) in the low byte of its word.
         let i = padded_index(UVec3::ONE);
         assert_eq!((chunks[0].words[i / 4] >> (8 * (i % 4))) & 0xff, 1);

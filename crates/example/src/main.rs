@@ -15,6 +15,10 @@
 //! sample such as `castle`, `room`, `cars`, or any path under `assets/`.
 //! `--voxel-size <meters>` sets the voxel size for that scene (default 0.1).
 //!
+//! `--no-occlusion` disables Bevy's occlusion culling (and the voxel brick
+//! culling built on it) and `--no-shadows` turns off shadow maps, both for
+//! benchmarking.
+//!
 //! Frame time and FPS are measured with Bevy's `FrameTimeDiagnosticsPlugin`.
 //! Windowed runs show them in the top-left overlay (with a frame time graph);
 //! headless runs can read them from the `microvox/status` remote method.
@@ -24,16 +28,18 @@ use std::time::Duration;
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::camera::Exposure;
 use bevy::camera_controller::free_camera::{FreeCamera, FreeCameraPlugin};
+use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::dev_tools::fps_overlay::{FpsOverlayConfig, FpsOverlayPlugin};
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::light::{
-    Atmosphere, AtmosphereEnvironmentMapLight, GlobalAmbientLight, SunDisk,
-    atmosphere::ScatteringMedium, light_consts::lux,
+    Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, GlobalAmbientLight,
+    SunDisk, atmosphere::ScatteringMedium, light_consts::lux,
 };
 use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
+use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
 use microvox::{
@@ -44,6 +50,13 @@ use microvox::{
 /// finds models no matter where it is launched from.
 const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets");
 
+/// Rendering options from the command line.
+#[derive(Resource, Clone, Copy, Debug)]
+struct Options {
+    occlusion_culling: bool,
+    shadows: bool,
+}
+
 /// What the example shows.
 #[derive(Resource, Clone, Debug)]
 enum Scene {
@@ -53,9 +66,13 @@ enum Scene {
     Vox { path: String, voxel_size: f32 },
 }
 
-fn parse_args() -> (bool, Scene) {
+fn parse_args() -> (bool, Scene, Options) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let headless = args.iter().any(|a| a == "--headless");
+    let options = Options {
+        occlusion_culling: !args.iter().any(|a| a == "--no-occlusion"),
+        shadows: !args.iter().any(|a| a == "--no-shadows"),
+    };
     let value = |flag: &str| {
         args.iter()
             .position(|a| a == flag)
@@ -78,11 +95,11 @@ fn parse_args() -> (bool, Scene) {
             Scene::Vox { path, voxel_size }
         }
     };
-    (headless, scene)
+    (headless, scene, options)
 }
 
 fn main() {
-    let (headless, scene) = parse_args();
+    let (headless, scene, options) = parse_args();
     let asset_plugin = AssetPlugin {
         file_path: ASSET_DIR.into(),
         ..default()
@@ -99,7 +116,8 @@ fn main() {
                     ..default()
                 })
                 .disable::<WinitPlugin>(),
-            ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(1.0 / 60.0)),
+            // Unthrottled, so headless frame times measure the renderer.
+            ScheduleRunnerPlugin::run_loop(Duration::ZERO),
             OffscreenPlugin::default(),
         ));
     } else {
@@ -124,6 +142,7 @@ fn main() {
     // The atmosphere's environment map provides ambient light instead.
     .insert_resource(GlobalAmbientLight::NONE)
     .insert_resource(scene)
+    .insert_resource(options)
     .add_systems(Startup, setup)
     .run();
 }
@@ -140,6 +159,7 @@ const MODELS: &[(&str, f32, f32)] = &[
     ("models/vox/monument/monu1.vox", 38.0, 0.1),
 ];
 
+#[allow(clippy::too_many_arguments)]
 fn setup(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
@@ -148,6 +168,7 @@ fn setup(
     mut scattering_mediums: ResMut<Assets<ScatteringMedium>>,
     offscreen: Option<Res<OffscreenTarget>>,
     scene: Res<Scene>,
+    options: Res<Options>,
 ) {
     match &*scene {
         Scene::ModelRow => {
@@ -187,15 +208,27 @@ fn setup(
     commands.spawn(Atmosphere::earth(
         scattering_mediums.add(ScatteringMedium::earth(256, 256)),
     ));
-    commands.spawn((
+    let mut sun = commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
-            shadow_maps_enabled: true,
+            shadow_maps_enabled: options.shadows,
             ..default()
         },
+        // Three cascades out to 150 m: enough for these scenes, and every
+        // cascade re-renders all voxels in its frustum.
+        CascadeShadowConfigBuilder {
+            num_cascades: 3,
+            maximum_distance: 150.0,
+            ..default()
+        }
+        .build(),
         SunDisk::EARTH,
         Transform::from_xyz(1.0, 0.55, 0.45).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+    if options.occlusion_culling {
+        // Also occlusion-cull the shadow cascades (meshes and voxel bricks).
+        sun.insert(OcclusionCulling);
+    }
 
     let mut camera = commands.spawn((
         Camera3d::default(),
@@ -209,6 +242,11 @@ fn setup(
         Bloom::NATURAL,
         Transform::from_xyz(-6.0, 7.0, 22.0).looking_at(Vec3::new(20.0, 3.0, 2.0), Vec3::Y),
     ));
+    if options.occlusion_culling {
+        // Occlusion culling needs the depth prepass; voxel bricks are culled
+        // against the depth pyramid Bevy builds for it.
+        camera.insert((DepthPrepass, OcclusionCulling));
+    }
     match offscreen {
         Some(target) => {
             camera.insert(target.render_target());

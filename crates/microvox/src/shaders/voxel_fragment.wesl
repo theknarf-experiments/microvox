@@ -14,7 +14,10 @@ struct VoxelView {
     clip_from_world: mat4x4<f32>,
     camera_position: vec3<f32>,
     max_mesh_workgroups: u32,
+    // Direction the view looks along (used for orthographic views).
+    view_forward: vec3<f32>,
     chunk_count: u32,
+    orthographic: u32,
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
@@ -30,8 +33,10 @@ struct ChunkMeta {
     palette_offset: u32,
     _pad0: u32,
     _pad1: u32,
-    // Visible faces per 8³ brick, indexed bx + 4 * (by + 4 * bz).
-    brick_faces: array<u32, 64>,
+    // Visible faces per 8³ brick (bx + 4 * (by + 4 * bz)) and direction:
+    // three words per brick holding 16-bit counts for directions
+    // (-X,+X), (-Y,+Y), (-Z,+Z).
+    brick_faces: array<u32, 192>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as
@@ -39,6 +44,8 @@ struct ChunkMeta {
 struct TaskPayload {
     chunk_index: u32,
     slices_before: array<u32, 32>,
+    // Per brick, which of the six face directions to emit (one byte each).
+    dir_masks: array<u32, 16>,
 }
 
 // The main pipeline binds Bevy's mesh-view bind groups at 0 and 1, the
@@ -51,6 +58,13 @@ struct TaskPayload {
 @else @group(2) @binding(2) var<storage, read> voxels: array<u32>;
 @if(SHADOW_PASS) @group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
 @else @group(2) @binding(3) var<storage, read> palette: array<vec4<f32>>;
+// Bevy's depth pyramid (hierarchical Z, reverse depth, min-filtered) for
+// occlusion culling; a 1x1 zero texture when the view has none.
+@if(SHADOW_PASS) @group(0) @binding(4) var depth_pyramid: texture_2d<f32>;
+@else @group(2) @binding(4) var depth_pyramid: texture_2d<f32>;
+// Per-brick visibility from the previous frame, two words per chunk.
+@if(SHADOW_PASS) @group(0) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
+@else @group(2) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
 
 const CHUNK_SIZE: u32 = 32u;
 const PADDED_SIZE: u32 = 34u;

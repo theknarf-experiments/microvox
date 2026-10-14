@@ -17,12 +17,23 @@
 //!   tonemapping all behave exactly as they do for `StandardMaterial`.
 //! - The **shadow pipeline** is depth-only and runs for every shadow view
 //!   before Bevy's own shadow pass, so voxels cast shadows onto everything.
+//!
+//! Cameras with Bevy's `OcclusionCulling` (which needs `DepthPrepass`) get
+//! two-phase occlusion culling at brick granularity, mirroring Bevy's own
+//! scheme: the *early* pass draws the bricks that were visible last frame,
+//! Bevy then builds its depth pyramid from the resulting depth, and the
+//! *late* pass tests every other brick's bounds against that pyramid, draws
+//! the ones that are not hidden, and records this frame's visibility for the
+//! next early pass. Other cameras draw in a single frustum-culled pass.
 
 use std::sync::Arc;
 
 use bevy::asset::{AssetEvent, embedded_asset, load_embedded_asset};
 use bevy::camera::{MainPassResolutionOverride, Viewport};
 use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, main_opaque_pass_3d};
+use bevy::core_pipeline::mip_generation::experimental::depth::{
+    ViewDepthPyramid, early_downsample_depth,
+};
 use bevy::core_pipeline::{Core3d, Core3dSystems};
 use bevy::ecs::message::MessageReader;
 use bevy::material::descriptor::{MeshPipelineDescriptor, MeshState, TaskState};
@@ -34,12 +45,17 @@ use bevy::pbr::{
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::camera::ExtractedCamera;
+use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::render_resource::{
     BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
-    BufferInitDescriptor, BufferUsages, CachedRenderPipelineId, ColorTargetState, ColorWrites,
-    CompareFunction, DepthBiasState, DepthStencilState, FragmentState, MultisampleState,
-    PipelineCache, RenderPassDescriptor, ShaderStages, StencilState, StoreOp,
-    binding_types::{storage_buffer_read_only_sized, uniform_buffer_sized},
+    BufferDescriptor, BufferInitDescriptor, BufferUsages, CachedRenderPipelineId, ColorTargetState,
+    ColorWrites, CompareFunction, DepthBiasState, DepthStencilState, Extent3d, Face, FragmentState,
+    MultisampleState, PipelineCache, PrimitiveState, RenderPassDescriptor, ShaderStages,
+    StencilState, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
+    TextureUsages, TextureView, TextureViewDescriptor,
+    binding_types::{
+        storage_buffer_read_only_sized, storage_buffer_sized, texture_2d, uniform_buffer_sized,
+    },
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::view::{ExtractedView, ViewDepthStencilTexture, ViewTarget};
@@ -157,16 +173,28 @@ impl Plugin for VoxelRenderPlugin {
                     // Shadow maps first, before Bevy's own shadow pass, so the
                     // first use of each shadow depth attachment (which clears
                     // it) is ours and Bevy's pass loads what we wrote.
-                    draw_voxel_shadows
+                    draw_voxel_shadows_early
                         .before(per_view_shadow_pass::<EARLY_SHADOW_PASS>)
                         .before(shared_shadow_pass::<EARLY_SHADOW_PASS>)
+                        .before(early_downsample_depth)
                         .before(Core3dSystems::MainPass),
-                    // Then the main view, before Bevy's opaque pass for the
-                    // same clear-on-first-use reason, and so passes that read
-                    // depth afterwards (atmosphere, fog) see the voxels.
-                    draw_voxel_volumes
-                        .before(main_opaque_pass_3d)
-                        .in_set(Core3dSystems::MainPass),
+                    // Shadow views with occlusion culling get a late pass
+                    // against their own pyramids, built by the same downsample.
+                    draw_voxel_shadows_late
+                        .after(early_downsample_depth)
+                        .before(Core3dSystems::MainPass),
+                    // The early (or only) voxel pass runs before Bevy builds
+                    // its depth pyramid, so the pyramid contains the voxels,
+                    // and before the opaque pass for the clear-on-first-use
+                    // reason above. Passes that read depth afterwards
+                    // (atmosphere, fog) then see the voxels too.
+                    draw_voxel_volumes_early
+                        .before(early_downsample_depth)
+                        .before(main_opaque_pass_3d),
+                    // The late pass tests against the freshly built pyramid.
+                    draw_voxel_volumes_late
+                        .after(early_downsample_depth)
+                        .before(main_opaque_pass_3d),
                 ),
             );
     }
@@ -243,7 +271,7 @@ fn extract_volumes(
 
 // --- GPU data --------------------------------------------------------------
 
-/// Matches `ChunkMeta` in the shaders (288 bytes, 16-byte aligned).
+/// Matches `ChunkMeta` in the shaders (800 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ChunkMetaGpu {
@@ -252,17 +280,21 @@ struct ChunkMetaGpu {
     data_offset: u32,
     palette_offset: u32,
     _pad: [u32; 2],
-    brick_faces: [u32; BRICKS_PER_CHUNK],
+    /// Three words per brick: face counts for directions (0,1), (2,3), (4,5)
+    /// packed as 16-bit pairs.
+    brick_faces: [u32; 3 * BRICKS_PER_CHUNK],
 }
 
-/// Matches `VoxelView` in the shaders (96 bytes).
+/// Matches `VoxelView` in the shaders (112 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct VoxelViewUniform {
     clip_from_world: [[f32; 4]; 4],
     camera_position: [f32; 3],
     max_mesh_workgroups: u32,
+    view_forward: [f32; 3],
     chunk_count: u32,
+    orthographic: u32,
     _pad: [u32; 3],
 }
 
@@ -317,7 +349,7 @@ fn prepare_voxel_scene(
                 data_offset: words.len() as u32,
                 palette_offset,
                 _pad: [0; 2],
-                brick_faces: chunk.brick_faces,
+                brick_faces: pack_brick_faces(&chunk.brick_faces),
             });
             words.extend_from_slice(&chunk.words);
         }
@@ -360,7 +392,38 @@ fn prepare_voxel_scene(
     scene.key = Some(key);
 }
 
+fn pack_brick_faces(faces: &[[u16; 6]; BRICKS_PER_CHUNK]) -> [u32; 3 * BRICKS_PER_CHUNK] {
+    let mut packed = [0u32; 3 * BRICKS_PER_CHUNK];
+    for (b, dirs) in faces.iter().enumerate() {
+        for pair in 0..3 {
+            packed[3 * b + pair] = dirs[2 * pair] as u32 | ((dirs[2 * pair + 1] as u32) << 16);
+        }
+    }
+    packed
+}
+
 // --- Pipelines -------------------------------------------------------------
+
+/// Which culling a pipeline variant performs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Phase {
+    /// Frustum culling only, for views without occlusion culling.
+    Single,
+    /// Draws bricks that were visible last frame.
+    Early,
+    /// Tests the remaining bricks against the depth pyramid.
+    Late,
+}
+
+impl Phase {
+    fn shader_def(self) -> Option<&'static str> {
+        match self {
+            Phase::Single => None,
+            Phase::Early => Some("OCCLUSION_EARLY"),
+            Phase::Late => Some("OCCLUSION_LATE"),
+        }
+    }
+}
 
 #[derive(Resource)]
 struct VoxelPipelines {
@@ -371,15 +434,20 @@ struct VoxelPipelines {
     mesh: Handle<Shader>,
     fragment: Handle<Shader>,
     /// Main pipelines, specialized on the same key Bevy uses for meshes.
-    by_key: HashMap<MeshPipelineKey, CachedRenderPipelineId>,
-    /// Depth-only pipeline for shadow views.
-    shadow: CachedRenderPipelineId,
+    by_key: HashMap<(MeshPipelineKey, Phase), CachedRenderPipelineId>,
+    /// Depth-only pipelines for shadow views, one per [`Phase`].
+    shadow: [CachedRenderPipelineId; 3],
+    /// 1×1 zero depth pyramid for views without one: it never occludes.
+    dummy_pyramid: TextureView,
+    /// Placeholder visibility buffer for views that do not track visibility.
+    dummy_visibility: Buffer,
 }
 
 fn init_voxel_pipelines(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     pipeline_cache: Res<PipelineCache>,
+    render_device: Res<RenderDevice>,
 ) {
     let layout = BindGroupLayoutDescriptor::new(
         "microvox_bind_group_layout",
@@ -390,9 +458,33 @@ fn init_voxel_pipelines(
                 storage_buffer_read_only_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
+                texture_2d(TextureSampleType::Float { filterable: false }),
+                storage_buffer_sized(false, None),
             ),
         ),
     );
+    let dummy_pyramid = render_device
+        .create_texture(&TextureDescriptor {
+            label: Some("microvox_dummy_depth_pyramid"),
+            size: Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R32Float,
+            usage: TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&TextureViewDescriptor::default());
+    let dummy_visibility = render_device.create_buffer(&BufferDescriptor {
+        label: Some("microvox_dummy_visibility"),
+        size: 8,
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
     let task: Handle<Shader> =
         load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_task.wesl");
     let mesh: Handle<Shader> =
@@ -400,28 +492,33 @@ fn init_voxel_pipelines(
     let fragment: Handle<Shader> =
         load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_fragment.wesl");
 
-    let shadow_defs: Vec<ShaderDefVal> = vec!["SHADOW_PASS".into()];
-    let shadow = pipeline_cache.queue_mesh_pipeline(MeshPipelineDescriptor {
-        label: Some("microvox_shadow_pipeline".into()),
-        layout: vec![layout.clone()],
-        immediate_size: 0,
-        task: Some(TaskState {
-            shader: task.clone(),
-            shader_defs: shadow_defs.clone(),
-            entry_point: Some("task".into()),
-            ..default()
-        }),
-        mesh: MeshState {
-            shader: mesh.clone(),
-            shader_defs: shadow_defs,
-            entry_point: Some("mesh".into()),
-            ..default()
-        },
-        primitive: default(),
-        depth_stencil: Some(depth_stencil_state()),
-        multisample: default(),
-        fragment: None,
-        zero_initialize_workgroup_memory: false,
+    let shadow = [Phase::Single, Phase::Early, Phase::Late].map(|phase| {
+        let mut shadow_defs: Vec<ShaderDefVal> = vec!["SHADOW_PASS".into()];
+        if let Some(def) = phase.shader_def() {
+            shadow_defs.push(def.into());
+        }
+        pipeline_cache.queue_mesh_pipeline(MeshPipelineDescriptor {
+            label: Some("microvox_shadow_pipeline".into()),
+            layout: vec![layout.clone()],
+            immediate_size: 0,
+            task: Some(TaskState {
+                shader: task.clone(),
+                shader_defs: shadow_defs.clone(),
+                entry_point: Some("task".into()),
+                ..default()
+            }),
+            mesh: MeshState {
+                shader: mesh.clone(),
+                shader_defs: shadow_defs,
+                entry_point: Some("mesh".into()),
+                ..default()
+            },
+            primitive: default(),
+            depth_stencil: Some(depth_stencil_state()),
+            multisample: default(),
+            fragment: None,
+            zero_initialize_workgroup_memory: false,
+        })
     });
 
     commands.insert_resource(VoxelPipelines {
@@ -431,6 +528,8 @@ fn init_voxel_pipelines(
         fragment,
         by_key: HashMap::default(),
         shadow,
+        dummy_pyramid,
+        dummy_visibility,
     });
 }
 
@@ -444,81 +543,107 @@ fn depth_stencil_state() -> DepthStencilState {
     }
 }
 
-/// The pipeline a camera view draws voxels with this frame.
+/// The pipelines a camera view draws voxels with this frame.
 #[derive(Component)]
-struct VoxelViewPipeline(CachedRenderPipelineId);
+struct VoxelViewPipelines {
+    /// Early pass with occlusion culling, or the single frustum-only pass.
+    early: CachedRenderPipelineId,
+    /// Late pass, only for views with occlusion culling.
+    late: Option<CachedRenderPipelineId>,
+}
 
 /// 3D camera views (excludes shadow-map views, which are also extracted views).
 type CameraViewFilter = (With<ExtractedCamera>, With<Camera3d>);
 /// Every view voxels are drawn into: cameras and shadow maps.
 type VoxelViewFilter = Or<(With<Camera3d>, With<ShadowView>)>;
 
-/// Queues a main pipeline per distinct view key and tags each camera view
-/// with the pipeline it should use.
+/// Queues the main pipelines each camera view needs and tags the view with
+/// them.
 fn queue_voxel_pipelines(
     mut commands: Commands,
-    views: Query<(Entity, &ExtractedView), CameraViewFilter>,
+    views: Query<(Entity, &ExtractedView, Has<OcclusionCulling>), CameraViewFilter>,
     view_key_cache: Res<ViewKeyCache>,
     mesh_pipeline: Res<MeshPipeline>,
     mut pipelines: ResMut<VoxelPipelines>,
     pipeline_cache: Res<PipelineCache>,
 ) {
-    for (entity, view) in &views {
+    for (entity, view, occlusion_culling) in &views {
         let Some(&key) = view_key_cache.get(&view.retained_view_entity) else {
             continue;
         };
-        let VoxelPipelines {
-            layout,
-            task,
-            mesh,
-            fragment,
-            by_key,
-            ..
-        } = &mut *pipelines;
-        let id = *by_key.entry(key).or_insert_with(|| {
-            let view_layout = mesh_pipeline.get_view_layout(key.into());
-            let shader_defs = view_shader_defs(key, &mesh_pipeline);
-            pipeline_cache.queue_mesh_pipeline(MeshPipelineDescriptor {
-                label: Some("microvox_mesh_pipeline".into()),
-                layout: vec![
-                    view_layout.main_layout.clone(),
-                    view_layout.binding_array_layout.clone(),
-                    layout.clone(),
-                ],
-                immediate_size: 0,
-                task: Some(TaskState {
-                    shader: task.clone(),
-                    shader_defs: shader_defs.clone(),
-                    entry_point: Some("task".into()),
-                    ..default()
-                }),
-                mesh: MeshState {
-                    shader: mesh.clone(),
-                    shader_defs: shader_defs.clone(),
-                    entry_point: Some("mesh".into()),
-                    ..default()
-                },
-                primitive: default(),
-                depth_stencil: Some(depth_stencil_state()),
-                multisample: MultisampleState {
-                    count: key.msaa_samples(),
-                    ..default()
-                },
-                fragment: Some(FragmentState {
-                    shader: fragment.clone(),
-                    shader_defs,
-                    entry_point: Some("fragment".into()),
-                    targets: vec![Some(ColorTargetState {
-                        format: key.target_format(),
-                        blend: None,
-                        write_mask: ColorWrites::ALL,
-                    })],
-                    ..default()
-                }),
-                zero_initialize_workgroup_memory: false,
+        let mut pipeline_for = |phase: Phase| {
+            let VoxelPipelines {
+                layout,
+                task,
+                mesh,
+                fragment,
+                by_key,
+                ..
+            } = &mut *pipelines;
+            *by_key.entry((key, phase)).or_insert_with(|| {
+                let view_layout = mesh_pipeline.get_view_layout(key.into());
+                let mut shader_defs = view_shader_defs(key, &mesh_pipeline);
+                if let Some(def) = phase.shader_def() {
+                    shader_defs.push(def.into());
+                }
+                pipeline_cache.queue_mesh_pipeline(MeshPipelineDescriptor {
+                    label: Some("microvox_mesh_pipeline".into()),
+                    layout: vec![
+                        view_layout.main_layout.clone(),
+                        view_layout.binding_array_layout.clone(),
+                        layout.clone(),
+                    ],
+                    immediate_size: 0,
+                    task: Some(TaskState {
+                        shader: task.clone(),
+                        shader_defs: shader_defs.clone(),
+                        entry_point: Some("task".into()),
+                        ..default()
+                    }),
+                    mesh: MeshState {
+                        shader: mesh.clone(),
+                        shader_defs: shader_defs.clone(),
+                        entry_point: Some("mesh".into()),
+                        ..default()
+                    },
+                    // Faces are wound counter-clockwise seen from outside the
+                    // voxel, so back faces can be rejected before rasterization.
+                    primitive: PrimitiveState {
+                        cull_mode: Some(Face::Back),
+                        ..default()
+                    },
+                    depth_stencil: Some(depth_stencil_state()),
+                    multisample: MultisampleState {
+                        count: key.msaa_samples(),
+                        ..default()
+                    },
+                    fragment: Some(FragmentState {
+                        shader: fragment.clone(),
+                        shader_defs,
+                        entry_point: Some("fragment".into()),
+                        targets: vec![Some(ColorTargetState {
+                            format: key.target_format(),
+                            blend: None,
+                            write_mask: ColorWrites::ALL,
+                        })],
+                        ..default()
+                    }),
+                    zero_initialize_workgroup_memory: false,
+                })
             })
-        });
-        commands.entity(entity).insert(VoxelViewPipeline(id));
+        };
+        let view_pipelines = if occlusion_culling {
+            VoxelViewPipelines {
+                early: pipeline_for(Phase::Early),
+                late: Some(pipeline_for(Phase::Late)),
+            }
+        } else {
+            VoxelViewPipelines {
+                early: pipeline_for(Phase::Single),
+                late: None,
+            }
+        };
+        commands.entity(entity).insert(view_pipelines);
     }
 }
 
@@ -674,9 +799,26 @@ const IRRADIANCE_VOLUMES_ARE_USABLE: bool = cfg!(not(target_arch = "wasm32"));
 #[derive(Component)]
 struct VoxelViewBindGroup(BindGroup);
 
+/// Per-brick visibility bits (two words per chunk) carried from one frame's
+/// late pass to the next frame's early pass. Kept per view, since visibility
+/// depends on the viewpoint.
+#[derive(Component)]
+struct VoxelVisibility {
+    buffer: Buffer,
+    chunk_count: u32,
+}
+
+type VoxelViewPrepQuery = (
+    Entity,
+    &'static ExtractedView,
+    Has<OcclusionCulling>,
+    Option<&'static VoxelVisibility>,
+    Option<&'static ViewDepthPyramid>,
+);
+
 fn prepare_voxel_view_bind_groups(
     mut commands: Commands,
-    views: Query<(Entity, &ExtractedView), VoxelViewFilter>,
+    views: Query<VoxelViewPrepQuery, VoxelViewFilter>,
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<VoxelPipelines>,
@@ -690,7 +832,31 @@ fn prepare_voxel_view_bind_groups(
     let max_mesh_workgroups = render_device.limits().max_mesh_workgroup_total_count;
     let layout = pipeline_cache.get_bind_group_layout(&pipelines.layout);
 
-    for (entity, view) in &views {
+    for (entity, view, occlusion_culling, visibility, pyramid) in &views {
+        // Visibility bits live across frames; recreate them (all hidden, so the
+        // late pass redraws everything once) when the chunk set changes.
+        let visibility_buffer = if occlusion_culling {
+            match visibility {
+                Some(v) if v.chunk_count == scene.chunk_count => v.buffer.clone(),
+                _ => {
+                    let buffer = render_device.create_buffer(&BufferDescriptor {
+                        label: Some("microvox_brick_visibility"),
+                        size: 8 * scene.chunk_count.max(1) as u64,
+                        usage: BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    });
+                    commands.entity(entity).insert(VoxelVisibility {
+                        buffer: buffer.clone(),
+                        chunk_count: scene.chunk_count,
+                    });
+                    buffer
+                }
+            }
+        } else {
+            pipelines.dummy_visibility.clone()
+        };
+        let pyramid = pyramid.map_or(&pipelines.dummy_pyramid, |p| &p.all_mips);
+
         let clip_from_world = view
             .clip_from_world
             .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse());
@@ -698,7 +864,10 @@ fn prepare_voxel_view_bind_groups(
             clip_from_world: clip_from_world.to_cols_array_2d(),
             camera_position: view.world_from_view.translation().to_array(),
             max_mesh_workgroups,
+            view_forward: view.world_from_view.forward().to_array(),
             chunk_count: scene.chunk_count,
+            // `clip_from_view[3][3] == 1` is the standard orthographic check.
+            orthographic: (view.clip_from_view.w_axis.w == 1.0) as u32,
             _pad: [0; 3],
         };
         let uniform_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
@@ -714,6 +883,8 @@ fn prepare_voxel_view_bind_groups(
                 chunks.as_entire_binding(),
                 voxels.as_entire_binding(),
                 palette.as_entire_binding(),
+                pyramid,
+                visibility_buffer.as_entire_binding(),
             )),
         );
         commands
@@ -730,28 +901,69 @@ type VoxelViewQuery = (
     &'static ViewDepthStencilTexture,
     &'static MeshViewBindGroup,
     &'static VoxelViewBindGroup,
-    &'static VoxelViewPipeline,
+    &'static VoxelViewPipelines,
     Option<&'static MainPassResolutionOverride>,
 );
 
-/// Draws the voxels of the current camera view.
-fn draw_voxel_volumes(
+/// Early pass: bricks visible last frame (or everything in the frustum for
+/// views without occlusion culling).
+fn draw_voxel_volumes_early(
     view: ViewQuery<VoxelViewQuery>,
-    mut render_context: RenderContext,
+    render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
     scene: Res<VoxelGpuScene>,
+) {
+    let view = view.into_inner();
+    let pipeline = view.5.early;
+    draw_voxel_pass(
+        view,
+        pipeline,
+        "microvox_early_pass",
+        render_context,
+        &pipeline_cache,
+        &scene,
+    );
+}
+
+/// Late pass: bricks that were hidden last frame but pass the depth pyramid
+/// test now. Also records this frame's visibility.
+fn draw_voxel_volumes_late(
+    view: ViewQuery<VoxelViewQuery, With<ViewDepthPyramid>>,
+    render_context: RenderContext,
+    pipeline_cache: Res<PipelineCache>,
+    scene: Res<VoxelGpuScene>,
+) {
+    let view = view.into_inner();
+    let Some(pipeline) = view.5.late else {
+        return;
+    };
+    draw_voxel_pass(
+        view,
+        pipeline,
+        "microvox_late_pass",
+        render_context,
+        &pipeline_cache,
+        &scene,
+    );
+}
+
+fn draw_voxel_pass(
+    (camera, target, depth, mesh_view, voxel_view, _, resolution_override): <VoxelViewQuery as bevy::ecs::query::QueryData>::Item<'_, '_>,
+    pipeline_id: CachedRenderPipelineId,
+    label: &'static str,
+    mut render_context: RenderContext,
+    pipeline_cache: &PipelineCache,
+    scene: &VoxelGpuScene,
 ) {
     if scene.chunk_count == 0 {
         return;
     }
-    let (camera, target, depth, mesh_view, voxel_view, pipeline_id, resolution_override) =
-        view.into_inner();
-    let Some(pipeline) = pipeline_cache.get_render_pipeline(pipeline_id.0) else {
+    let Some(pipeline) = pipeline_cache.get_render_pipeline(pipeline_id) else {
         return;
     };
 
     let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
-        label: Some("microvox_pass"),
+        label: Some(label),
         color_attachments: &[Some(target.get_color_attachment())],
         depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
         timestamp_writes: None,
@@ -770,46 +982,108 @@ fn draw_voxel_volumes(
     pass.draw_mesh_tasks(scene.chunk_count, 1, 1);
 }
 
-/// Draws voxel depth into every shadow view belonging to the current view:
-/// the directional-light cascades of a camera, or the view itself when it
-/// is a shared (point or spot light) shadow view.
-fn draw_voxel_shadows(
+/// Shadow views belonging to the current view: the directional-light
+/// cascades of a camera, or the view itself when it is a shared (point or
+/// spot light) shadow view.
+fn shadow_targets(view_entity: Entity, lights: Option<&ViewLightEntities>) -> Vec<Entity> {
+    let mut targets = vec![view_entity];
+    if let Some(lights) = lights {
+        targets.extend(lights.lights.iter().copied());
+    }
+    targets
+}
+
+type ShadowViewQuery = (
+    &'static ShadowView,
+    &'static VoxelViewBindGroup,
+    Has<OcclusionCulling>,
+    Has<ViewDepthPyramid>,
+);
+
+/// Early shadow pass: everything in each shadow view's frustum, or only the
+/// bricks visible last frame for shadow views with occlusion culling.
+fn draw_voxel_shadows_early(
     view: ViewQuery<Option<&'static ViewLightEntities>>,
-    shadow_views: Query<(&ShadowView, &VoxelViewBindGroup)>,
+    shadow_views: Query<ShadowViewQuery>,
     mut render_context: RenderContext,
     pipelines: Res<VoxelPipelines>,
     pipeline_cache: Res<PipelineCache>,
     scene: Res<VoxelGpuScene>,
 ) {
+    let view_entity = view.entity();
+    for entity in shadow_targets(view_entity, view.into_inner()) {
+        let Ok((shadow_view, bind_group, occlusion_culling, _)) = shadow_views.get(entity) else {
+            continue;
+        };
+        let phase = if occlusion_culling {
+            Phase::Early
+        } else {
+            Phase::Single
+        };
+        draw_voxel_shadow_pass(
+            shadow_view,
+            bind_group,
+            pipelines.shadow[phase as usize],
+            &mut render_context,
+            &pipeline_cache,
+            &scene,
+        );
+    }
+}
+
+/// Late shadow pass: bricks newly visible to a shadow view with a pyramid.
+fn draw_voxel_shadows_late(
+    view: ViewQuery<Option<&'static ViewLightEntities>>,
+    shadow_views: Query<ShadowViewQuery>,
+    mut render_context: RenderContext,
+    pipelines: Res<VoxelPipelines>,
+    pipeline_cache: Res<PipelineCache>,
+    scene: Res<VoxelGpuScene>,
+) {
+    let view_entity = view.entity();
+    for entity in shadow_targets(view_entity, view.into_inner()) {
+        let Ok((shadow_view, bind_group, occlusion_culling, has_pyramid)) =
+            shadow_views.get(entity)
+        else {
+            continue;
+        };
+        if !(occlusion_culling && has_pyramid) {
+            continue;
+        }
+        draw_voxel_shadow_pass(
+            shadow_view,
+            bind_group,
+            pipelines.shadow[Phase::Late as usize],
+            &mut render_context,
+            &pipeline_cache,
+            &scene,
+        );
+    }
+}
+
+fn draw_voxel_shadow_pass(
+    shadow_view: &ShadowView,
+    bind_group: &VoxelViewBindGroup,
+    pipeline_id: CachedRenderPipelineId,
+    render_context: &mut RenderContext,
+    pipeline_cache: &PipelineCache,
+    scene: &VoxelGpuScene,
+) {
     if scene.chunk_count == 0 {
         return;
     }
-    let Some(pipeline) = pipeline_cache.get_render_pipeline(pipelines.shadow) else {
+    let Some(pipeline) = pipeline_cache.get_render_pipeline(pipeline_id) else {
         return;
     };
-
-    let view_entity = view.entity();
-    let mut targets: Vec<Entity> = vec![view_entity];
-    if let Some(lights) = view.into_inner() {
-        targets.extend(lights.lights.iter().copied());
-    }
-
-    for entity in targets {
-        let Ok((shadow_view, bind_group)) = shadow_views.get(entity) else {
-            continue;
-        };
-        let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("microvox_shadow_pass"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(
-                shadow_view.depth_attachment.get_attachment(StoreOp::Store),
-            ),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_render_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group.0, &[]);
-        pass.draw_mesh_tasks(scene.chunk_count, 1, 1);
-    }
+    let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("microvox_shadow_pass"),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(shadow_view.depth_attachment.get_attachment(StoreOp::Store)),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_render_pipeline(pipeline);
+    pass.set_bind_group(0, &bind_group.0, &[]);
+    pass.draw_mesh_tasks(scene.chunk_count, 1, 1);
 }

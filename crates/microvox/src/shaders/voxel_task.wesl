@@ -7,7 +7,10 @@ struct VoxelView {
     clip_from_world: mat4x4<f32>,
     camera_position: vec3<f32>,
     max_mesh_workgroups: u32,
+    // Direction the view looks along (used for orthographic views).
+    view_forward: vec3<f32>,
     chunk_count: u32,
+    orthographic: u32,
     _pad0: u32,
     _pad1: u32,
     _pad2: u32,
@@ -23,8 +26,10 @@ struct ChunkMeta {
     palette_offset: u32,
     _pad0: u32,
     _pad1: u32,
-    // Visible faces per 8³ brick, indexed bx + 4 * (by + 4 * bz).
-    brick_faces: array<u32, 64>,
+    // Visible faces per 8³ brick (bx + 4 * (by + 4 * bz)) and direction:
+    // three words per brick holding 16-bit counts for directions
+    // (-X,+X), (-Y,+Y), (-Z,+Z).
+    brick_faces: array<u32, 192>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as
@@ -32,6 +37,8 @@ struct ChunkMeta {
 struct TaskPayload {
     chunk_index: u32,
     slices_before: array<u32, 32>,
+    // Per brick, which of the six face directions to emit (one byte each).
+    dir_masks: array<u32, 16>,
 }
 
 // The main pipeline binds Bevy's mesh-view bind groups at 0 and 1, the
@@ -44,6 +51,13 @@ struct TaskPayload {
 @else @group(2) @binding(2) var<storage, read> voxels: array<u32>;
 @if(SHADOW_PASS) @group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
 @else @group(2) @binding(3) var<storage, read> palette: array<vec4<f32>>;
+// Bevy's depth pyramid (hierarchical Z, reverse depth, min-filtered) for
+// occlusion culling; a 1x1 zero texture when the view has none.
+@if(SHADOW_PASS) @group(0) @binding(4) var depth_pyramid: texture_2d<f32>;
+@else @group(2) @binding(4) var depth_pyramid: texture_2d<f32>;
+// Per-brick visibility from the previous frame, two words per chunk.
+@if(SHADOW_PASS) @group(0) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
+@else @group(2) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
 
 const CHUNK_SIZE: u32 = 32u;
 const PADDED_SIZE: u32 = 34u;
@@ -53,12 +67,87 @@ const FACES_PER_SLICE: u32 = 64u;
 var<task_payload> payload: TaskPayload;
 var<workgroup> slice_counts: array<u32, 64>;
 var<workgroup> total_slices: u32;
+var<workgroup> visible_now: array<u32, 64>;
+var<workgroup> dir_masks: array<u32, 64>;
+
+// Which face directions of a brick can face this view. Perspective views
+// see a +X face only from x beyond it (conservatively: beyond the brick's
+// minimum), orthographic views from the view direction alone.
+fn visible_directions(brick_min: vec3<f32>, brick_max: vec3<f32>) -> u32 {
+    var mask = 0u;
+    if voxel_view.orthographic != 0u {
+        let f = voxel_view.view_forward;
+        mask |= u32(f.x > 0.0) << 0u;
+        mask |= u32(f.x < 0.0) << 1u;
+        mask |= u32(f.y > 0.0) << 2u;
+        mask |= u32(f.y < 0.0) << 3u;
+        mask |= u32(f.z > 0.0) << 4u;
+        mask |= u32(f.z < 0.0) << 5u;
+    } else {
+        let p = voxel_view.camera_position;
+        mask |= u32(p.x < brick_max.x) << 0u;
+        mask |= u32(p.x > brick_min.x) << 1u;
+        mask |= u32(p.y < brick_max.y) << 2u;
+        mask |= u32(p.y > brick_min.y) << 3u;
+        mask |= u32(p.z < brick_max.z) << 4u;
+        mask |= u32(p.z > brick_min.z) << 5u;
+    }
+    return mask;
+}
+
+// Total faces of a brick in the given directions.
+fn masked_faces(chunk_index: u32, brick: u32, mask: u32) -> u32 {
+    var faces = 0u;
+    for (var pair = 0u; pair < 3u; pair++) {
+        let word = chunks[chunk_index].brick_faces[3u * brick + pair];
+        faces += select(0u, word & 0xffffu, (mask & (1u << (2u * pair))) != 0u);
+        faces += select(0u, word >> 16u, (mask & (1u << (2u * pair + 1u))) != 0u);
+    }
+    return faces;
+}
+
+// True when the box is hidden behind what the depth pyramid already holds.
+// Mirrors Bevy's mesh occlusion test: project the box to a screen-space
+// rectangle, pick the pyramid mip whose texels cover it with a 2x2 quad,
+// and compare the box's nearest depth with the farthest depth in that quad.
+fn box_occluded(min_w: vec3<f32>, max_w: vec3<f32>) -> bool {
+    var rect = vec4(1.0, 1.0, 0.0, 0.0);
+    var nearest = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let corner = select(min_w, max_w, vec3<bool>((i & 1u) != 0u, (i & 2u) != 0u, (i & 4u) != 0u));
+        let c = voxel_view.clip_from_world * vec4(corner, 1.0);
+        if c.w <= 1e-4 {
+            // A corner at or behind the near plane: treat as visible.
+            return false;
+        }
+        let ndc = c.xyz / c.w;
+        let uv = ndc.xy * vec2(0.5, -0.5) + vec2(0.5);
+        rect = vec4(min(rect.xy, uv), max(rect.zw, uv));
+        nearest = max(nearest, ndc.z);
+    }
+    rect = clamp(rect, vec4(0.0), vec4(1.0));
+
+    let mip0 = vec2<f32>(textureDimensions(depth_pyramid, 0));
+    let size_px = (rect.zw - rect.xy) * mip0;
+    let mips = i32(textureNumLevels(depth_pyramid));
+    let level = clamp(i32(ceil(log2(max(size_px.x, size_px.y)))), 0, mips - 1);
+    let dims = textureDimensions(depth_pyramid, level);
+    let top_left = min(vec2<u32>(rect.xy * vec2<f32>(dims)), dims - vec2(1u));
+    let a = textureLoad(depth_pyramid, top_left, level).x;
+    let b = textureLoad(depth_pyramid, min(top_left + vec2(1u, 0u), dims - vec2(1u)), level).x;
+    let c2 = textureLoad(depth_pyramid, min(top_left + vec2(0u, 1u), dims - vec2(1u)), level).x;
+    let d = textureLoad(depth_pyramid, min(top_left + vec2(1u, 1u), dims - vec2(1u)), level).x;
+    let occluder = min(min(a, b), min(c2, d));
+    // Reverse Z: larger is closer. Hidden if even our nearest point is
+    // farther than everything the pyramid has in this footprint.
+    return nearest < occluder;
+}
 
 // True when the axis-aligned box is at least partly inside the view frustum.
 // Conservative: a box is culled only if all eight corners are outside the
 // same clip plane.
 fn box_visible(min_w: vec3<f32>, max_w: vec3<f32>) -> bool {
-    var outside = array<u32, 5>(0u, 0u, 0u, 0u, 0u);
+    var outside = array<u32, 6>(0u, 0u, 0u, 0u, 0u, 0u);
     for (var i = 0u; i < 8u; i++) {
         let corner = select(min_w, max_w, vec3<bool>((i & 1u) != 0u, (i & 2u) != 0u, (i & 4u) != 0u));
         let c = voxel_view.clip_from_world * vec4(corner, 1.0);
@@ -68,8 +157,12 @@ fn box_visible(min_w: vec3<f32>, max_w: vec3<f32>) -> bool {
         outside[3] += u32(c.y > c.w);
         // Reverse-Z: the near plane is z == w, points behind the camera have w < 0.
         outside[4] += u32(c.z > c.w);
+        // The far plane is z == 0. Perspective cameras are infinite, but
+        // orthographic shadow cascades end there, so bricks beyond it would
+        // be generated only to be clipped.
+        outside[5] += u32(c.z < 0.0);
     }
-    for (var p = 0u; p < 5u; p++) {
+    for (var p = 0u; p < 6u; p++) {
         if outside[p] == 8u {
             return false;
         }
@@ -86,22 +179,47 @@ fn task(
     @builtin(local_invocation_index) brick: u32,
 ) -> @builtin(mesh_task_size) vec3<u32> {
     let chunk_index = workgroup_id.x;
-    let faces = chunks[chunk_index].brick_faces[brick];
-    var slices = (faces + FACES_PER_SLICE - 1u) / FACES_PER_SLICE;
+    let origin = chunks[chunk_index].origin;
+    let voxel_size = chunks[chunk_index].voxel_size;
+    let brick_coord = vec3<f32>(f32(brick & 3u), f32((brick >> 2u) & 3u), f32(brick >> 4u));
+    let brick_min = origin + brick_coord * f32(BRICK_SIZE) * voxel_size;
+    let brick_max = brick_min + vec3(f32(BRICK_SIZE) * voxel_size);
 
-    if slices > 0u {
-        let origin = chunks[chunk_index].origin;
-        let voxel_size = chunks[chunk_index].voxel_size;
-        let brick_coord = vec3<f32>(f32(brick & 3u), f32((brick >> 2u) & 3u), f32(brick >> 4u));
-        let brick_min = origin + brick_coord * f32(BRICK_SIZE) * voxel_size;
-        let brick_max = brick_min + vec3(f32(BRICK_SIZE) * voxel_size);
-        if !box_visible(brick_min, brick_max) {
-            slices = 0u;
-        }
+    let mask = visible_directions(brick_min, brick_max);
+    dir_masks[brick] = mask;
+    let faces = masked_faces(chunk_index, brick, mask);
+    var slices = (faces + FACES_PER_SLICE - 1u) / FACES_PER_SLICE;
+    let in_view = slices > 0u && box_visible(brick_min, brick_max);
+
+    let word = brick_visibility[2u * chunk_index + (brick >> 5u)];
+    let was_visible = ((word >> (brick & 31u)) & 1u) != 0u;
+    var draw = in_view;
+    @if(OCCLUSION_EARLY) {
+        // Only what was visible last frame; the late pass handles the rest.
+        draw = in_view && was_visible;
+    }
+    @if(OCCLUSION_LATE) {
+        let visible = in_view && !box_occluded(brick_min, brick_max);
+        visible_now[brick] = u32(visible);
+        draw = visible && !was_visible;
+    }
+    if !draw {
+        slices = 0u;
     }
 
     slice_counts[brick] = slices;
     workgroupBarrier();
+
+    @if(OCCLUSION_LATE) {
+        // Record this frame's visibility for the next frame's early pass.
+        if brick < 2u {
+            var bits = 0u;
+            for (var i = 0u; i < 32u; i++) {
+                bits |= visible_now[32u * brick + i] << i;
+            }
+            brick_visibility[2u * chunk_index + brick] = bits;
+        }
+    }
 
     // Exclusive prefix sum over the 64 bricks; cheap enough to do serially.
     if brick == 0u {
@@ -118,6 +236,12 @@ fn task(
 
     if brick < 32u {
         payload.slices_before[brick] = slice_counts[2u * brick] | (slice_counts[2u * brick + 1u] << 16u);
+    }
+    if brick < 16u {
+        payload.dir_masks[brick] = dir_masks[4u * brick]
+            | (dir_masks[4u * brick + 1u] << 8u)
+            | (dir_masks[4u * brick + 2u] << 16u)
+            | (dir_masks[4u * brick + 3u] << 24u);
     }
 
     return vec3<u32>(total_slices, 1u, 1u);
