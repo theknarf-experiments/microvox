@@ -20,8 +20,10 @@
 //! `--no-occlusion` disables Bevy's occlusion culling (and the voxel brick
 //! culling built on it), `--no-shadows` turns off shadow maps, and
 //! `--cascades <n>` sets the number of sun shadow cascades (default 3), and
-//! `--no-atmosphere` drops the sky and its environment lighting, all for
-//! benchmarking.
+//! `--no-atmosphere` drops the sky and its environment lighting,
+//! `--no-sky-light` keeps the sky but drops its environment-map light,
+//! `--no-bloom` drops bloom, and `--resolution WxH` sets the window or
+//! offscreen size (default 1920x1080), all for benchmarking.
 //!
 //! Frame time and FPS are measured with Bevy's `FrameTimeDiagnosticsPlugin`.
 //! Windowed runs show them in the top-left overlay (with a frame time graph);
@@ -37,8 +39,8 @@ use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::dev_tools::fps_overlay::{FpsOverlayConfig, FpsOverlayPlugin};
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::light::{
-    Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, GlobalAmbientLight,
-    SunDisk, atmosphere::ScatteringMedium, light_consts::lux,
+    Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, EnvironmentMapLight,
+    GlobalAmbientLight, SunDisk, atmosphere::ScatteringMedium, light_consts::lux,
 };
 use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
@@ -47,7 +49,8 @@ use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
 use microvox::{
-    MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin, VoxelVolume,
+    MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin, StaticSkyLight,
+    StaticSkyLightPlugin, VoxelVolume,
 };
 
 /// The workspace `assets/` directory, resolved at compile time so the binary
@@ -61,6 +64,12 @@ struct Options {
     shadows: bool,
     cascades: usize,
     atmosphere: bool,
+    sky_light: bool,
+    /// Cubemap size of the atmosphere sky light.
+    sky_light_size: u32,
+    bloom: bool,
+    /// Render resolution for the offscreen target or the window.
+    resolution: (u32, u32),
 }
 
 /// What the example shows.
@@ -88,6 +97,17 @@ fn parse_args() -> (bool, Scene, Options) {
             .and_then(|v| v.parse().ok())
             .unwrap_or(3),
         atmosphere: !args.iter().any(|a| a == "--no-atmosphere"),
+        sky_light: !args.iter().any(|a| a == "--no-sky-light"),
+        sky_light_size: value_of("--sky-light-size")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128),
+        bloom: !args.iter().any(|a| a == "--no-bloom"),
+        resolution: value_of("--resolution")
+            .and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .unwrap_or((1920, 1080)),
     };
     let value = |flag: &str| {
         args.iter()
@@ -135,13 +155,23 @@ fn main() {
                 .disable::<WinitPlugin>(),
             // Unthrottled, so headless frame times measure the renderer.
             ScheduleRunnerPlugin::run_loop(Duration::ZERO),
-            OffscreenPlugin::default(),
+            OffscreenPlugin {
+                width: options.resolution.0,
+                height: options.resolution.1,
+            },
         ));
     } else {
         app.add_plugins((
             DefaultPlugins
                 .set(asset_plugin)
-                .set(microvox::render_plugin()),
+                .set(microvox::render_plugin())
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        resolution: options.resolution.into(),
+                        ..default()
+                    }),
+                    ..default()
+                }),
             FreeCameraPlugin,
             FpsOverlayPlugin {
                 config: FpsOverlayConfig {
@@ -158,13 +188,21 @@ fn main() {
     if !app.is_plugin_added::<FrameTimeDiagnosticsPlugin>() {
         app.add_plugins(FrameTimeDiagnosticsPlugin::default());
     }
-    app.add_plugins((MicrovoxPlugin, RemoteControlPlugin::default()))
-        // The atmosphere's environment map provides ambient light instead.
-        .insert_resource(GlobalAmbientLight::NONE)
-        .insert_resource(scene)
-        .insert_resource(options)
-        .add_systems(Startup, setup)
-        .run();
+    // Bevy's RenderDiagnosticsPlugin would report per-pass GPU timings through
+    // microvox/status, but Metal cannot allocate its timestamp sample buffers
+    // (the device is lost), so it stays off. Use MTL_HUD_ENABLED=1 for GPU
+    // frame time on macOS instead.
+    app.add_plugins((
+        MicrovoxPlugin,
+        RemoteControlPlugin::default(),
+        StaticSkyLightPlugin,
+    ))
+    // The atmosphere's environment map provides ambient light instead.
+    .insert_resource(GlobalAmbientLight::NONE)
+    .insert_resource(scene)
+    .insert_resource(options)
+    .add_systems(Startup, setup)
+    .run();
 }
 
 /// Models to show, with their X position and the voxel size to render at.
@@ -259,14 +297,23 @@ fn setup(
         // Raw sunlight is bright; compensate so the scene sits in a sane range.
         Exposure { ev100: 13.0 },
         Tonemapping::AcesFitted,
-        Bloom::NATURAL,
         Transform::from_xyz(-6.0, 7.0, 22.0).looking_at(Vec3::new(20.0, 3.0, 2.0), Vec3::Y),
     ));
+    if options.bloom {
+        camera.insert(Bloom::NATURAL);
+    }
     if options.atmosphere {
-        camera.insert((
-            AtmosphereSettings::default(),
-            AtmosphereEnvironmentMapLight::default(),
-        ));
+        camera.insert(AtmosphereSettings::default());
+        if options.sky_light {
+            // Generated once and kept, since the sun does not move.
+            camera.insert((
+                AtmosphereEnvironmentMapLight {
+                    size: UVec2::splat(options.sky_light_size),
+                    ..default()
+                },
+                StaticSkyLight::default(),
+            ));
+        }
     }
     if options.occlusion_culling {
         // Occlusion culling needs the depth prepass; voxel bricks are culled
@@ -310,7 +357,7 @@ fn handle_toggles(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     mut lights: Query<&mut DirectionalLight>,
-    cameras: Query<(Entity, Has<AtmosphereEnvironmentMapLight>, Has<Bloom>), With<Camera3d>>,
+    cameras: Query<(Entity, Has<StaticSkyLight>, Has<Bloom>), With<Camera3d>>,
 ) {
     if keys.just_pressed(KeyCode::Digit1) {
         for mut light in &mut lights {
@@ -318,15 +365,18 @@ fn handle_toggles(
         }
     }
     if keys.just_pressed(KeyCode::Digit2) {
-        for (camera, has_env_map, _) in &cameras {
-            if has_env_map {
-                commands
-                    .entity(camera)
-                    .remove::<AtmosphereEnvironmentMapLight>();
+        for (camera, has_sky_light, _) in &cameras {
+            if has_sky_light {
+                commands.entity(camera).remove::<(
+                    StaticSkyLight,
+                    AtmosphereEnvironmentMapLight,
+                    EnvironmentMapLight,
+                )>();
             } else {
-                commands
-                    .entity(camera)
-                    .insert(AtmosphereEnvironmentMapLight::default());
+                commands.entity(camera).insert((
+                    AtmosphereEnvironmentMapLight::default(),
+                    StaticSkyLight::default(),
+                ));
             }
         }
     }
@@ -343,7 +393,7 @@ fn handle_toggles(
 
 fn update_toggle_text(
     lights: Query<&DirectionalLight>,
-    cameras: Query<(Has<AtmosphereEnvironmentMapLight>, Has<Bloom>), With<Camera3d>>,
+    cameras: Query<(Has<StaticSkyLight>, Has<Bloom>), With<Camera3d>>,
     mut text: Query<&mut Text, With<ToggleText>>,
 ) {
     let shadows = lights.iter().any(|l| l.shadow_maps_enabled);

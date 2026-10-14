@@ -63,6 +63,7 @@ def main():
     parser.add_argument("--samples", type=int, default=5, help="status samples per position (0.5 s apart)")
     parser.add_argument("--settle", type=float, default=1.5, help="seconds to wait after moving the camera")
     parser.add_argument("--app-args", default="", help="extra arguments passed to the example")
+    parser.add_argument("--timings", action="store_true", help="print per-pass GPU timings at each position")
     parser.add_argument("scene")
     parser.add_argument("views", type=triple, nargs="+", help="POS LOOK_AT pairs")
     args = parser.parse_args()
@@ -95,6 +96,13 @@ def main():
                 print(f"{fmt(pos):>18} {fmt(look):>18} {sum(fps)/len(fps):8.1f} {sum(ms)/len(ms):9.2f}")
             else:
                 print(f"{fmt(pos):>18} {fmt(look):>18} {'n/a':>8}")
+            if args.timings:
+                gpu = rpc(args.port, "microvox/status").get("gpu_ms", {})
+                total = sum(gpu.values())
+                for name, value in sorted(gpu.items(), key=lambda kv: -kv[1]):
+                    if value >= 0.05:
+                        print(f"{'':>8}{name:<44}{value:7.2f} ms")
+                print(f"{'':>8}{'sum of timed passes':<44}{total:7.2f} ms")
         try:
             rpc(args.port, "microvox/exit")
         except Exception:

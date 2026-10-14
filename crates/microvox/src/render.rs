@@ -18,13 +18,16 @@
 //! - The **shadow pipeline** is depth-only and runs for every shadow view
 //!   before Bevy's own shadow pass, so voxels cast shadows onto everything.
 //!
-//! Cameras with Bevy's `OcclusionCulling` (which needs `DepthPrepass`) get
-//! two-phase occlusion culling at brick granularity, mirroring Bevy's own
-//! scheme: the *early* pass draws the bricks that were visible last frame,
-//! Bevy then builds its depth pyramid from the resulting depth, and the
-//! *late* pass tests every other brick's bounds against that pyramid, draws
-//! the ones that are not hidden, and records this frame's visibility for the
-//! next early pass. Other cameras draw in a single frustum-culled pass.
+//! Camera views draw in two stages, like Bevy's own depth prepass: depth-only
+//! passes first, then one color pass with an equal-depth test, so every
+//! pixel runs the fragment shader exactly once however many bricks overlap
+//! it. Cameras with Bevy's `OcclusionCulling` (which needs `DepthPrepass`)
+//! split the depth stage in two, mirroring Bevy's scheme: the *early* pass
+//! draws the bricks that were visible last frame, Bevy then builds its depth
+//! pyramid from the resulting depth, and the *late* pass tests every other
+//! brick's bounds against that pyramid, draws the ones that are not hidden,
+//! and records this frame's visibility, which the color pass then draws.
+//! Other cameras draw one frustum-culled depth pass and the color pass.
 
 use std::sync::Arc;
 
@@ -45,6 +48,7 @@ use bevy::pbr::{
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::camera::ExtractedCamera;
+use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::render_resource::{
     BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
@@ -194,6 +198,11 @@ impl Plugin for VoxelRenderPlugin {
                     // The late pass tests against the freshly built pyramid.
                     draw_voxel_volumes_late
                         .after(early_downsample_depth)
+                        .before(main_opaque_pass_3d),
+                    // Shade once per pixel over the depth the passes above left.
+                    draw_voxel_volumes_color
+                        .after(draw_voxel_volumes_early)
+                        .after(draw_voxel_volumes_late)
                         .before(main_opaque_pass_3d),
                 ),
             );
@@ -404,15 +413,17 @@ fn pack_brick_faces(faces: &[[u16; 6]; BRICKS_PER_CHUNK]) -> [u32; 3 * BRICKS_PE
 
 // --- Pipelines -------------------------------------------------------------
 
-/// Which culling a pipeline variant performs.
+/// Which bricks a pipeline variant draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Phase {
-    /// Frustum culling only, for views without occlusion culling.
+    /// Everything in the frustum, for views without occlusion culling.
     Single,
-    /// Draws bricks that were visible last frame.
+    /// Bricks that were visible last frame.
     Early,
-    /// Tests the remaining bricks against the depth pyramid.
+    /// Remaining bricks that pass the depth pyramid test; records visibility.
     Late,
+    /// Bricks recorded visible this frame (the union of early and late).
+    Visible,
 }
 
 impl Phase {
@@ -421,8 +432,18 @@ impl Phase {
             Phase::Single => None,
             Phase::Early => Some("OCCLUSION_EARLY"),
             Phase::Late => Some("OCCLUSION_LATE"),
+            Phase::Visible => Some("OCCLUSION_VISIBLE"),
         }
     }
+}
+
+/// A camera pipeline variant: which bricks it draws and whether it shades.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CameraPipeline {
+    /// Depth only.
+    Depth(Phase),
+    /// Color with an equal-depth test against the depth passes.
+    Color(Phase),
 }
 
 #[derive(Resource)]
@@ -433,8 +454,8 @@ struct VoxelPipelines {
     task: Handle<Shader>,
     mesh: Handle<Shader>,
     fragment: Handle<Shader>,
-    /// Main pipelines, specialized on the same key Bevy uses for meshes.
-    by_key: HashMap<(MeshPipelineKey, Phase), CachedRenderPipelineId>,
+    /// Camera pipelines, specialized on the same key Bevy uses for meshes.
+    by_key: HashMap<(MeshPipelineKey, CameraPipeline), CachedRenderPipelineId>,
     /// Depth-only pipelines for shadow views, one per [`Phase`].
     shadow: [CachedRenderPipelineId; 3],
     /// 1×1 zero depth pyramid for views without one: it never occludes.
@@ -543,13 +564,25 @@ fn depth_stencil_state() -> DepthStencilState {
     }
 }
 
+/// Depth state for the color pass: shade only the surface the depth passes
+/// left in the buffer.
+fn equal_depth_state() -> DepthStencilState {
+    DepthStencilState {
+        depth_write_enabled: Some(false),
+        depth_compare: Some(CompareFunction::Equal),
+        ..depth_stencil_state()
+    }
+}
+
 /// The pipelines a camera view draws voxels with this frame.
 #[derive(Component)]
 struct VoxelViewPipelines {
-    /// Early pass with occlusion culling, or the single frustum-only pass.
+    /// Depth-only early pass (occlusion culling) or the single frustum pass.
     early: CachedRenderPipelineId,
-    /// Late pass, only for views with occlusion culling.
+    /// Depth-only late pass, only for views with occlusion culling.
     late: Option<CachedRenderPipelineId>,
+    /// Color pass over the bricks the depth passes drew.
+    color: CachedRenderPipelineId,
 }
 
 /// 3D camera views (excludes shadow-map views, which are also extracted views).
@@ -571,7 +604,7 @@ fn queue_voxel_pipelines(
         let Some(&key) = view_key_cache.get(&view.retained_view_entity) else {
             continue;
         };
-        let mut pipeline_for = |phase: Phase| {
+        let mut pipeline_for = |variant: CameraPipeline| {
             let VoxelPipelines {
                 layout,
                 task,
@@ -580,14 +613,33 @@ fn queue_voxel_pipelines(
                 by_key,
                 ..
             } = &mut *pipelines;
-            *by_key.entry((key, phase)).or_insert_with(|| {
+            *by_key.entry((key, variant)).or_insert_with(|| {
                 let view_layout = mesh_pipeline.get_view_layout(key.into());
                 let mut shader_defs = view_shader_defs(key, &mesh_pipeline);
+                let (phase, color) = match variant {
+                    CameraPipeline::Depth(phase) => (phase, false),
+                    CameraPipeline::Color(phase) => (phase, true),
+                };
                 if let Some(def) = phase.shader_def() {
                     shader_defs.push(def.into());
                 }
+                let fragment_state = color.then(|| FragmentState {
+                    shader: fragment.clone(),
+                    shader_defs: shader_defs.clone(),
+                    entry_point: Some("fragment".into()),
+                    targets: vec![Some(ColorTargetState {
+                        format: key.target_format(),
+                        blend: None,
+                        write_mask: ColorWrites::ALL,
+                    })],
+                    ..default()
+                });
                 pipeline_cache.queue_mesh_pipeline(MeshPipelineDescriptor {
-                    label: Some("microvox_mesh_pipeline".into()),
+                    label: Some(if color {
+                        "microvox_color_pipeline".into()
+                    } else {
+                        "microvox_depth_pipeline".into()
+                    }),
                     layout: vec![
                         view_layout.main_layout.clone(),
                         view_layout.binding_array_layout.clone(),
@@ -612,35 +664,31 @@ fn queue_voxel_pipelines(
                         cull_mode: Some(Face::Back),
                         ..default()
                     },
-                    depth_stencil: Some(depth_stencil_state()),
+                    depth_stencil: Some(if color {
+                        equal_depth_state()
+                    } else {
+                        depth_stencil_state()
+                    }),
                     multisample: MultisampleState {
                         count: key.msaa_samples(),
                         ..default()
                     },
-                    fragment: Some(FragmentState {
-                        shader: fragment.clone(),
-                        shader_defs,
-                        entry_point: Some("fragment".into()),
-                        targets: vec![Some(ColorTargetState {
-                            format: key.target_format(),
-                            blend: None,
-                            write_mask: ColorWrites::ALL,
-                        })],
-                        ..default()
-                    }),
+                    fragment: fragment_state,
                     zero_initialize_workgroup_memory: false,
                 })
             })
         };
         let view_pipelines = if occlusion_culling {
             VoxelViewPipelines {
-                early: pipeline_for(Phase::Early),
-                late: Some(pipeline_for(Phase::Late)),
+                early: pipeline_for(CameraPipeline::Depth(Phase::Early)),
+                late: Some(pipeline_for(CameraPipeline::Depth(Phase::Late))),
+                color: pipeline_for(CameraPipeline::Color(Phase::Visible)),
             }
         } else {
             VoxelViewPipelines {
-                early: pipeline_for(Phase::Single),
+                early: pipeline_for(CameraPipeline::Depth(Phase::Single)),
                 late: None,
+                color: pipeline_for(CameraPipeline::Color(Phase::Single)),
             }
         };
         commands.entity(entity).insert(view_pipelines);
@@ -905,8 +953,8 @@ type VoxelViewQuery = (
     Option<&'static MainPassResolutionOverride>,
 );
 
-/// Early pass: bricks visible last frame (or everything in the frustum for
-/// views without occlusion culling).
+/// Early depth pass: bricks visible last frame (or everything in the frustum
+/// for views without occlusion culling).
 fn draw_voxel_volumes_early(
     view: ViewQuery<VoxelViewQuery>,
     render_context: RenderContext,
@@ -918,15 +966,16 @@ fn draw_voxel_volumes_early(
     draw_voxel_pass(
         view,
         pipeline,
-        "microvox_early_pass",
+        false,
+        "microvox_early_depth_pass",
         render_context,
         &pipeline_cache,
         &scene,
     );
 }
 
-/// Late pass: bricks that were hidden last frame but pass the depth pyramid
-/// test now. Also records this frame's visibility.
+/// Late depth pass: bricks that were hidden last frame but pass the depth
+/// pyramid test now. Also records this frame's visibility.
 fn draw_voxel_volumes_late(
     view: ViewQuery<VoxelViewQuery, With<ViewDepthPyramid>>,
     render_context: RenderContext,
@@ -940,7 +989,28 @@ fn draw_voxel_volumes_late(
     draw_voxel_pass(
         view,
         pipeline,
-        "microvox_late_pass",
+        false,
+        "microvox_late_depth_pass",
+        render_context,
+        &pipeline_cache,
+        &scene,
+    );
+}
+
+/// Color pass: shades the bricks the depth passes drew, once per pixel.
+fn draw_voxel_volumes_color(
+    view: ViewQuery<VoxelViewQuery>,
+    render_context: RenderContext,
+    pipeline_cache: Res<PipelineCache>,
+    scene: Res<VoxelGpuScene>,
+) {
+    let view = view.into_inner();
+    let pipeline = view.5.color;
+    draw_voxel_pass(
+        view,
+        pipeline,
+        true,
+        "microvox_color_pass",
         render_context,
         &pipeline_cache,
         &scene,
@@ -950,6 +1020,7 @@ fn draw_voxel_volumes_late(
 fn draw_voxel_pass(
     (camera, target, depth, mesh_view, voxel_view, _, resolution_override): <VoxelViewQuery as bevy::ecs::query::QueryData>::Item<'_, '_>,
     pipeline_id: CachedRenderPipelineId,
+    color: bool,
     label: &'static str,
     mut render_context: RenderContext,
     pipeline_cache: &PipelineCache,
@@ -962,14 +1033,25 @@ fn draw_voxel_pass(
         return;
     };
 
+    let diagnostics = render_context.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let color_attachment = color.then(|| target.get_color_attachment());
     let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &[Some(target.get_color_attachment())],
+        color_attachments: match &color_attachment {
+            Some(attachment) => std::slice::from_ref(attachment),
+            None => &[],
+        }
+        .iter()
+        .map(|a| Some(a.clone()))
+        .collect::<Vec<_>>()
+        .as_slice(),
         depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    let span = diagnostics.pass_span(&mut pass, label);
     pass.set_render_pipeline(pipeline);
     pass.set_bind_group(0, &mesh_view.main, &mesh_view.main_offsets);
     pass.set_bind_group(1, &mesh_view.binding_array, &[]);
@@ -980,6 +1062,7 @@ fn draw_voxel_pass(
         pass.set_camera_viewport(&viewport);
     }
     pass.draw_mesh_tasks(scene.chunk_count, 1, 1);
+    span.end(&mut pass);
 }
 
 /// Shadow views belonging to the current view: the directional-light
@@ -1075,6 +1158,8 @@ fn draw_voxel_shadow_pass(
     let Some(pipeline) = pipeline_cache.get_render_pipeline(pipeline_id) else {
         return;
     };
+    let diagnostics = render_context.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
     let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("microvox_shadow_pass"),
         color_attachments: &[],
@@ -1083,7 +1168,9 @@ fn draw_voxel_shadow_pass(
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    let span = diagnostics.pass_span(&mut pass, "microvox_shadow_pass");
     pass.set_render_pipeline(pipeline);
     pass.set_bind_group(0, &bind_group.0, &[]);
     pass.draw_mesh_tasks(scene.chunk_count, 1, 1);
+    span.end(&mut pass);
 }

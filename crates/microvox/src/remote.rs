@@ -6,7 +6,7 @@
 //!
 //! | method                | params                                      | result |
 //! |-----------------------|---------------------------------------------|--------|
-//! | `microvox/status`     | none                                        | volume and chunk counts, plus `fps` and `frame_time_ms` when `FrameTimeDiagnosticsPlugin` is active |
+//! | `microvox/status`     | none                                        | volume and chunk counts, plus `fps`, `frame_time_ms` and per-pass `gpu_ms` when the diagnostics plugins are active |
 //! | `microvox/camera`     | `{"position": [x,y,z], "look_at": [x,y,z]}` | cameras moved |
 //! | `microvox/screenshot` | `{"path": "shot.png"}`                      | the path, written a frame later |
 //! | `microvox/exit`       | none                                        | `true` |
@@ -68,6 +68,11 @@ fn status(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
         "chunks": stats.chunks,
         "faces": stats.faces,
     });
+    let mut sky_lights = world.query::<&crate::sky::StaticSkyLight>();
+    let frozen: Vec<bool> = sky_lights.iter(world).map(|s| s.is_frozen()).collect();
+    if !frozen.is_empty() {
+        status["sky_light_frozen"] = json!(frozen);
+    }
     if let Some(diagnostics) = world.get_resource::<DiagnosticsStore>() {
         let smoothed = |path: &DiagnosticPath| diagnostics.get(path).and_then(|d| d.smoothed());
         if let Some(fps) = smoothed(&FrameTimeDiagnosticsPlugin::FPS) {
@@ -75,6 +80,21 @@ fn status(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
         }
         if let Some(frame_time) = smoothed(&FrameTimeDiagnosticsPlugin::FRAME_TIME) {
             status["frame_time_ms"] = json!(frame_time);
+        }
+        // GPU time per render pass from RenderDiagnosticsPlugin, in ms.
+        let mut gpu = serde_json::Map::new();
+        for diagnostic in diagnostics.iter() {
+            let path = diagnostic.path().as_str();
+            if let Some(name) = path
+                .strip_prefix("render/")
+                .and_then(|p| p.strip_suffix("/elapsed_gpu"))
+                && let Some(ms) = diagnostic.smoothed()
+            {
+                gpu.insert(name.to_owned(), json!(ms));
+            }
+        }
+        if !gpu.is_empty() {
+            status["gpu_ms"] = Value::Object(gpu);
         }
     }
     Ok(status)

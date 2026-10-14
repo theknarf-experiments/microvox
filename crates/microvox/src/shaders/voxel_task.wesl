@@ -204,6 +204,11 @@ fn task(
         visible_now[brick] = u32(visible);
         draw = visible && !was_visible;
     }
+    @if(OCCLUSION_VISIBLE) {
+        // The color pass: everything the early and late passes drew, which
+        // the late pass has just recorded.
+        draw = in_view && was_visible;
+    }
     if !draw {
         slices = 0u;
     }

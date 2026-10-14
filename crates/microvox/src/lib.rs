@@ -20,6 +20,7 @@ pub mod offscreen;
 #[cfg(feature = "remote")]
 pub mod remote;
 mod render;
+pub mod sky;
 mod vox;
 
 use bevy::prelude::*;
@@ -31,6 +32,7 @@ pub use offscreen::{OffscreenPlugin, OffscreenTarget, request_screenshot};
 #[cfg(feature = "remote")]
 pub use remote::RemoteControlPlugin;
 pub use render::{VolumeStats, VoxelVolume};
+pub use sky::{StaticSkyLight, StaticSkyLightPlugin};
 pub use vox::{BLOCK_SIZE, VoxLoadError, VoxLoader, VoxModel};
 
 /// Adds Microvox functionality to a Bevy application.
