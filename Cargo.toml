@@ -12,3 +12,9 @@ rust-version = "1.97.1"
 [workspace.dependencies]
 bevy = { version = "0.20", default-features = false, features = ["std"] }
 microvox = { path = "crates/microvox" }
+
+# wgpu-core 30.0.1 with vendor/wgpu-core-30.0.1-metal-clear-chunks.patch applied:
+# splits wgpu's zero-initialisation pre-pass so no Metal command buffer holds
+# 15+ render passes (which permanently slows geometry processing on Apple GPUs).
+[patch.crates-io]
+wgpu-core = { path = "vendor/wgpu-core" }

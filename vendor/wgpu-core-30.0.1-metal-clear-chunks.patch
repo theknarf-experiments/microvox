@@ -1,0 +1,77 @@
+diff --color -ru -x . /Users/knarf/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/command/memory_init.rs vendor/wgpu-core/src/command/memory_init.rs
+--- /Users/knarf/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/command/memory_init.rs	2006-07-24 03:21:28
++++ vendor/wgpu-core/src/command/memory_init.rs	2026-10-14 18:28:53
+@@ -267,6 +267,13 @@
+         profiling::scope!("initialize_texture_memory");
+ 
+         let mut ranges: Vec<TextureInitRange> = Vec::new();
++        // Each uninitialised sub-resource is cleared with its own render pass.
++        // On Apple GPUs a single Metal command buffer that contains 15 or more
++        // render passes permanently drops the whole process into a slower
++        // geometry-processing mode, so the pre-pass is split into command
++        // buffers holding at most `MAX_CLEARS_PER_PRE_PASS` clears.
++        const MAX_CLEARS_PER_PRE_PASS: u32 = 14;
++        let mut clears_in_chunk: u32 = 0;
+         for texture_use in self.texture_memory_actions.drain_init_actions() {
+             let mut initialization_status = texture_use.texture.initialization_status.write();
+             let use_range = texture_use.range;
+@@ -297,6 +304,18 @@
+ 
+             // TODO: Could we attempt some range collapsing here?
+             for range in ranges.drain(..) {
++                let subresources = range.layer_range.end - range.layer_range.start;
++                if clears_in_chunk > 0 && clears_in_chunk + subresources > MAX_CLEARS_PER_PRE_PASS {
++                    if let Err(e) = self.encoder.close_and_insert_at(self.pre_pass_chunks) {
++                        panic!("{e}");
++                    }
++                    self.pre_pass_chunks += 1;
++                    if let Err(e) = self.encoder.open_pass(Some("(wgpu internal) Transit")) {
++                        panic!("{e}");
++                    }
++                    clears_in_chunk = 0;
++                }
++                clears_in_chunk += subresources;
+                 let clear_result = clear_texture(
+                     &texture_use.texture,
+                     range,
+diff --color -ru -x . /Users/knarf/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/command/mod.rs vendor/wgpu-core/src/command/mod.rs
+--- /Users/knarf/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/command/mod.rs	2006-07-24 03:21:28
++++ vendor/wgpu-core/src/command/mod.rs	2026-10-14 18:31:23
+@@ -682,6 +682,7 @@
+     ///
+     /// [l]: InnerCommandEncoder::list
+     /// [`DeferredQuerySetResolve::insertion_point`]: query::DeferredQuerySetResolve::insertion_point
++    #[allow(dead_code)]
+     pub(crate) fn close_and_push_front(&mut self) -> Result<(), DeviceError> {
+         self.close_and_insert_at(0)
+     }
+@@ -826,6 +827,9 @@
+ /// the fields in this struct. This is the "built" counterpart to that type.
+ pub(crate) struct BakedCommands {
+     pub(crate) encoder: InnerCommandEncoder,
++    /// Number of zero-initialisation pre-pass command buffers already inserted
++    /// at the front of the encoder's list (see `initialize_texture_memory`).
++    pub(crate) pre_pass_chunks: usize,
+     pub(crate) trackers: Tracker,
+     pub(crate) temp_resources: Vec<TempResource>,
+     pub(crate) indirect_draw_validation_resources: crate::indirect_validation::DrawResources,
+@@ -876,6 +880,7 @@
+ impl CommandBufferMutable {
+     pub(crate) fn into_baked_commands(self) -> BakedCommands {
+         BakedCommands {
++            pre_pass_chunks: 0,
+             encoder: self.encoder,
+             trackers: self.trackers,
+             temp_resources: self.temp_resources,
+diff --color -ru -x . /Users/knarf/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/queue.rs vendor/wgpu-core/src/device/queue.rs
+--- /Users/knarf/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/queue.rs	2006-07-24 03:21:28
++++ vendor/wgpu-core/src/device/queue.rs	2026-10-14 18:28:53
+@@ -1477,7 +1477,7 @@
+                             &submission.snatch_guard,
+                         );
+ 
+-                        if let Err(e) = baked.encoder.close_and_push_front() {
++                        if let Err(e) = baked.encoder.close_and_insert_at(baked.pre_pass_chunks) {
+                             break 'error Err(e.into());
+                         }
+ 
