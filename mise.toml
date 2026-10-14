@@ -8,11 +8,11 @@ rust = "1.99.0"
 
 [tasks.run]
 description = "Run the example with a window"
-run = "cargo run -p microvox-example"
+run = "cargo run"
 
 [tasks."run:headless"]
 description = "Run the example without a window, controllable via scripts/microvox-ctl.py"
-run = "cargo run -p microvox-example -- --headless"
+run = "cargo run -- --headless"
 
 [tasks.ctl]
 description = "Control a running example over the Bevy Remote Protocol (status, wait, camera, screenshot, exit, rpc)"

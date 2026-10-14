@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/microvox", "crates/example", "crates/voxelize"]
+# `cargo run` at the workspace root runs the example app.
+default-members = ["crates/example"]
 resolver = "3"
 
 [workspace.package]
