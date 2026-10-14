@@ -29,6 +29,12 @@ inside one internal "Pre Pass"/"Transit" command buffer. Bevy trips it with:
 Either one made this example permanently ~4 ms/frame slower at every
 resolution, which showed up as "the sky light costs 4 ms even when frozen".
 
+The same slow mode is also entered by submitting thousands of separate
+staging copies (`Queue::write_buffer` calls) in one frame: 256 copies were
+fine, ~1,000 borderline and 4,096 triggered it. The renderer therefore writes
+chunk uploads as one copy per run of consecutive slots; this patch does not
+cover that route.
+
 ### What the patch does
 
 `BakedCommands::initialize_texture_memory` now closes the pre-pass command
