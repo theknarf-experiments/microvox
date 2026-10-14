@@ -9,6 +9,11 @@
 //! offscreen image. Either mode starts the Bevy Remote Protocol on
 //! 127.0.0.1:15702, so `scripts/microvox-ctl.py` can move the camera, take
 //! screenshots, and exit the app.
+//!
+//! `--scene <name>` shows a single `.vox` scene instead of the model row:
+//! `sponza` / `bistro` (after `mise run scenes:voxelize`), a MagicaVoxel
+//! sample such as `castle`, `room`, `cars`, or any path under `assets/`.
+//! `--voxel-size <meters>` sets the voxel size for that scene (default 0.1).
 
 use std::time::Duration;
 
@@ -33,8 +38,45 @@ use microvox::{
 /// finds models no matter where it is launched from.
 const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets");
 
+/// What the example shows.
+#[derive(Resource, Clone, Debug)]
+enum Scene {
+    /// The row of MagicaVoxel example models.
+    ModelRow,
+    /// One `.vox` file (asset path) at the given voxel size.
+    Vox { path: String, voxel_size: f32 },
+}
+
+fn parse_args() -> (bool, Scene) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let headless = args.iter().any(|a| a == "--headless");
+    let value = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let voxel_size = value("--voxel-size")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.1);
+    let scene = match value("--scene") {
+        None => Scene::ModelRow,
+        Some(name) => {
+            let path = if name.contains('/') || name.ends_with(".vox") {
+                name
+            } else if matches!(name.as_str(), "sponza" | "bistro") {
+                format!("scenes/{name}.vox")
+            } else {
+                format!("scenes/downloads/magicavoxel/vox/{name}.vox")
+            };
+            Scene::Vox { path, voxel_size }
+        }
+    };
+    (headless, scene)
+}
+
 fn main() {
-    let headless = std::env::args().any(|arg| arg == "--headless");
+    let (headless, scene) = parse_args();
     let asset_plugin = AssetPlugin {
         file_path: ASSET_DIR.into(),
         ..default()
@@ -65,6 +107,7 @@ fn main() {
     app.add_plugins((MicrovoxPlugin, RemoteControlPlugin::default()))
         // The atmosphere's environment map provides ambient light instead.
         .insert_resource(GlobalAmbientLight::NONE)
+        .insert_resource(scene)
         .add_systems(Startup, setup)
         .run();
 }
@@ -88,16 +131,31 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut scattering_mediums: ResMut<Assets<ScatteringMedium>>,
     offscreen: Option<Res<OffscreenTarget>>,
+    scene: Res<Scene>,
 ) {
-    for (path, x, voxel_size) in MODELS {
-        commands.spawn((
-            VoxelVolume {
-                model: asset_server.load(*path),
-                voxel_size: *voxel_size,
-            },
-            Transform::from_xyz(*x, 0.0, 0.0),
-            Name::new(*path),
-        ));
+    match &*scene {
+        Scene::ModelRow => {
+            for (path, x, voxel_size) in MODELS {
+                commands.spawn((
+                    VoxelVolume {
+                        model: asset_server.load(*path),
+                        voxel_size: *voxel_size,
+                    },
+                    Transform::from_xyz(*x, 0.0, 0.0),
+                    Name::new(*path),
+                ));
+            }
+        }
+        Scene::Vox { path, voxel_size } => {
+            commands.spawn((
+                VoxelVolume {
+                    model: asset_server.load(path.clone()),
+                    voxel_size: *voxel_size,
+                },
+                Transform::from_xyz(0.0, 0.0, 0.0),
+                Name::new(path.clone()),
+            ));
+        }
     }
 
     // A plain Bevy mesh, so the voxels are drawn into the same depth buffer

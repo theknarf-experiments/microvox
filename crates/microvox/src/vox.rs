@@ -1,54 +1,127 @@
 //! MagicaVoxel `.vox` loading.
+//!
+//! Files may contain a scene graph (`nTRN` / `nGRP` / `nSHP` chunks) that
+//! places many models, which is how MagicaVoxel saves scenes larger than one
+//! 256³ model and how the microvox voxelizer writes big scenes. The loader
+//! flattens that graph into one sparse Y-up grid of 32³ blocks, so large
+//! but mostly empty scenes cost memory only where voxels exist.
 
 use bevy::asset::{AssetLoader, LoadContext, io::Reader};
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use core::fmt;
 
-/// A dense voxel grid loaded from a MagicaVoxel file, converted to Bevy's
-/// Y-up coordinate system.
+/// Edge length of the sparse storage blocks. Equal to the render chunk size so
+/// chunks map 1:1 onto blocks.
+pub const BLOCK_SIZE: u32 = 32;
+const BLOCK_VOXELS: usize = (BLOCK_SIZE * BLOCK_SIZE * BLOCK_SIZE) as usize;
+
+/// A voxel grid loaded from a MagicaVoxel file, converted to Bevy's Y-up
+/// coordinate system with its minimum corner at the origin.
 ///
-/// Voxel `(x, y, z)` lives at index `x + size.x * (y + size.y * z)`. A value
-/// of `0` is empty; any other value `v` refers to `palette[v - 1]`.
+/// A value of `0` is empty; any other value `v` refers to `palette[v - 1]`.
 #[derive(Asset, TypePath, Debug, Clone)]
 pub struct VoxModel {
     /// Grid dimensions in voxels, Y up.
     pub size: UVec3,
-    /// Dense voxel data, `0` = empty, otherwise palette index plus one.
-    pub voxels: Vec<u8>,
-    /// Linear RGBA palette, 255 usable entries (`voxels` value minus one).
+    /// Linear RGBA palette, 255 usable entries (`voxel value - 1`).
     pub palette: Vec<[f32; 4]>,
+    /// Number of non-empty voxels.
+    pub voxel_count: usize,
+    /// Occupied 32³ blocks keyed by block coordinate (`voxel >> 5`).
+    blocks: HashMap<IVec3, Box<[u8; BLOCK_VOXELS]>>,
 }
 
 impl VoxModel {
-    /// Voxel value at `pos`, or `0` when outside the grid.
+    /// Voxel value at `pos`, or `0` when outside the grid or in an empty block.
     #[inline]
     pub fn get(&self, pos: IVec3) -> u8 {
         if pos.cmplt(IVec3::ZERO).any() || pos.cmpge(self.size.as_ivec3()).any() {
             return 0;
         }
-        let p = pos.as_uvec3();
-        self.voxels[(p.x + self.size.x * (p.y + self.size.y * p.z)) as usize]
+        match self.blocks.get(&(pos >> 5)) {
+            Some(block) => block[block_index(pos)],
+            None => 0,
+        }
     }
 
-    /// Builds a model from parsed `.vox` data, taking the first model in the
-    /// file. MagicaVoxel is Z-up; this maps `(x, y, z)` to Bevy's
-    /// `(x, z, size.y - 1 - y)`, which preserves handedness.
-    pub fn from_dot_vox(data: &dot_vox::DotVoxData) -> Result<Self, VoxLoadError> {
-        let model = data.models.first().ok_or(VoxLoadError::NoModels)?;
-        let size = UVec3::new(model.size.x, model.size.z, model.size.y);
-        let mut voxels = vec![0u8; (size.x * size.y * size.z) as usize];
-        for v in &model.voxels {
-            let x = v.x as u32;
-            let y = v.z as u32;
-            let z = model.size.y - 1 - v.y as u32;
-            if x >= size.x || y >= size.y || z >= size.z {
-                continue;
+    /// Coordinates of every occupied block, in block units.
+    pub fn block_coords(&self) -> impl Iterator<Item = IVec3> + '_ {
+        self.blocks.keys().copied()
+    }
+
+    /// Builds a model from a dense Y-up grid laid out as
+    /// `x + size.x * (y + size.y * z)`.
+    pub fn from_dense(size: UVec3, voxels: &[u8], palette: Vec<[f32; 4]>) -> Self {
+        let mut builder = Builder::default();
+        for z in 0..size.z {
+            for y in 0..size.y {
+                for x in 0..size.x {
+                    let v = voxels[(x + size.x * (y + size.y * z)) as usize];
+                    if v != 0 {
+                        builder.set(IVec3::new(x as i32, y as i32, z as i32), v);
+                    }
+                }
             }
-            // `i` is already zero-based in dot_vox (the file stores it
-            // one-based, with 0 meaning empty); we store it one-based again
-            // so 0 can mean empty here too.
-            voxels[(x + size.x * (y + size.y * z)) as usize] = v.i.min(254) + 1;
         }
+        builder.finish(palette)
+    }
+
+    /// Builds a model from parsed `.vox` data.
+    ///
+    /// With a scene graph, every placed model is stamped into one grid; without
+    /// one, the first model is used. MagicaVoxel is Z-up; voxel `(x, y, z)`
+    /// maps to Bevy `(x, z, -y)` (plus an offset so the grid starts at zero),
+    /// which preserves handedness.
+    pub fn from_dot_vox(data: &dot_vox::DotVoxData) -> Result<Self, VoxLoadError> {
+        if data.models.is_empty() {
+            return Err(VoxLoadError::NoModels);
+        }
+        let mut placements = Vec::new();
+        if data.scenes.is_empty() {
+            placements.push(Placement {
+                model: 0,
+                translation: IVec3::ZERO,
+                rotation: IDENTITY,
+            });
+        } else {
+            walk_scene(data, 0, IVec3::ZERO, IDENTITY, &mut placements, 0);
+        }
+
+        // Stamp in Z-up world space first to find the bounds.
+        let mut world: HashMap<IVec3, u8> = HashMap::default();
+        for placement in &placements {
+            let Some(model) = data.models.get(placement.model as usize) else {
+                continue;
+            };
+            let size = IVec3::new(
+                model.size.x as i32,
+                model.size.y as i32,
+                model.size.z as i32,
+            );
+            let pivot = size / 2;
+            for v in &model.voxels {
+                let local = IVec3::new(v.x as i32, v.y as i32, v.z as i32) - pivot;
+                let p = placement.translation + rotate(placement.rotation, local);
+                world.insert(p, v.i.min(254) + 1);
+            }
+        }
+        if world.is_empty() {
+            return Err(VoxLoadError::Empty);
+        }
+        let mut min = IVec3::MAX;
+        let mut max = IVec3::MIN;
+        for p in world.keys() {
+            min = min.min(*p);
+            max = max.max(*p);
+        }
+
+        let mut builder = Builder::default();
+        for (p, v) in &world {
+            // Z-up to Y-up: bevy = (x, z, -y), shifted so the grid starts at 0.
+            builder.set(IVec3::new(p.x - min.x, p.z - min.z, max.y - p.y), *v);
+        }
+
         let mut palette: Vec<[f32; 4]> = data
             .palette
             .iter()
@@ -58,11 +131,106 @@ impl VoxModel {
             })
             .collect();
         palette.resize(256, [0.0; 4]);
-        Ok(Self {
-            size,
-            voxels,
+        Ok(builder.finish(palette))
+    }
+}
+
+#[inline]
+fn block_index(pos: IVec3) -> usize {
+    let local = pos & (BLOCK_SIZE as i32 - 1);
+    (local.x + (BLOCK_SIZE as i32) * (local.y + (BLOCK_SIZE as i32) * local.z)) as usize
+}
+
+#[derive(Default)]
+struct Builder {
+    blocks: HashMap<IVec3, Box<[u8; BLOCK_VOXELS]>>,
+    max: IVec3,
+    count: usize,
+}
+
+impl Builder {
+    fn set(&mut self, pos: IVec3, value: u8) {
+        self.max = self.max.max(pos);
+        self.count += 1;
+        self.blocks
+            .entry(pos >> 5)
+            .or_insert_with(|| Box::new([0; BLOCK_VOXELS]))[block_index(pos)] = value;
+    }
+
+    fn finish(self, palette: Vec<[f32; 4]>) -> VoxModel {
+        VoxModel {
+            size: if self.count == 0 {
+                UVec3::ZERO
+            } else {
+                (self.max + IVec3::ONE).as_uvec3()
+            },
             palette,
-        })
+            voxel_count: self.count,
+            blocks: self.blocks,
+        }
+    }
+}
+
+/// A signed-permutation rotation matrix, columns first.
+type Rotation = [[f32; 3]; 3];
+const IDENTITY: Rotation = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+fn rotate(r: Rotation, v: IVec3) -> IVec3 {
+    let m = Mat3::from_cols_array_2d(&r);
+    (m * v.as_vec3()).round().as_ivec3()
+}
+
+fn compose(parent: Rotation, child: Rotation) -> Rotation {
+    (Mat3::from_cols_array_2d(&parent) * Mat3::from_cols_array_2d(&child)).to_cols_array_2d()
+}
+
+struct Placement {
+    model: u32,
+    translation: IVec3,
+    rotation: Rotation,
+}
+
+fn walk_scene(
+    data: &dot_vox::DotVoxData,
+    node: u32,
+    translation: IVec3,
+    rotation: Rotation,
+    out: &mut Vec<Placement>,
+    depth: u32,
+) {
+    if depth > 64 {
+        return;
+    }
+    match data.scenes.get(node as usize) {
+        Some(dot_vox::SceneNode::Transform { frames, child, .. }) => {
+            let frame = frames.first();
+            let local_t = frame
+                .and_then(|f| f.position())
+                .map(|p| IVec3::new(p.x, p.y, p.z))
+                .unwrap_or(IVec3::ZERO);
+            let local_r = frame
+                .and_then(|f| f.orientation())
+                .map(|r| r.to_cols_array_2d())
+                .unwrap_or(IDENTITY);
+            let translation = translation + rotate(rotation, local_t);
+            let rotation = compose(rotation, local_r);
+            walk_scene(data, *child, translation, rotation, out, depth + 1);
+        }
+        Some(dot_vox::SceneNode::Group { children, .. }) => {
+            for child in children {
+                walk_scene(data, *child, translation, rotation, out, depth + 1);
+            }
+        }
+        Some(dot_vox::SceneNode::Shape { models, .. }) => {
+            for m in models {
+                out.push(Placement {
+                    model: m.model_id,
+                    translation,
+                    rotation,
+                });
+            }
+        }
+        None => {}
     }
 }
 
@@ -75,6 +243,8 @@ pub enum VoxLoadError {
     Parse(&'static str),
     /// The file contains no models.
     NoModels,
+    /// The file contains no voxels.
+    Empty,
 }
 
 impl fmt::Display for VoxLoadError {
@@ -83,6 +253,7 @@ impl fmt::Display for VoxLoadError {
             Self::Io(e) => write!(f, "could not read .vox file: {e}"),
             Self::Parse(e) => write!(f, "could not parse .vox file: {e}"),
             Self::NoModels => write!(f, ".vox file contains no models"),
+            Self::Empty => write!(f, ".vox file contains no voxels"),
         }
     }
 }
@@ -124,32 +295,113 @@ impl AssetLoader for VoxLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dot_vox::{Dict, DotVoxData, Frame, Model, SceneNode, ShapeModel, Size, Voxel};
+
+    fn data(models: Vec<Model>, scenes: Vec<SceneNode>) -> DotVoxData {
+        DotVoxData {
+            version: 150,
+            index_map: dot_vox::DEFAULT_INDEX_MAP.to_vec(),
+            models,
+            palette: dot_vox::DEFAULT_PALETTE.to_vec(),
+            materials: vec![],
+            scenes,
+            layers: vec![],
+        }
+    }
+
+    fn voxel(x: u8, y: u8, z: u8, i: u8) -> Voxel {
+        Voxel { x, y, z, i }
+    }
 
     #[test]
     fn converts_z_up_to_y_up() {
-        let data = dot_vox::DotVoxData {
-            version: 150,
-            index_map: dot_vox::DEFAULT_INDEX_MAP.to_vec(),
-            models: vec![dot_vox::Model {
-                size: dot_vox::Size { x: 2, y: 3, z: 4 },
-                voxels: vec![dot_vox::Voxel {
-                    x: 1,
-                    y: 0,
-                    z: 3,
-                    i: 7,
-                }],
+        let d = data(
+            vec![Model {
+                size: Size { x: 2, y: 3, z: 4 },
+                voxels: vec![voxel(1, 0, 3, 7), voxel(0, 2, 0, 1)],
             }],
-            palette: dot_vox::DEFAULT_PALETTE.to_vec(),
-            materials: vec![],
-            scenes: vec![],
-            layers: vec![],
-        };
-        let model = VoxModel::from_dot_vox(&data).unwrap();
+            vec![],
+        );
+        let model = VoxModel::from_dot_vox(&d).unwrap();
         assert_eq!(model.size, UVec3::new(2, 4, 3));
-        // vox y = 0 becomes bevy z = size.y - 1 = 2, vox z = 3 becomes bevy y = 3.
+        assert_eq!(model.voxel_count, 2);
+        // vox (1, 0, 3): y = 0 is the far end in Bevy z (size.y - 1 = 2), z = 3 is Bevy y.
         assert_eq!(model.get(IVec3::new(1, 3, 2)), 8);
-        assert_eq!(model.get(IVec3::new(0, 0, 0)), 0);
+        assert_eq!(model.get(IVec3::new(0, 0, 0)), 2);
         assert_eq!(model.get(IVec3::new(-1, 0, 0)), 0);
         assert_eq!(model.palette.len(), 256);
+    }
+
+    #[test]
+    fn scene_graph_places_models_by_center() {
+        // Two 2³ cubes, the second translated by 10 along vox x.
+        let cube = Model {
+            size: Size { x: 2, y: 2, z: 2 },
+            voxels: vec![voxel(0, 0, 0, 0), voxel(1, 1, 1, 0)],
+        };
+        let mut t = Dict::new();
+        t.insert("_t".into(), "10 0 0".into());
+        let scenes = vec![
+            SceneNode::Transform {
+                attributes: Dict::new(),
+                frames: vec![Frame::new(Dict::new())],
+                child: 1,
+                layer_id: 0,
+            },
+            SceneNode::Group {
+                attributes: Dict::new(),
+                children: vec![2, 4],
+            },
+            SceneNode::Transform {
+                attributes: Dict::new(),
+                frames: vec![Frame::new(Dict::new())],
+                child: 3,
+                layer_id: 0,
+            },
+            SceneNode::Shape {
+                attributes: Dict::new(),
+                models: vec![ShapeModel {
+                    model_id: 0,
+                    attributes: Dict::new(),
+                }],
+            },
+            SceneNode::Transform {
+                attributes: Dict::new(),
+                frames: vec![Frame::new(t)],
+                child: 5,
+                layer_id: 0,
+            },
+            SceneNode::Shape {
+                attributes: Dict::new(),
+                models: vec![ShapeModel {
+                    model_id: 0,
+                    attributes: Dict::new(),
+                }],
+            },
+        ];
+        let model = VoxModel::from_dot_vox(&data(vec![cube], scenes)).unwrap();
+        assert_eq!(model.voxel_count, 4);
+        // Bevy x spans 0..12 (two cubes 10 apart), y and z span 2.
+        assert_eq!(model.size, UVec3::new(12, 2, 2));
+        assert_eq!(model.get(IVec3::new(0, 0, 1)), 1);
+        assert_eq!(model.get(IVec3::new(10, 0, 1)), 1);
+        assert_eq!(model.get(IVec3::new(11, 1, 0)), 1);
+        assert_eq!(model.get(IVec3::new(5, 0, 0)), 0);
+    }
+
+    #[test]
+    fn dense_round_trip_across_blocks() {
+        let size = UVec3::new(40, 3, 33);
+        let mut voxels = vec![0u8; (size.x * size.y * size.z) as usize];
+        let idx = |x: u32, y: u32, z: u32| (x + size.x * (y + size.y * z)) as usize;
+        voxels[idx(39, 2, 32)] = 5;
+        voxels[idx(0, 0, 0)] = 9;
+        let model = VoxModel::from_dense(size, &voxels, vec![[1.0; 4]; 256]);
+        assert_eq!(model.size, size);
+        assert_eq!(model.voxel_count, 2);
+        assert_eq!(model.get(IVec3::new(39, 2, 32)), 5);
+        assert_eq!(model.get(IVec3::new(0, 0, 0)), 9);
+        assert_eq!(model.get(IVec3::new(32, 0, 0)), 0);
+        assert_eq!(model.block_coords().count(), 2);
     }
 }

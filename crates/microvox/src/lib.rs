@@ -31,7 +31,7 @@ pub use offscreen::{OffscreenPlugin, OffscreenTarget, request_screenshot};
 #[cfg(feature = "remote")]
 pub use remote::RemoteControlPlugin;
 pub use render::{VolumeStats, VoxelVolume};
-pub use vox::{VoxLoadError, VoxLoader, VoxModel};
+pub use vox::{BLOCK_SIZE, VoxLoadError, VoxLoader, VoxModel};
 
 /// Adds Microvox functionality to a Bevy application.
 ///

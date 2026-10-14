@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+#MISE description="Download the Sponza and Bistro glTF scenes and the MagicaVoxel sample scenes into assets/scenes/downloads"
+#MISE alias="scenes:dl"
+set -euo pipefail
+cd "$MISE_PROJECT_ROOT"
+
+dl="assets/scenes/downloads"
+mkdir -p "$dl"
+
+# --- Sponza: Khronos glTF sample (Crytek Sponza, CC BY 3.0 Frank Meinl / Crytek), ~54 MB.
+if [ ! -s "$dl/sponza/2.0/Sponza/glTF/Sponza.gltf" ]; then
+  echo "== Sponza (KhronosGroup/glTF-Sample-Models, 2.0/Sponza)"
+  rm -rf "$dl/sponza"
+  git clone --quiet --depth 1 --filter=blob:none --sparse \
+    https://github.com/KhronosGroup/glTF-Sample-Models.git "$dl/sponza"
+  git -C "$dl/sponza" sparse-checkout set 2.0/Sponza
+else
+  echo "== Sponza already present"
+fi
+
+# --- Bistro: Amazon Lumberyard Bistro (CC BY 4.0, 2017 Amazon Lumberyard) as converted
+# to glTF in zeux/niagara_bistro. Only the geometry and the base-color DDS textures are
+# fetched (~830 MB); normal/roughness maps are skipped.
+if [ ! -s "$dl/bistro/bistro.bin" ]; then
+  echo "== Bistro (zeux/niagara_bistro, geometry + base color textures)"
+  rm -rf "$dl/bistro"
+  git clone --quiet --depth 1 --filter=blob:none --no-checkout \
+    https://github.com/zeux/niagara_bistro.git "$dl/bistro"
+  git -C "$dl/bistro" sparse-checkout init --no-cone
+  git -C "$dl/bistro" sparse-checkout set bistro.gltf LICENSE README.md
+  git -C "$dl/bistro" checkout --quiet
+  # Pick the DDS files behind every base-color / diffuse texture.
+  python3 - "$dl/bistro/bistro.gltf" > "$dl/bistro/.base-color-textures" <<'PY'
+import json, sys
+g = json.load(open(sys.argv[1]))
+images, textures = g["images"], g["textures"]
+def image_uri(texture_index):
+    t = textures[texture_index]
+    dds = t.get("extensions", {}).get("MSFT_texture_dds")
+    return images[dds["source"] if dds else t["source"]]["uri"]
+uris = set()
+for m in g["materials"]:
+    for key, block in (
+        ("baseColorTexture", m.get("pbrMetallicRoughness", {})),
+        ("diffuseTexture", m.get("extensions", {}).get("KHR_materials_pbrSpecularGlossiness", {})),
+    ):
+        if key in block:
+            uris.add(image_uri(block[key]["index"]))
+print("\n".join(sorted(uris)))
+PY
+  git -C "$dl/bistro" sparse-checkout set --stdin < <(
+    printf '%s\n' bistro.gltf bistro.bin bistro-anim.bin LICENSE README.md
+    cat "$dl/bistro/.base-color-textures"
+  )
+  git -C "$dl/bistro" checkout --quiet
+else
+  echo "== Bistro already present"
+fi
+
+# --- MagicaVoxel sample scenes (castle, room, cars, doom, ...) from the 0.99.7.2 release zip.
+if [ ! -s "$dl/magicavoxel/vox/castle.vox" ]; then
+  echo "== MagicaVoxel 0.99.7.2 sample scenes"
+  rm -rf "$dl/magicavoxel"
+  mkdir -p "$dl/magicavoxel"
+  curl -sSfL -o "$dl/magicavoxel/MagicaVoxel-0.99.7.2-win64.zip" \
+    https://github.com/ephtracy/ephtracy.github.io/releases/download/0.99.7/MagicaVoxel-0.99.7.2-win64.zip
+  unzip -q -o "$dl/magicavoxel/MagicaVoxel-0.99.7.2-win64.zip" \
+    'MagicaVoxel-0.99.7.2-win64/vox/*' 'MagicaVoxel-0.99.7.2-win64/readme.txt' -d "$dl/magicavoxel/extract"
+  mv "$dl/magicavoxel/extract/MagicaVoxel-0.99.7.2-win64/vox" "$dl/magicavoxel/vox"
+  mv "$dl/magicavoxel/extract/MagicaVoxel-0.99.7.2-win64/readme.txt" "$dl/magicavoxel/readme.txt"
+  rm -rf "$dl/magicavoxel/extract" "$dl/magicavoxel/MagicaVoxel-0.99.7.2-win64.zip"
+else
+  echo "== MagicaVoxel samples already present"
+fi
+
+echo "done; downloads are in $dl"

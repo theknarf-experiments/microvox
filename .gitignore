@@ -7,3 +7,7 @@
 # Downloaded MagicaVoxel example models (run `mise run models:download`)
 /assets/models/vox/*
 !/assets/models/vox/.gitkeep
+
+# Downloaded and voxelized test scenes (run `mise run scenes:download` / `mise run scenes:voxelize`)
+/assets/scenes/*
+!/assets/scenes/.gitkeep

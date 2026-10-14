@@ -1,0 +1,23 @@
+[package]
+name = "microvox-voxelize"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Voxelizes glTF scenes into MagicaVoxel .vox files for microvox"
+
+[[bin]]
+name = "microvox-voxelize"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+color_quant = "2"
+ddsfile = "0.6"
+dot_vox = "5.2"
+glam = "0.31"
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "KHR_materials_pbrSpecularGlossiness"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rayon = "1"
+serde_json = "1"
+texture2ddecoder = "0.1"

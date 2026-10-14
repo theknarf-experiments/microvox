@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+#MISE description="Voxelize the downloaded Sponza and Bistro scenes into assets/scenes/*.vox (VOXEL_SIZE in meters, default 0.1)"
+#MISE depends=["scenes:download"]
+set -euo pipefail
+cd "$MISE_PROJECT_ROOT"
+
+voxel_size="${VOXEL_SIZE:-0.1}"
+dl="assets/scenes/downloads"
+
+cargo build --release -p microvox-voxelize
+voxelize="target/release/microvox-voxelize"
+
+echo "== Sponza (glTF is in meters)"
+"$voxelize" -i "$dl/sponza/2.0/Sponza/glTF/Sponza.gltf" -o assets/scenes/sponza.vox \
+  --voxel-size "$voxel_size"
+
+echo "== Bistro (glTF is in meters once node transforms apply)"
+"$voxelize" -i "$dl/bistro/bistro.gltf" -o assets/scenes/bistro.vox \
+  --voxel-size "$voxel_size"
+
+echo "== MagicaVoxel samples are used as-is from $dl/magicavoxel/vox"
+echo "done"

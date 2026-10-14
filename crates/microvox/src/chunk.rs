@@ -58,19 +58,19 @@ pub fn padded_index(p: UVec3) -> usize {
 }
 
 /// Splits `model` into chunks, dropping chunks that would emit no faces.
+///
+/// The model's sparse 32³ blocks line up with chunks, so only occupied blocks
+/// are visited.
 pub fn chunk_model(model: &VoxModel) -> Vec<ChunkData> {
-    let chunks_per_axis = (model.size + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    const _: () = assert!(CHUNK_SIZE == crate::vox::BLOCK_SIZE);
+    let mut coords: Vec<IVec3> = model.block_coords().collect();
+    coords.sort_unstable_by_key(|c| (c.z, c.y, c.x));
     let mut chunks = Vec::new();
     let mut bytes = vec![0u8; PADDED_VOXELS];
-
-    for cz in 0..chunks_per_axis.z {
-        for cy in 0..chunks_per_axis.y {
-            for cx in 0..chunks_per_axis.x {
-                let local_origin = (UVec3::new(cx, cy, cz) * CHUNK_SIZE).as_ivec3();
-                if let Some(chunk) = build_chunk(model, local_origin, &mut bytes) {
-                    chunks.push(chunk);
-                }
-            }
+    for coord in coords {
+        let local_origin = coord * CHUNK_SIZE as i32;
+        if let Some(chunk) = build_chunk(model, local_origin, &mut bytes) {
+            chunks.push(chunk);
         }
     }
     chunks
@@ -135,11 +135,8 @@ mod tests {
     use super::*;
 
     fn solid_box(size: UVec3) -> VoxModel {
-        VoxModel {
-            size,
-            voxels: vec![1; (size.x * size.y * size.z) as usize],
-            palette: vec![[1.0; 4]; 256],
-        }
+        let voxels = vec![1u8; (size.x * size.y * size.z) as usize];
+        VoxModel::from_dense(size, &voxels, vec![[1.0; 4]; 256])
     }
 
     #[test]
@@ -176,10 +173,12 @@ mod tests {
 
     #[test]
     fn empty_chunks_are_dropped() {
-        let mut model = solid_box(UVec3::new(2 * CHUNK_SIZE, 1, 1));
-        for v in &mut model.voxels[CHUNK_SIZE as usize..] {
+        let size = UVec3::new(2 * CHUNK_SIZE, 1, 1);
+        let mut voxels = vec![1u8; size.x as usize];
+        for v in &mut voxels[CHUNK_SIZE as usize..] {
             *v = 0;
         }
+        let model = VoxModel::from_dense(size, &voxels, vec![[1.0; 4]; 256]);
         let chunks = chunk_model(&model);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].local_origin, IVec3::ZERO);
