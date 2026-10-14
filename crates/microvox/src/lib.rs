@@ -31,7 +31,7 @@ pub use chunk::{BRICK_SIZE, CHUNK_SIZE, ChunkData, chunk_model, chunk_model_at};
 pub use offscreen::{OffscreenPlugin, OffscreenTarget, request_screenshot};
 #[cfg(feature = "remote")]
 pub use remote::RemoteControlPlugin;
-pub use render::{VolumeStats, VoxelVolume, VoxelWorld};
+pub use render::{VolumeStats, VoxelLighting, VoxelVolume, VoxelWorld};
 pub use sky::{StaticSkyLight, StaticSkyLightPlugin};
 pub use vox::{BLOCK_SIZE, VoxLoadError, VoxLoader, VoxModel};
 

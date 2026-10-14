@@ -18,8 +18,7 @@
 //! `--voxel-size <meters>` sets the voxel size for that scene (default 0.1).
 //!
 //! `--no-occlusion` disables Bevy's occlusion culling (and the voxel brick
-//! culling built on it), `--no-shadows` turns off shadow maps, and
-//! `--cascades <n>` sets the number of sun shadow cascades (default 3), and
+//! culling built on it), `--no-shadows` turns off the ray-traced sun shadows,
 //! `--no-atmosphere` drops the sky and its environment lighting,
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
 //! `--no-bloom` drops bloom, `--resolution WxH` sets the offscreen size
@@ -41,8 +40,8 @@ use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::dev_tools::fps_overlay::{FpsOverlayConfig, FpsOverlayPlugin};
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::light::{
-    Atmosphere, AtmosphereEnvironmentMapLight, CascadeShadowConfigBuilder, EnvironmentMapLight,
-    GlobalAmbientLight, SunDisk, atmosphere::ScatteringMedium, light_consts::lux,
+    Atmosphere, AtmosphereEnvironmentMapLight, EnvironmentMapLight, GlobalAmbientLight, SunDisk,
+    atmosphere::ScatteringMedium, light_consts::lux,
 };
 use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
@@ -52,7 +51,7 @@ use bevy::window::{ExitCondition, PresentMode, WindowResolution};
 use bevy::winit::WinitPlugin;
 use microvox::{
     MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin, StaticSkyLight,
-    StaticSkyLightPlugin, VoxelVolume, VoxelWorld,
+    StaticSkyLightPlugin, VoxelLighting, VoxelVolume, VoxelWorld,
 };
 
 /// The workspace `assets/` directory, resolved at compile time so the binary
@@ -64,7 +63,6 @@ const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets");
 struct Options {
     occlusion_culling: bool,
     shadows: bool,
-    cascades: usize,
     atmosphere: bool,
     sky_light: bool,
     /// Cubemap size of the atmosphere sky light.
@@ -99,9 +97,6 @@ fn parse_args() -> (bool, Scene, Options) {
     let options = Options {
         occlusion_culling: !args.iter().any(|a| a == "--no-occlusion"),
         shadows: !args.iter().any(|a| a == "--no-shadows"),
-        cascades: value_of("--cascades")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3),
         atmosphere: !args.iter().any(|a| a == "--no-atmosphere"),
         sky_light: !args.iter().any(|a| a == "--no-sky-light"),
         sky_light_size: value_of("--sky-light-size")
@@ -220,6 +215,9 @@ fn main() {
     .insert_resource(VoxelWorld {
         voxel_size: options.voxel_size,
     })
+    .insert_resource(VoxelLighting {
+        sun_shadows: options.shadows,
+    })
     .insert_resource(options)
     .add_systems(Startup, setup)
     .run();
@@ -281,27 +279,17 @@ fn setup(
             scattering_mediums.add(ScatteringMedium::earth(256, 256)),
         ));
     }
-    let mut sun = commands.spawn((
+    // Sun shadows are traced per pixel through the voxel world, so the light
+    // itself casts no shadow maps.
+    commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
-            shadow_maps_enabled: options.shadows,
+            shadow_maps_enabled: false,
             ..default()
         },
-        // Three cascades out to 150 m: enough for these scenes, and every
-        // cascade re-renders all voxels in its frustum.
-        CascadeShadowConfigBuilder {
-            num_cascades: options.cascades,
-            maximum_distance: 150.0,
-            ..default()
-        }
-        .build(),
         SunDisk::EARTH,
         Transform::from_xyz(1.0, 0.55, 0.45).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    if options.occlusion_culling {
-        // Also occlusion-cull the shadow cascades (meshes and voxel bricks).
-        sun.insert(OcclusionCulling);
-    }
 
     let mut camera = commands.spawn((
         Camera3d::default(),
@@ -369,13 +357,11 @@ fn spawn_toggle_text(mut commands: Commands) {
 fn handle_toggles(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    mut lights: Query<&mut DirectionalLight>,
+    mut lighting: ResMut<VoxelLighting>,
     cameras: Query<(Entity, Has<StaticSkyLight>, Has<Bloom>), With<Camera3d>>,
 ) {
     if keys.just_pressed(KeyCode::Digit1) {
-        for mut light in &mut lights {
-            light.shadow_maps_enabled = !light.shadow_maps_enabled;
-        }
+        lighting.sun_shadows = !lighting.sun_shadows;
     }
     if keys.just_pressed(KeyCode::Digit2) {
         for (camera, has_sky_light, _) in &cameras {
@@ -405,12 +391,12 @@ fn handle_toggles(
 }
 
 fn update_toggle_text(
-    lights: Query<&DirectionalLight>,
+    lighting: Res<VoxelLighting>,
     cameras: Query<(Has<StaticSkyLight>, Has<Bloom>), With<Camera3d>>,
     windows: Query<&Window>,
     mut text: Query<&mut Text, With<ToggleText>>,
 ) {
-    let shadows = lights.iter().any(|l| l.shadow_maps_enabled);
+    let shadows = lighting.sun_shadows;
     let (env_map, bloom) = cameras.iter().next().unwrap_or((false, false));
     let on_off = |v: bool| if v { "on" } else { "off" };
     let size = windows

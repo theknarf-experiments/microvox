@@ -1,10 +1,15 @@
 import bevy_pbr::render::{
-    mesh_types::MESH_FLAGS_SHADOW_RECEIVER_BIT,
+    clustered_forward as clustering,
+    mesh_view_bindings as view_bindings,
     mesh_view_bindings::view,
-    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
-    pbr_types::{STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT, pbr_input_new},
+    pbr_ambient as ambient,
+    pbr_functions::main_pass_post_lighting_processing,
+    pbr_lighting as lighting,
+    pbr_lighting::LAYER_BASE,
+    pbr_types::{PbrInput, STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT, pbr_input_new},
     view_transformations::{frag_coord_to_ndc, position_ndc_to_world},
 };
+@if(ENVIRONMENT_MAP) import bevy_pbr::light_probe::environment_map;
 
 enable wgpu_mesh_shader;
 
@@ -26,6 +31,11 @@ struct VoxelView {
     // Page table extent in chunks.
     table_size: vec3<u32>,
     orthographic: u32,
+    // FLAG_* bits.
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 struct ChunkMeta {
@@ -56,31 +66,22 @@ struct TaskPayload {
     dir_masks: array<u32, 16>,
 }
 
-// The main pipeline binds Bevy's mesh-view bind groups at 0 and 1, the
-// depth-only shadow pipeline has no view bind groups.
-@if(SHADOW_PASS) @group(0) @binding(0) var<uniform> voxel_view: VoxelView;
-@else @group(2) @binding(0) var<uniform> voxel_view: VoxelView;
+// Bevy's mesh-view bind groups are at 0 and 1; the voxel world is group 2.
+@group(2) @binding(0) var<uniform> voxel_view: VoxelView;
 // Chunk slots; `chunks[s]` and `voxels[s * PADDED_WORDS..]` describe slot s.
-@if(SHADOW_PASS) @group(0) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
-@else @group(2) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
-@if(SHADOW_PASS) @group(0) @binding(2) var<storage, read> voxels: array<u32>;
-@else @group(2) @binding(2) var<storage, read> voxels: array<u32>;
-@if(SHADOW_PASS) @group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
-@else @group(2) @binding(3) var<storage, read> palette: array<vec4<f32>>;
+@group(2) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
+@group(2) @binding(2) var<storage, read> voxels: array<u32>;
+@group(2) @binding(3) var<storage, read> palette: array<vec4<f32>>;
 // Bevy's depth pyramid (hierarchical Z, reverse depth, min-filtered) for
 // occlusion culling; a 1x1 zero texture when the view has none.
-@if(SHADOW_PASS) @group(0) @binding(4) var depth_pyramid: texture_2d<f32>;
-@else @group(2) @binding(4) var depth_pyramid: texture_2d<f32>;
+@group(2) @binding(4) var depth_pyramid: texture_2d<f32>;
 // Per-brick visibility from the previous frame, two words per slot.
-@if(SHADOW_PASS) @group(0) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
-@else @group(2) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
+@group(2) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
 // Dense chunk page table over `table_origin`/`table_size`: the slot of each
 // chunk coordinate, or NO_CHUNK.
-@if(SHADOW_PASS) @group(0) @binding(6) var<storage, read> page_table: array<u32>;
-@else @group(2) @binding(6) var<storage, read> page_table: array<u32>;
+@group(2) @binding(6) var<storage, read> page_table: array<u32>;
 // Slots of the resident chunks, one per task workgroup.
-@if(SHADOW_PASS) @group(0) @binding(7) var<storage, read> active_slots: array<u32>;
-@else @group(2) @binding(7) var<storage, read> active_slots: array<u32>;
+@group(2) @binding(7) var<storage, read> active_slots: array<u32>;
 
 const NO_CHUNK: u32 = 0xffffffffu;
 const CHUNK_SIZE: u32 = 32u;
@@ -103,9 +104,213 @@ const FACE_NORMALS = array<vec3<f32>, 6>(
     vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(0.0, 0.0, 1.0),
 );
 
-// Lights each voxel face with Bevy's PBR pipeline as a rough, non-metallic
-// surface, so shadows, atmosphere, environment maps, fog and tonemapping
-// match `StandardMaterial` exactly.
+// `VoxelView.flags` bits; keep in sync with render.rs.
+const FLAG_SUN_SHADOWS: u32 = 1u;
+
+// Longest shadow ray, in voxels.
+const MAX_SHADOW_T: f32 = 4096.0;
+// How far a ray start is pushed off its surface along the normal, in voxels.
+const SURFACE_OFFSET: f32 = 0.25;
+// Nudge past a cell boundary when entering the next traversal level.
+const EPS: f32 = 1e-3;
+
+// --- Voxel ray traversal -----------------------------------------------
+//
+// Rays walk the world in voxel units through three nested grids: the chunk
+// page table (32 voxels), the brick occupancy bits of a chunk (8 voxels) and
+// the voxels themselves. Empty chunks and bricks are skipped in one step.
+
+fn chunk_slot(c: vec3<i32>) -> u32 {
+    let p = c - voxel_view.table_origin;
+    let size = vec3<i32>(voxel_view.table_size);
+    if any(p < vec3<i32>(0)) || any(p >= size) {
+        return NO_CHUNK;
+    }
+    let q = vec3<u32>(p);
+    return page_table[q.x + voxel_view.table_size.x * (q.y + voxel_view.table_size.y * q.z)];
+}
+
+fn brick_occupied(slot: u32, b: vec3<i32>) -> bool {
+    let i = u32(b.x) + 4u * (u32(b.y) + 4u * u32(b.z));
+    let word = select(chunks[slot].brick_occupancy.x, chunks[slot].brick_occupancy.y, i >= 32u);
+    return ((word >> (i & 31u)) & 1u) != 0u;
+}
+
+// `local` is a voxel inside the chunk (0..32 per axis).
+fn voxel_solid(slot: u32, local: vec3<i32>) -> bool {
+    let p = vec3<u32>(local + vec3<i32>(1));
+    let i = p.x + PADDED_SIZE * (p.y + PADDED_SIZE * p.z);
+    let word = voxels[chunks[slot].data_offset + (i >> 2u)];
+    return ((word >> (8u * (i & 3u))) & 0xffu) != 0u;
+}
+
+// Distance along the ray to the next boundary of a cell on each axis.
+fn boundary_t(cell_min: vec3<f32>, cell_size: f32, origin: vec3<f32>, inv: vec3<f32>, step: vec3<i32>) -> vec3<f32> {
+    let next = cell_min + select(vec3<f32>(0.0), vec3<f32>(cell_size), step > vec3<i32>(0));
+    return select(vec3<f32>(1e30), (next - origin) * inv, step != vec3<i32>(0));
+}
+
+// Steps the cell along the axis whose boundary comes first; returns that t.
+fn advance(cell: ptr<function, vec3<i32>>, tmax: vec3<f32>, step: vec3<i32>) -> f32 {
+    if tmax.x <= tmax.y && tmax.x <= tmax.z {
+        (*cell).x += step.x;
+        return tmax.x;
+    } else if tmax.y <= tmax.z {
+        (*cell).y += step.y;
+        return tmax.y;
+    }
+    (*cell).z += step.z;
+    return tmax.z;
+}
+
+fn traverse_brick(
+    slot: u32, chunk_min: vec3<i32>, brick: vec3<i32>,
+    origin: vec3<f32>, dir: vec3<f32>, inv: vec3<f32>, step: vec3<i32>,
+    t_enter: f32, t_exit: f32,
+) -> bool {
+    let brick_min = brick * 8;
+    let p = origin + dir * (t_enter + EPS) - vec3<f32>(chunk_min);
+    var v = clamp(vec3<i32>(floor(p)), brick_min, brick_min + vec3<i32>(7));
+    var t = t_enter;
+    for (var i = 0u; i < 24u; i++) {
+        if voxel_solid(slot, v) {
+            return true;
+        }
+        let tmax = boundary_t(vec3<f32>(chunk_min + v), 1.0, origin, inv, step);
+        t = advance(&v, tmax, step);
+        if t >= t_exit || any(v < brick_min) || any(v > brick_min + vec3<i32>(7)) {
+            return false;
+        }
+    }
+    return false;
+}
+
+fn traverse_chunk(
+    slot: u32, chunk: vec3<i32>,
+    origin: vec3<f32>, dir: vec3<f32>, inv: vec3<f32>, step: vec3<i32>,
+    t_enter: f32, t_exit: f32,
+) -> bool {
+    let chunk_min = chunk * 32;
+    let p = origin + dir * (t_enter + EPS) - vec3<f32>(chunk_min);
+    var b = clamp(vec3<i32>(floor(p / 8.0)), vec3<i32>(0), vec3<i32>(3));
+    var t = t_enter;
+    for (var i = 0u; i < 12u; i++) {
+        let tmax = boundary_t(vec3<f32>(chunk_min + b * 8), 8.0, origin, inv, step);
+        let t_next = min(min(tmax.x, tmax.y), tmax.z);
+        if brick_occupied(slot, b)
+            && traverse_brick(slot, chunk_min, b, origin, dir, inv, step, t, min(t_next, t_exit)) {
+            return true;
+        }
+        t = advance(&b, tmax, step);
+        if t >= t_exit || any(b < vec3<i32>(0)) || any(b > vec3<i32>(3)) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// True when a solid voxel lies on the ray within `max_t` voxels.
+fn ray_occluded(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> bool {
+    let inv = select(vec3<f32>(1e30), 1.0 / dir, dir != vec3<f32>(0.0));
+    let step = vec3<i32>(sign(dir));
+    var cell = vec3<i32>(floor(origin / 32.0));
+    var t = 0.0;
+    for (var i = 0u; i < 256u; i++) {
+        let tmax = boundary_t(vec3<f32>(cell * 32), 32.0, origin, inv, step);
+        let t_exit = min(min(tmax.x, tmax.y), tmax.z);
+        let slot = chunk_slot(cell);
+        if slot != NO_CHUNK
+            && traverse_chunk(slot, cell, origin, dir, inv, step, t, min(t_exit, max_t)) {
+            return true;
+        }
+        t = advance(&cell, tmax, step);
+        if t >= max_t {
+            return false;
+        }
+        // Past the page table and heading away from it: nothing left to hit.
+        let p = cell - voxel_view.table_origin;
+        let size = vec3<i32>(voxel_view.table_size);
+        if any((p < vec3<i32>(0)) & (step <= vec3<i32>(0))) || any((p >= size) & (step >= vec3<i32>(0))) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// --- Lighting -------------------------------------------------------------
+
+// Bevy's PBR lighting without its shadow maps: the sun is shadowed by a ray
+// through the voxel world, point and spot lights are unshadowed for now, and
+// the environment map and ambient light are Bevy's.
+fn voxel_lighting(in: PbrInput) -> vec4<f32> {
+    let base_color = in.material.base_color;
+    let metallic = in.material.metallic;
+    let perceptual_roughness = in.material.perceptual_roughness;
+    let roughness = lighting::perceptualRoughnessToRoughness(perceptual_roughness);
+    let NdotV = max(dot(in.N, in.V), 0.0001);
+    let R = reflect(-in.V, in.N);
+    let diffuse_color = base_color.rgb * (1.0 - metallic);
+    let F0_dielectric = vec3<f32>(0.04);
+    let F0 = mix(F0_dielectric, base_color.rgb, metallic);
+    let F_ab = lighting::F_AB(perceptual_roughness, NdotV);
+
+    var lighting_input: lighting::LightingInput;
+    lighting_input.layers[LAYER_BASE].NdotV = NdotV;
+    lighting_input.layers[LAYER_BASE].N = in.N;
+    lighting_input.layers[LAYER_BASE].R = R;
+    lighting_input.layers[LAYER_BASE].perceptual_roughness = perceptual_roughness;
+    lighting_input.layers[LAYER_BASE].roughness = roughness;
+    lighting_input.P = in.world_position.xyz;
+    lighting_input.V = in.V;
+    lighting_input.diffuse_color = diffuse_color;
+    lighting_input.metallic = metallic;
+    lighting_input.F0_dielectric = F0_dielectric;
+    lighting_input.F0_metallic = base_color.rgb;
+    lighting_input.F_ab = F_ab;
+
+    let view_z = dot(vec4<f32>(
+        view.view_from_world[0].z,
+        view.view_from_world[1].z,
+        view.view_from_world[2].z,
+        view.view_from_world[3].z
+    ), in.world_position);
+    let cluster_index = clustering::view_fragment_cluster_index(in.frag_coord.xy, view_z, in.is_orthographic);
+    var ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
+
+    var direct = vec3<f32>(0.0);
+    for (var i = ranges.first_point_light_index_offset; i < ranges.first_spot_light_index_offset; i++) {
+        let light_id = clustering::get_clusterable_object_id(i);
+        direct += lighting::point_light(light_id, &lighting_input, true, true);
+    }
+    for (var i = ranges.first_spot_light_index_offset; i < ranges.first_rect_light_index_offset; i++) {
+        let light_id = clustering::get_clusterable_object_id(i);
+        direct += lighting::spot_light(light_id, &lighting_input, true);
+    }
+    let trace_sun = (voxel_view.flags & FLAG_SUN_SHADOWS) != 0u;
+    let ray_origin = in.world_position.xyz / voxel_view.voxel_size + in.world_normal * SURFACE_OFFSET;
+    for (var i = 0u; i < view_bindings::lights.n_directional_lights; i++) {
+        var shadow = 1.0;
+        if trace_sun {
+            let to_light = view_bindings::lights.directional_lights[i].direction_to_light;
+            if dot(to_light, in.world_normal) <= 0.0 || ray_occluded(ray_origin, to_light, MAX_SHADOW_T) {
+                shadow = 0.0;
+            }
+        }
+        direct += lighting::directional_light(i, &lighting_input, true) * shadow;
+    }
+
+    var indirect = vec3<f32>(0.0);
+    @if(ENVIRONMENT_MAP) {
+        let env = environment_map::environment_map_light(&lighting_input, &ranges, false);
+        indirect += env.diffuse + env.specular;
+    }
+    indirect += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, vec3<f32>(1.0));
+
+    return vec4<f32>(view.exposure * (direct + indirect), base_color.a);
+}
+
+// Lights each voxel face as a rough, non-metallic surface, so atmosphere,
+// environment maps, fog and tonemapping match `StandardMaterial`.
 @fragment
 fn fragment(vertex: VertexOutput, primitive: PrimitiveInput) -> @location(0) vec4<f32> {
     let world_position = position_ndc_to_world(frag_coord_to_ndc(vertex.position));
@@ -116,7 +321,6 @@ fn fragment(vertex: VertexOutput, primitive: PrimitiveInput) -> @location(0) vec
     pbr_input.material.perceptual_roughness = 0.9;
     pbr_input.material.metallic = 0.0;
     pbr_input.material.flags |= STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;
-    pbr_input.flags = MESH_FLAGS_SHADOW_RECEIVER_BIT;
 
     pbr_input.frag_coord = vertex.position;
     pbr_input.world_position = vec4(world_position, 1.0);
@@ -125,6 +329,6 @@ fn fragment(vertex: VertexOutput, primitive: PrimitiveInput) -> @location(0) vec
     pbr_input.V = normalize(view.world_position - world_position);
     pbr_input.is_orthographic = view.clip_from_view[3].w == 1.0;
 
-    let lit = apply_pbr_lighting(pbr_input);
+    let lit = voxel_lighting(pbr_input);
     return main_pass_post_lighting_processing(pbr_input, lit);
 }

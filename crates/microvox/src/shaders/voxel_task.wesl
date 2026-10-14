@@ -18,6 +18,11 @@ struct VoxelView {
     // Page table extent in chunks.
     table_size: vec3<u32>,
     orthographic: u32,
+    // FLAG_* bits.
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 struct ChunkMeta {
@@ -48,31 +53,22 @@ struct TaskPayload {
     dir_masks: array<u32, 16>,
 }
 
-// The main pipeline binds Bevy's mesh-view bind groups at 0 and 1, the
-// depth-only shadow pipeline has no view bind groups.
-@if(SHADOW_PASS) @group(0) @binding(0) var<uniform> voxel_view: VoxelView;
-@else @group(2) @binding(0) var<uniform> voxel_view: VoxelView;
+// Bevy's mesh-view bind groups are at 0 and 1; the voxel world is group 2.
+@group(2) @binding(0) var<uniform> voxel_view: VoxelView;
 // Chunk slots; `chunks[s]` and `voxels[s * PADDED_WORDS..]` describe slot s.
-@if(SHADOW_PASS) @group(0) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
-@else @group(2) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
-@if(SHADOW_PASS) @group(0) @binding(2) var<storage, read> voxels: array<u32>;
-@else @group(2) @binding(2) var<storage, read> voxels: array<u32>;
-@if(SHADOW_PASS) @group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
-@else @group(2) @binding(3) var<storage, read> palette: array<vec4<f32>>;
+@group(2) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
+@group(2) @binding(2) var<storage, read> voxels: array<u32>;
+@group(2) @binding(3) var<storage, read> palette: array<vec4<f32>>;
 // Bevy's depth pyramid (hierarchical Z, reverse depth, min-filtered) for
 // occlusion culling; a 1x1 zero texture when the view has none.
-@if(SHADOW_PASS) @group(0) @binding(4) var depth_pyramid: texture_2d<f32>;
-@else @group(2) @binding(4) var depth_pyramid: texture_2d<f32>;
+@group(2) @binding(4) var depth_pyramid: texture_2d<f32>;
 // Per-brick visibility from the previous frame, two words per slot.
-@if(SHADOW_PASS) @group(0) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
-@else @group(2) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
+@group(2) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
 // Dense chunk page table over `table_origin`/`table_size`: the slot of each
 // chunk coordinate, or NO_CHUNK.
-@if(SHADOW_PASS) @group(0) @binding(6) var<storage, read> page_table: array<u32>;
-@else @group(2) @binding(6) var<storage, read> page_table: array<u32>;
+@group(2) @binding(6) var<storage, read> page_table: array<u32>;
 // Slots of the resident chunks, one per task workgroup.
-@if(SHADOW_PASS) @group(0) @binding(7) var<storage, read> active_slots: array<u32>;
-@else @group(2) @binding(7) var<storage, read> active_slots: array<u32>;
+@group(2) @binding(7) var<storage, read> active_slots: array<u32>;
 
 const NO_CHUNK: u32 = 0xffffffffu;
 const CHUNK_SIZE: u32 = 32u;
