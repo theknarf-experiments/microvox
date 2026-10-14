@@ -15,6 +15,7 @@ use bevy::camera::{MainPassResolutionOverride, Viewport};
 use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, main_opaque_pass_3d};
 use bevy::core_pipeline::{Core3d, Core3dSystems};
 use bevy::ecs::message::MessageReader;
+use bevy::light::{DirectionalLight, GlobalAmbientLight};
 use bevy::material::descriptor::{MeshPipelineDescriptor, MeshState, TaskState};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
@@ -56,6 +57,31 @@ impl VoxelVolume {
         Self {
             model,
             voxel_size: 0.1,
+        }
+    }
+}
+
+/// Tunes how voxels are lit. Voxels use the scene's first directional light
+/// and the global ambient light, scaled like Bevy's PBR shader, plus a
+/// hemisphere sky term that stands in for image-based lighting.
+#[derive(Resource, Clone, Debug)]
+pub struct VoxelLighting {
+    /// Multiplier on the sun's color, e.g. to mimic atmospheric transmittance
+    /// when the scene uses Bevy's `Atmosphere`.
+    pub sun_transmittance: Vec3,
+    /// Color of the sky hemisphere light.
+    pub sky_color: Color,
+    /// Brightness of the sky hemisphere light in cd/m², like
+    /// `GlobalAmbientLight::brightness`. Zero disables it.
+    pub sky_brightness: f32,
+}
+
+impl Default for VoxelLighting {
+    fn default() -> Self {
+        Self {
+            sun_transmittance: Vec3::ONE,
+            sky_color: Color::srgb(0.6, 0.75, 1.0),
+            sky_brightness: 0.0,
         }
     }
 }
@@ -118,6 +144,7 @@ impl Plugin for VoxelRenderPlugin {
         embedded_asset!(app, "shaders/voxel_fragment.wesl");
 
         app.init_resource::<ChunkedModels>()
+            .init_resource::<VoxelLighting>()
             .add_systems(Update, chunk_changed_models);
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
@@ -125,9 +152,10 @@ impl Plugin for VoxelRenderPlugin {
         };
         render_app
             .init_resource::<ExtractedVolumes>()
+            .init_resource::<ExtractedLighting>()
             .init_resource::<VoxelGpuScene>()
             .add_systems(RenderStartup, init_voxel_pipelines)
-            .add_systems(ExtractSchedule, extract_volumes)
+            .add_systems(ExtractSchedule, (extract_volumes, extract_lighting))
             .add_systems(
                 Render,
                 (
@@ -136,10 +164,13 @@ impl Plugin for VoxelRenderPlugin {
                     prepare_voxel_view_bind_groups.in_set(RenderSystems::PrepareBindGroups),
                 ),
             )
+            // Draw before Bevy's opaque pass: the first use of the color and
+            // depth attachments clears them, later passes load, and anything
+            // that reads depth afterwards (atmosphere, fog) sees the voxels.
             .add_systems(
                 Core3d,
                 draw_voxel_volumes
-                    .after(main_opaque_pass_3d)
+                    .before(main_opaque_pass_3d)
                     .in_set(Core3dSystems::MainPass),
             );
     }
@@ -214,6 +245,44 @@ fn extract_volumes(
     }
 }
 
+/// Sun and ambient light in the units Bevy's PBR shader uses.
+#[derive(Resource, Default, Clone, Copy)]
+struct ExtractedLighting {
+    /// Unit vector pointing toward the sun.
+    sun_direction: Vec3,
+    /// Sun color times illuminance (lux) times transmittance.
+    sun_radiance: Vec3,
+    /// Ambient radiance in cd/m².
+    ambient: Vec3,
+    /// Sky hemisphere radiance in cd/m².
+    sky: Vec3,
+}
+
+fn extract_lighting(
+    mut extracted: ResMut<ExtractedLighting>,
+    lighting: Extract<Res<VoxelLighting>>,
+    ambient: Extract<Option<Res<GlobalAmbientLight>>>,
+    suns: Extract<Query<(&DirectionalLight, &GlobalTransform)>>,
+) {
+    let (sun_direction, sun_radiance) = match suns.iter().next() {
+        Some((light, transform)) => (
+            transform.back().as_vec3(),
+            light.color.to_linear().to_vec3() * light.illuminance * lighting.sun_transmittance,
+        ),
+        None => (Vec3::Y, Vec3::ZERO),
+    };
+    let ambient = ambient
+        .as_ref()
+        .map(|a| a.color.to_linear().to_vec3() * a.brightness)
+        .unwrap_or(Vec3::ZERO);
+    *extracted = ExtractedLighting {
+        sun_direction,
+        sun_radiance,
+        ambient,
+        sky: lighting.sky_color.to_linear().to_vec3() * lighting.sky_brightness,
+    };
+}
+
 // --- GPU data --------------------------------------------------------------
 
 /// Matches `ChunkMeta` in the shaders (288 bytes, 16-byte aligned).
@@ -228,15 +297,21 @@ struct ChunkMetaGpu {
     brick_faces: [u32; BRICKS_PER_CHUNK],
 }
 
-/// Matches `VoxelView` in the shaders (96 bytes).
+/// Matches `VoxelView` in the shaders (144 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct VoxelViewUniform {
     clip_from_world: [[f32; 4]; 4],
     camera_position: [f32; 3],
     max_mesh_workgroups: u32,
+    sun_direction: [f32; 3],
     chunk_count: u32,
-    _pad: [u32; 3],
+    sun_radiance: [f32; 3],
+    exposure: f32,
+    ambient: [f32; 3],
+    _pad0: f32,
+    sky: [f32; 3],
+    _pad1: f32,
 }
 
 /// Identifies the uploaded scene so buffers are only rebuilt on change.
@@ -366,9 +441,10 @@ fn init_voxel_pipelines(mut commands: Commands, asset_server: Res<AssetServer>) 
     });
 }
 
-/// Queues one pipeline per render target format in use.
+/// Queues one pipeline per render target format in use. Only camera views
+/// count: shadow-map views are also `ExtractedView`s but target depth formats.
 fn queue_voxel_pipelines(
-    views: Query<&ExtractedView>,
+    views: Query<&ExtractedView, (With<ExtractedCamera>, With<Camera3d>)>,
     mut pipelines: ResMut<VoxelPipelines>,
     pipeline_cache: Res<PipelineCache>,
 ) {
@@ -423,11 +499,12 @@ struct VoxelViewBindGroup(BindGroup);
 
 fn prepare_voxel_view_bind_groups(
     mut commands: Commands,
-    views: Query<(Entity, &ExtractedView)>,
+    views: Query<(Entity, &ExtractedView, &ExtractedCamera), With<Camera3d>>,
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<VoxelPipelines>,
     scene: Res<VoxelGpuScene>,
+    lighting: Res<ExtractedLighting>,
 ) {
     let (Some(chunks), Some(voxels), Some(palette)) =
         (&scene.chunks, &scene.voxels, &scene.palette)
@@ -437,7 +514,7 @@ fn prepare_voxel_view_bind_groups(
     let max_mesh_workgroups = render_device.limits().max_mesh_workgroup_total_count;
     let layout = pipeline_cache.get_bind_group_layout(&pipelines.layout);
 
-    for (entity, view) in &views {
+    for (entity, view, camera) in &views {
         let clip_from_world = view
             .clip_from_world
             .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse());
@@ -445,8 +522,14 @@ fn prepare_voxel_view_bind_groups(
             clip_from_world: clip_from_world.to_cols_array_2d(),
             camera_position: view.world_from_view.translation().to_array(),
             max_mesh_workgroups,
+            sun_direction: lighting.sun_direction.to_array(),
             chunk_count: scene.chunk_count,
-            _pad: [0; 3],
+            sun_radiance: lighting.sun_radiance.to_array(),
+            exposure: camera.exposure,
+            ambient: lighting.ambient.to_array(),
+            _pad0: 0.0,
+            sky: lighting.sky.to_array(),
+            _pad1: 0.0,
         };
         let uniform_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("microvox_view_uniform"),

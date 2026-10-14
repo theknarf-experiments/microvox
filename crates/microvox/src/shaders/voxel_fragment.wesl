@@ -7,10 +7,19 @@ struct VoxelView {
     clip_from_world: mat4x4<f32>,
     camera_position: vec3<f32>,
     max_mesh_workgroups: u32,
+    // Unit vector toward the sun.
+    sun_direction: vec3<f32>,
     chunk_count: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    // Sun color * illuminance (lux) * transmittance.
+    sun_radiance: vec3<f32>,
+    // Camera exposure, applied like Bevy's PBR shader.
+    exposure: f32,
+    // Global ambient radiance (cd/m²).
+    ambient: vec3<f32>,
+    _pad0: f32,
+    // Sky hemisphere radiance (cd/m²).
+    sky: vec3<f32>,
+    _pad1: f32,
 }
 
 struct ChunkMeta {
@@ -54,14 +63,16 @@ struct PrimitiveInput {
     @per_primitive @location(2) normal: vec3<f32>,
 }
 
-const SUN_DIRECTION = vec3<f32>(0.35, 0.85, 0.4);
+const PI: f32 = 3.14159265358979;
 
 @fragment
 fn fragment(vertex: VertexOutput, primitive: PrimitiveInput) -> @location(0) vec4<f32> {
     let n = primitive.normal;
-    let diffuse = max(dot(n, normalize(SUN_DIRECTION)), 0.0);
-    // Hemisphere ambient: brighter facing up, darker facing down.
-    let ambient = 0.30 + 0.12 * n.y;
-    let light = ambient + 0.75 * diffuse;
-    return vec4(primitive.color.rgb * light, 1.0);
+    let albedo = primitive.color.rgb;
+    // Lambert, matching Bevy's PBR diffuse term for a rough dielectric.
+    let direct = view.sun_radiance * max(dot(n, view.sun_direction), 0.0) / PI;
+    // Hemisphere sky light: full strength facing up, dim facing down.
+    let sky = view.sky * (0.55 + 0.45 * n.y);
+    let radiance = albedo * (direct + view.ambient + sky);
+    return vec4(radiance * view.exposure, 1.0);
 }

@@ -13,12 +13,21 @@
 use std::time::Duration;
 
 use bevy::app::ScheduleRunnerPlugin;
+use bevy::camera::Exposure;
 use bevy::camera_controller::free_camera::{FreeCamera, FreeCameraPlugin};
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::light::{
+    Atmosphere, AtmosphereEnvironmentMapLight, GlobalAmbientLight, SunDisk,
+    atmosphere::ScatteringMedium, light_consts::lux,
+};
+use bevy::pbr::AtmosphereSettings;
+use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
 use microvox::{
-    MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin, VoxelVolume,
+    MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin, VoxelLighting,
+    VoxelVolume,
 };
 
 /// The workspace `assets/` directory, resolved at compile time so the binary
@@ -55,6 +64,14 @@ fn main() {
         ));
     }
     app.add_plugins((MicrovoxPlugin, RemoteControlPlugin::default()))
+        // The atmosphere's environment map provides ambient light for PBR
+        // meshes; voxels get an equivalent hemisphere sky term instead.
+        .insert_resource(GlobalAmbientLight::NONE)
+        .insert_resource(VoxelLighting {
+            sun_transmittance: Vec3::new(0.95, 0.9, 0.82),
+            sky_color: Color::srgb(0.6, 0.75, 1.0),
+            sky_brightness: 3_000.0,
+        })
         .add_systems(Startup, setup)
         .run();
 }
@@ -76,6 +93,7 @@ fn setup(
     asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut scattering_mediums: ResMut<Assets<ScatteringMedium>>,
     offscreen: Option<Res<OffscreenTarget>>,
 ) {
     for (path, x, voxel_size) in MODELS {
@@ -97,18 +115,31 @@ fn setup(
         Transform::from_xyz(25.0, -0.01, 0.0),
     ));
 
+    // Procedural sky: an Earth-like atmosphere lit by an unfiltered sun, which
+    // the atmosphere then scatters and attenuates.
+    commands.spawn(Atmosphere::earth(
+        scattering_mediums.add(ScatteringMedium::earth(256, 256)),
+    ));
     commands.spawn((
         DirectionalLight {
-            illuminance: 8_000.0,
+            illuminance: lux::RAW_SUNLIGHT,
+            shadow_maps_enabled: true,
             ..default()
         },
-        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.9, 0.5, 0.0)),
+        SunDisk::EARTH,
+        Transform::from_xyz(1.0, 0.55, 0.45).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
     let mut camera = commands.spawn((
         Camera3d::default(),
         // The voxel pipeline renders without multisampling.
         Msaa::Off,
+        AtmosphereSettings::default(),
+        AtmosphereEnvironmentMapLight::default(),
+        // Raw sunlight is bright; compensate so the scene sits in a sane range.
+        Exposure { ev100: 13.0 },
+        Tonemapping::AcesFitted,
+        Bloom::NATURAL,
         Transform::from_xyz(-6.0, 7.0, 22.0).looking_at(Vec3::new(20.0, 3.0, 2.0), Vec3::Y),
     ));
     match offscreen {

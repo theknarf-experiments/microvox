@@ -7,10 +7,19 @@ struct VoxelView {
     clip_from_world: mat4x4<f32>,
     camera_position: vec3<f32>,
     max_mesh_workgroups: u32,
+    // Unit vector toward the sun.
+    sun_direction: vec3<f32>,
     chunk_count: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    // Sun color * illuminance (lux) * transmittance.
+    sun_radiance: vec3<f32>,
+    // Camera exposure, applied like Bevy's PBR shader.
+    exposure: f32,
+    // Global ambient radiance (cd/m²).
+    ambient: vec3<f32>,
+    _pad0: f32,
+    // Sky hemisphere radiance (cd/m²).
+    sky: vec3<f32>,
+    _pad1: f32,
 }
 
 struct ChunkMeta {
