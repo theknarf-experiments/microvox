@@ -64,16 +64,19 @@ const PADDED_SIZE: u32 = 34u;
 const BRICK_SIZE: u32 = 8u;
 const FACES_PER_SLICE: u32 = 64u;
 
+// Outputs are kept small on purpose: Metal caps mesh shader output at 16 KB
+// per workgroup and smaller outputs let more workgroups run at once. World
+// position is rebuilt from depth in the fragment shader.
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
-    @location(0) world_position: vec3<f32>,
 }
 
 struct PrimitiveOutput {
     @builtin(triangle_indices) indices: vec3<u32>,
     @builtin(cull_primitive) cull: bool,
-    @per_primitive @location(1) color: vec4<f32>,
-    @per_primitive @location(2) normal: vec3<f32>,
+    // Palette color as packed RGBA8 and the face direction index (0..6).
+    @per_primitive @location(1) @interpolate(flat) color: u32,
+    @per_primitive @location(2) @interpolate(flat) face: u32,
 }
 
 struct MeshOutput {
@@ -91,6 +94,13 @@ fn slice_start(brick: u32) -> u32 {
     return (payload.slices_before[brick >> 1u] >> (16u * (brick & 1u))) & 0xffffu;
 }
 var<workgroup> face_counts: array<u32, 64>;
+// The brick's 8³ voxels plus a one-voxel border, loaded once so neighbor
+// tests hit workgroup memory instead of the chunk. Stored as 100 rows
+// (y, z) of 12 bytes (three words) holding the 10 voxels along x.
+const CACHE_SIZE: u32 = 10u;
+const CACHE_ROW_WORDS: u32 = 3u;
+var<workgroup> brick_cache: array<u32, 300>;
+var<workgroup> group_sums: array<u32, 8>;
 
 const FACE_NORMALS = array<vec3<i32>, 6>(
     vec3<i32>(-1, 0, 0), vec3<i32>(1, 0, 0),
@@ -105,16 +115,81 @@ fn voxel_at(data_offset: u32, p: vec3<i32>) -> u32 {
     return (word >> (8u * (i & 3u))) & 0xffu;
 }
 
-fn emit_face(slot: u32, voxel_min: vec3<f32>, size: f32, face: u32, color: vec4<f32>) {
+// Reads a voxel from the cached 10³ brick neighborhood (0..10 per axis;
+// 1..9 is the brick itself).
+fn cached_voxel(p: vec3<i32>) -> u32 {
+    let row = u32(p.y) + CACHE_SIZE * u32(p.z);
+    let word = brick_cache[CACHE_ROW_WORDS * row + (u32(p.x) >> 2u)];
+    return (word >> (8u * (u32(p.x) & 3u))) & 0xffu;
+}
+
+// Fills `brick_cache` cooperatively, one row of 10 voxels per thread pass:
+// four contiguous chunk words cover the row at any byte alignment.
+// `cache_origin` is the padded-chunk coordinate of the cache's corner.
+fn load_brick_cache(data_offset: u32, cache_origin: vec3<i32>, t: u32) {
+    for (var row = t; row < CACHE_SIZE * CACHE_SIZE; row += 64u) {
+        let y = cache_origin.y + i32(row % CACHE_SIZE);
+        let z = cache_origin.z + i32(row / CACHE_SIZE);
+        let first = u32(cache_origin.x) + PADDED_SIZE * (u32(y) + PADDED_SIZE * u32(z));
+        let base = data_offset + (first >> 2u);
+        let shift = 8u * (first & 3u);
+        let w0 = voxels[base];
+        let w1 = voxels[base + 1u];
+        let w2 = voxels[base + 2u];
+        let w3 = voxels[base + 3u];
+        // Shift the 16 loaded bytes down so the row's first voxel is byte 0.
+        var r0 = w0 >> shift;
+        var r1 = w1 >> shift;
+        var r2 = w2 >> shift;
+        if shift != 0u {
+            r0 |= w1 << (32u - shift);
+            r1 |= w2 << (32u - shift);
+            r2 |= w3 << (32u - shift);
+        }
+        brick_cache[CACHE_ROW_WORDS * row] = r0;
+        brick_cache[CACHE_ROW_WORDS * row + 1u] = r1;
+        brick_cache[CACHE_ROW_WORDS * row + 2u] = r2;
+    }
+}
+
+// Exclusive prefix sum of `face_counts` for thread `t`, returning
+// (start, total). Three short passes instead of a 64-entry serial loop.
+fn exclusive_scan(t: u32) -> vec2<u32> {
+    if t < 8u {
+        var sum = 0u;
+        for (var i = 0u; i < 8u; i++) {
+            sum += face_counts[8u * t + i];
+        }
+        group_sums[t] = sum;
+    }
+    workgroupBarrier();
+    var start = 0u;
+    var total = 0u;
+    for (var g = 0u; g < 8u; g++) {
+        let sum = group_sums[g];
+        start += select(0u, sum, g < (t >> 3u));
+        total += sum;
+    }
+    for (var i = t & ~7u; i < t; i++) {
+        start += face_counts[i];
+    }
+    return vec2(start, total);
+}
+
+// Emits one quad covering `run` voxels along x (only valid for faces whose
+// normal is not along x), starting at the voxel whose minimum corner is
+// `voxel_min`.
+fn emit_face(slot: u32, voxel_min: vec3<f32>, size: f32, run: u32, face: u32, color: u32) {
     let axis = face >> 1u;
     let positive = (face & 1u) == 1u;
 
     var normal = vec3<f32>(0.0);
     normal[axis] = select(-1.0, 1.0, positive);
+    let extent = vec3(size * f32(run), size, size);
     var u = vec3<f32>(0.0);
-    u[(axis + 1u) % 3u] = size;
+    u[(axis + 1u) % 3u] = extent[(axis + 1u) % 3u];
     var v = vec3<f32>(0.0);
-    v[(axis + 2u) % 3u] = size;
+    v[(axis + 2u) % 3u] = extent[(axis + 2u) % 3u];
 
     let base = voxel_min + select(vec3<f32>(0.0), normal * size, positive);
     var corners = array<vec3<f32>, 4>(base, base + u, base + u + v, base + v);
@@ -122,7 +197,6 @@ fn emit_face(slot: u32, voxel_min: vec3<f32>, size: f32, face: u32, color: vec4<
     let vi = slot * 4u;
     for (var k = 0u; k < 4u; k++) {
         mesh_output.vertices[vi + k].position = voxel_view.clip_from_world * vec4(corners[k], 1.0);
-        mesh_output.vertices[vi + k].world_position = corners[k];
     }
 
     // Counter-clockwise seen from outside the voxel.
@@ -136,11 +210,11 @@ fn emit_face(slot: u32, voxel_min: vec3<f32>, size: f32, face: u32, color: vec4<
     mesh_output.primitives[pi].indices = tri0;
     mesh_output.primitives[pi].cull = false;
     mesh_output.primitives[pi].color = color;
-    mesh_output.primitives[pi].normal = normal;
+    mesh_output.primitives[pi].face = face;
     mesh_output.primitives[pi + 1u].indices = tri1;
     mesh_output.primitives[pi + 1u].cull = false;
     mesh_output.primitives[pi + 1u].color = color;
-    mesh_output.primitives[pi + 1u].normal = normal;
+    mesh_output.primitives[pi + 1u].face = face;
 }
 
 // One workgroup per 64-face slice of a brick; thread t owns the 8 voxels
@@ -172,63 +246,98 @@ fn mesh(
     let origin = chunks[chunk_index].origin;
     let voxel_size = chunks[chunk_index].voxel_size;
     let brick_origin = vec3<i32>(i32(brick & 3u), i32((brick >> 2u) & 3u), i32(brick >> 4u)) * i32(BRICK_SIZE);
+    // Brick voxel (0,0,0) sits at padded coordinate brick_origin + 1, so the
+    // cache (which starts one voxel earlier) begins at brick_origin.
+    load_brick_cache(data_offset, brick_origin, t);
+    workgroupBarrier();
     let row = vec3<i32>(0, i32(t & 7u), i32(t >> 3u));
 
-    // Pass 1: count this thread's visible faces.
+    // Pass 1: count this thread's quads. Consecutive visible faces along x
+    // with the same direction and color merge into one quad, except faces
+    // whose normal is along x (those are not coplanar). Shadow passes ignore
+    // color. Quads never exceed faces, so the per-brick face counts the task
+    // shader sliced by remain valid upper bounds.
     var my_count = 0u;
-    for (var k = 0; k < 8; k++) {
-        let p = brick_origin + row + vec3<i32>(k, 0, 0) + vec3<i32>(1);
-        if voxel_at(data_offset, p) == 0u {
+    for (var f = 0u; f < 6u; f++) {
+        if (dir_mask & (1u << f)) == 0u {
             continue;
         }
-        for (var f = 0u; f < 6u; f++) {
-            if (dir_mask & (1u << f)) == 0u {
-                continue;
+        let mergeable = f >= 2u;
+        var run_color = 0u;
+        for (var k = 0; k < 8; k++) {
+            let p = row + vec3<i32>(k, 0, 0) + vec3<i32>(1);
+            let v = cached_voxel(p);
+            let visible = v != 0u && cached_voxel(p + FACE_NORMALS[f]) == 0u;
+            var key = select(0u, v, visible);
+            @if(SHADOW_PASS) {
+                key = u32(visible);
             }
-            my_count += u32(voxel_at(data_offset, p + FACE_NORMALS[f]) == 0u);
+            if visible && !(mergeable && key == run_color) {
+                my_count += 1u;
+            }
+            run_color = key;
         }
     }
     face_counts[t] = my_count;
     workgroupBarrier();
 
-    var my_start = 0u;
-    for (var i = 0u; i < t; i++) {
-        my_start += face_counts[i];
-    }
-    var total = my_start;
-    for (var i = t; i < 64u; i++) {
-        total += face_counts[i];
-    }
+    let scan = exclusive_scan(t);
+    let my_start = scan.x;
+    let total = scan.y;
     let emitted = clamp(total, face_begin, face_end) - face_begin;
     if t == 0u {
         mesh_output.vertex_count = emitted * 4u;
         mesh_output.primitive_count = emitted * 2u;
     }
 
-    // Pass 2: emit the faces that fall into this slice.
+    // Pass 2: emit the quads that fall into this slice, enumerated exactly
+    // as they were counted.
     var g = my_start;
     if g >= face_end || g + my_count <= face_begin {
         return;
     }
-    for (var k = 0; k < 8; k++) {
-        let p = brick_origin + row + vec3<i32>(k, 0, 0) + vec3<i32>(1);
-        let v = voxel_at(data_offset, p);
-        if v == 0u {
+    for (var f = 0u; f < 6u; f++) {
+        if (dir_mask & (1u << f)) == 0u {
             continue;
         }
-        let color = palette[palette_offset + v - 1u];
-        let voxel_min = origin + vec3<f32>(p - vec3<i32>(1)) * voxel_size;
-        for (var f = 0u; f < 6u; f++) {
-            if (dir_mask & (1u << f)) == 0u {
+        let mergeable = f >= 2u;
+        var run_color = 0u;
+        var run_start = 0;
+        var run_len = 0u;
+        var run_voxel = 0u;
+        for (var k = 0; k <= 8; k++) {
+            var visible = false;
+            var v = 0u;
+            var key = 0u;
+            if k < 8 {
+                let p = row + vec3<i32>(k, 0, 0) + vec3<i32>(1);
+                v = cached_voxel(p);
+                visible = v != 0u && cached_voxel(p + FACE_NORMALS[f]) == 0u;
+                key = select(0u, v, visible);
+                @if(SHADOW_PASS) {
+                    key = u32(visible);
+                }
+            }
+            let continues = visible && mergeable && key == run_color && run_len > 0u;
+            if continues {
+                run_len += 1u;
                 continue;
             }
-            if voxel_at(data_offset, p + FACE_NORMALS[f]) != 0u {
-                continue;
+            // Close the previous run, if any.
+            if run_len > 0u {
+                if g >= face_begin && g < face_end {
+                    let p0 = row + vec3<i32>(run_start, 0, 0);
+                    let voxel_min = origin + vec3<f32>(brick_origin + p0) * voxel_size;
+                    let color = pack4x8unorm(palette[palette_offset + run_voxel - 1u]);
+                    emit_face(g - face_begin, voxel_min, voxel_size, run_len, f, color);
+                }
+                g += 1u;
             }
-            if g >= face_begin && g < face_end {
-                emit_face(g - face_begin, voxel_min, voxel_size, f, color);
-            }
-            g += 1u;
+            // Start a new run.
+            run_len = select(0u, 1u, visible);
+            run_start = k;
+            run_voxel = v;
+            run_color = key;
         }
     }
 }

@@ -66,6 +66,7 @@ const FACES_PER_SLICE: u32 = 64u;
 
 var<task_payload> payload: TaskPayload;
 var<workgroup> slice_counts: array<u32, 64>;
+var<workgroup> slice_group_sums: array<u32, 8>;
 var<workgroup> total_slices: u32;
 var<workgroup> visible_now: array<u32, 64>;
 var<workgroup> dir_masks: array<u32, 64>;
@@ -221,15 +222,29 @@ fn task(
         }
     }
 
-    // Exclusive prefix sum over the 64 bricks; cheap enough to do serially.
-    if brick == 0u {
-        var acc = 0u;
-        for (var i = 0u; i < 64u; i++) {
-            let count = slice_counts[i];
-            slice_counts[i] = acc;
-            acc += count;
+    // Exclusive prefix sum over the 64 bricks in three short passes.
+    if brick < 8u {
+        var sum = 0u;
+        for (var i = 0u; i < 8u; i++) {
+            sum += slice_counts[8u * brick + i];
         }
-        total_slices = min(acc, voxel_view.max_mesh_workgroups);
+        slice_group_sums[brick] = sum;
+    }
+    workgroupBarrier();
+    var start = 0u;
+    var total = 0u;
+    for (var g = 0u; g < 8u; g++) {
+        let sum = slice_group_sums[g];
+        start += select(0u, sum, g < (brick >> 3u));
+        total += sum;
+    }
+    for (var i = brick & ~7u; i < brick; i++) {
+        start += slice_counts[i];
+    }
+    workgroupBarrier();
+    slice_counts[brick] = start;
+    if brick == 0u {
+        total_slices = min(total, voxel_view.max_mesh_workgroups);
         payload.chunk_index = chunk_index;
     }
     workgroupBarrier();

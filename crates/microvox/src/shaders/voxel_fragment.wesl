@@ -3,6 +3,7 @@ import bevy_pbr::render::{
     mesh_view_bindings::view,
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     pbr_types::{STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT, pbr_input_new},
+    view_transformations::{frag_coord_to_ndc, position_ndc_to_world},
 };
 
 enable wgpu_mesh_shader;
@@ -73,31 +74,39 @@ const FACES_PER_SLICE: u32 = 64u;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
-    @location(0) world_position: vec3<f32>,
 }
 
 struct PrimitiveInput {
-    @per_primitive @location(1) color: vec4<f32>,
-    @per_primitive @location(2) normal: vec3<f32>,
+    @per_primitive @location(1) @interpolate(flat) color: u32,
+    @per_primitive @location(2) @interpolate(flat) face: u32,
 }
+
+const FACE_NORMALS = array<vec3<f32>, 6>(
+    vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
+    vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0),
+    vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(0.0, 0.0, 1.0),
+);
 
 // Lights each voxel face with Bevy's PBR pipeline as a rough, non-metallic
 // surface, so shadows, atmosphere, environment maps, fog and tonemapping
 // match `StandardMaterial` exactly.
 @fragment
 fn fragment(vertex: VertexOutput, primitive: PrimitiveInput) -> @location(0) vec4<f32> {
+    let world_position = position_ndc_to_world(frag_coord_to_ndc(vertex.position));
+    let normal = FACE_NORMALS[primitive.face];
+
     var pbr_input = pbr_input_new();
-    pbr_input.material.base_color = vec4(primitive.color.rgb, 1.0);
+    pbr_input.material.base_color = vec4(unpack4x8unorm(primitive.color).rgb, 1.0);
     pbr_input.material.perceptual_roughness = 0.9;
     pbr_input.material.metallic = 0.0;
     pbr_input.material.flags |= STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;
     pbr_input.flags = MESH_FLAGS_SHADOW_RECEIVER_BIT;
 
     pbr_input.frag_coord = vertex.position;
-    pbr_input.world_position = vec4(vertex.world_position, 1.0);
-    pbr_input.world_normal = primitive.normal;
-    pbr_input.N = primitive.normal;
-    pbr_input.V = normalize(view.world_position - vertex.world_position);
+    pbr_input.world_position = vec4(world_position, 1.0);
+    pbr_input.world_normal = normal;
+    pbr_input.N = normal;
+    pbr_input.V = normalize(view.world_position - world_position);
     pbr_input.is_orthographic = view.clip_from_view[3].w == 1.0;
 
     let lit = apply_pbr_lighting(pbr_input);

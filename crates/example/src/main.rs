@@ -16,7 +16,9 @@
 //! `--voxel-size <meters>` sets the voxel size for that scene (default 0.1).
 //!
 //! `--no-occlusion` disables Bevy's occlusion culling (and the voxel brick
-//! culling built on it) and `--no-shadows` turns off shadow maps, both for
+//! culling built on it), `--no-shadows` turns off shadow maps, and
+//! `--cascades <n>` sets the number of sun shadow cascades (default 3), and
+//! `--no-atmosphere` drops the sky and its environment lighting, all for
 //! benchmarking.
 //!
 //! Frame time and FPS are measured with Bevy's `FrameTimeDiagnosticsPlugin`.
@@ -55,6 +57,8 @@ const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets");
 struct Options {
     occlusion_culling: bool,
     shadows: bool,
+    cascades: usize,
+    atmosphere: bool,
 }
 
 /// What the example shows.
@@ -69,9 +73,19 @@ enum Scene {
 fn parse_args() -> (bool, Scene, Options) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let headless = args.iter().any(|a| a == "--headless");
+    let value_of = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     let options = Options {
         occlusion_culling: !args.iter().any(|a| a == "--no-occlusion"),
         shadows: !args.iter().any(|a| a == "--no-shadows"),
+        cascades: value_of("--cascades")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3),
+        atmosphere: !args.iter().any(|a| a == "--no-atmosphere"),
     };
     let value = |flag: &str| {
         args.iter()
@@ -84,6 +98,7 @@ fn parse_args() -> (bool, Scene, Options) {
         .unwrap_or(0.1);
     let scene = match value("--scene") {
         None => Scene::ModelRow,
+        Some(name) if name == "models" => Scene::ModelRow,
         Some(name) => {
             let path = if name.contains('/') || name.ends_with(".vox") {
                 name
@@ -205,9 +220,11 @@ fn setup(
 
     // Procedural sky: an Earth-like atmosphere lit by an unfiltered sun, which
     // the atmosphere then scatters and attenuates.
-    commands.spawn(Atmosphere::earth(
-        scattering_mediums.add(ScatteringMedium::earth(256, 256)),
-    ));
+    if options.atmosphere {
+        commands.spawn(Atmosphere::earth(
+            scattering_mediums.add(ScatteringMedium::earth(256, 256)),
+        ));
+    }
     let mut sun = commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
@@ -217,7 +234,7 @@ fn setup(
         // Three cascades out to 150 m: enough for these scenes, and every
         // cascade re-renders all voxels in its frustum.
         CascadeShadowConfigBuilder {
-            num_cascades: 3,
+            num_cascades: options.cascades,
             maximum_distance: 150.0,
             ..default()
         }
@@ -234,14 +251,18 @@ fn setup(
         Camera3d::default(),
         // The voxel pipeline renders without multisampling.
         Msaa::Off,
-        AtmosphereSettings::default(),
-        AtmosphereEnvironmentMapLight::default(),
         // Raw sunlight is bright; compensate so the scene sits in a sane range.
         Exposure { ev100: 13.0 },
         Tonemapping::AcesFitted,
         Bloom::NATURAL,
         Transform::from_xyz(-6.0, 7.0, 22.0).looking_at(Vec3::new(20.0, 3.0, 2.0), Vec3::Y),
     ));
+    if options.atmosphere {
+        camera.insert((
+            AtmosphereSettings::default(),
+            AtmosphereEnvironmentMapLight::default(),
+        ));
+    }
     if options.occlusion_culling {
         // Occlusion culling needs the depth prepass; voxel bricks are culled
         // against the depth pyramid Bevy builds for it.
