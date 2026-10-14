@@ -17,6 +17,8 @@ import bevy_pbr::render::{
 @group(2) @binding(0) var gbuffer: texture_2d<f32>;
 @group(2) @binding(1) var depth_texture: texture_depth_2d;
 @group(2) @binding(2) var shadow_mask: texture_2d<f32>;
+// Point light radiance resolved by the ReSTIR pass.
+@group(2) @binding(3) var restir_light: texture_2d<f32>;
 
 const FACE_NORMALS = array<vec3<f32>, 6>(
     vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
@@ -27,9 +29,10 @@ const FACE_NORMALS = array<vec3<f32>, 6>(
 // --- Lighting -------------------------------------------------------------
 
 // Bevy's PBR lighting without its shadow maps: the sun is shadowed by the
-// traced mask, point and spot lights are unshadowed for now, and the
-// environment map and ambient light are Bevy's.
-fn voxel_lighting(in: PbrInput, sun_shadow: f32) -> vec4<f32> {
+// traced mask, point lights come resolved and shadowed from the ReSTIR pass,
+// spot lights are unshadowed, and the environment map and ambient light are
+// Bevy's.
+fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>) -> vec4<f32> {
     let base_color = in.material.base_color;
     let metallic = in.material.metallic;
     let perceptual_roughness = in.material.perceptual_roughness;
@@ -64,11 +67,7 @@ fn voxel_lighting(in: PbrInput, sun_shadow: f32) -> vec4<f32> {
     let cluster_index = clustering::view_fragment_cluster_index(in.frag_coord.xy, view_z, in.is_orthographic);
     var ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
 
-    var direct = vec3<f32>(0.0);
-    for (var i = ranges.first_point_light_index_offset; i < ranges.first_spot_light_index_offset; i++) {
-        let light_id = clustering::get_clusterable_object_id(i);
-        direct += lighting::point_light(light_id, &lighting_input, true, true);
-    }
+    var direct = point_radiance;
     for (var i = ranges.first_spot_light_index_offset; i < ranges.first_rect_light_index_offset; i++) {
         let light_id = clustering::get_clusterable_object_id(i);
         direct += lighting::spot_light(light_id, &lighting_input, true);
@@ -87,23 +86,23 @@ fn voxel_lighting(in: PbrInput, sun_shadow: f32) -> vec4<f32> {
     return vec4<f32>(view.exposure * (direct + indirect), base_color.a);
 }
 
-// Sun visibility for a pixel from the (possibly lower resolution) shadow
-// mask: bilinear over the four nearest mask texels, dropping texels whose
-// traced pixel lies on a different face or at a clearly different depth, so
-// shadows stay crisp across silhouettes.
-fn sun_visibility(px: vec2<i32>, depth: f32, face: f32) -> f32 {
+// Upsamples a value from a lower-resolution texture written once per block of
+// pixels: bilinear over the four nearest texels, dropping texels whose traced
+// pixel lies on another face or at a clearly different depth, so the result
+// stays crisp across silhouettes.
+fn upsample(tex: texture_2d<f32>, px: vec2<i32>, depth: f32, face: f32) -> vec4<f32> {
     let dims_g = vec2<i32>(textureDimensions(gbuffer));
-    let dims_s = vec2<i32>(textureDimensions(shadow_mask));
+    let dims_s = vec2<i32>(textureDimensions(tex));
     let scale = max(1, dims_g.x / dims_s.x);
     if scale == 1 {
-        return textureLoad(shadow_mask, px, 0).r;
+        return textureLoad(tex, px, 0);
     }
     let f = (vec2<f32>(px) + 0.5) / f32(scale) - 0.5;
     let base = vec2<i32>(floor(f));
     let frac = f - vec2<f32>(base);
-    var sum = 0.0;
+    var sum = vec4<f32>(0.0);
     var weight_sum = 0.0;
-    var nearest = 1.0;
+    var nearest = vec4<f32>(0.0);
     var nearest_weight = -1.0;
     for (var j = 0; j < 2; j++) {
         for (var i = 0; i < 2; i++) {
@@ -114,7 +113,7 @@ fn sun_visibility(px: vec2<i32>, depth: f32, face: f32) -> f32 {
             let d = textureLoad(depth_texture, traced, 0);
             let same_depth = abs(d - depth) <= 0.05 * max(d, depth);
             let w = select(0.0, bilinear, same_face && same_depth);
-            let v = textureLoad(shadow_mask, m, 0).r;
+            let v = textureLoad(tex, m, 0);
             sum += w * v;
             weight_sum += w;
             if bilinear > nearest_weight {
@@ -156,8 +155,9 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 
     var sun_shadow = 1.0;
     @if(SUN_SHADOWS) {
-        sun_shadow = sun_visibility(px, depth, g.a);
+        sun_shadow = upsample(shadow_mask, px, depth, g.a).r;
     }
-    let lit = voxel_lighting(pbr_input, sun_shadow);
+    let point_radiance = upsample(restir_light, px, depth, g.a).rgb;
+    let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance);
     return main_pass_post_lighting_processing(pbr_input, lit);
 }

@@ -20,6 +20,10 @@
 //! `--no-occlusion` disables Bevy's occlusion culling (and the voxel brick
 //! culling built on it), `--no-shadows` turns off the ray-traced sun shadows,
 //! `--shadow-scale <n>` traces one sun ray per n² pixels (default 2),
+//! `--restir-scale <n>` resolves point lights once per n² pixels (default 2),
+//! `--point-lights <n>` scatters n moving coloured point lights over the
+//! loaded voxels, `--night` puts the sun below the horizon with a night
+//! exposure so those lights show,
 //! `--no-atmosphere` drops the sky and its environment lighting,
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
 //! `--no-bloom` drops bloom, `--resolution WxH` sets the offscreen size
@@ -52,7 +56,7 @@ use bevy::window::{ExitCondition, PresentMode, WindowResolution};
 use bevy::winit::WinitPlugin;
 use microvox::{
     MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin, StaticSkyLight,
-    StaticSkyLightPlugin, VoxelLighting, VoxelVolume, VoxelWorld,
+    StaticSkyLightPlugin, VoxModel, VoxelLighting, VoxelVolume, VoxelWorld,
 };
 
 /// The workspace `assets/` directory, resolved at compile time so the binary
@@ -77,6 +81,12 @@ struct Options {
     voxel_size: f32,
     /// Pixels per traced sun shadow sample along each axis.
     shadow_scale: u32,
+    /// Pixels per resolved point light sample along each axis.
+    restir_scale: u32,
+    /// Moving point lights to scatter over the loaded voxels.
+    point_lights: usize,
+    /// Sun below the horizon and a night exposure, so point lights show.
+    night: bool,
 }
 
 /// What the example shows.
@@ -115,6 +125,13 @@ fn parse_args() -> (bool, Scene, Options) {
         shadow_scale: value_of("--shadow-scale")
             .and_then(|v| v.parse().ok())
             .unwrap_or(2),
+        restir_scale: value_of("--restir-scale")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2),
+        point_lights: value_of("--point-lights")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        night: args.iter().any(|a| a == "--night"),
     };
     let value = |flag: &str| {
         args.iter()
@@ -224,9 +241,11 @@ fn main() {
     .insert_resource(VoxelLighting {
         sun_shadows: options.shadows,
         shadow_scale: options.shadow_scale,
+        restir_scale: options.restir_scale,
     })
     .insert_resource(options)
     .add_systems(Startup, setup)
+    .add_systems(Update, (spawn_point_lights, orbit_point_lights))
     .run();
 }
 
@@ -295,7 +314,11 @@ fn setup(
             ..default()
         },
         SunDisk::EARTH,
-        Transform::from_xyz(1.0, 0.55, 0.45).looking_at(Vec3::ZERO, Vec3::Y),
+        if options.night {
+            Transform::from_xyz(1.0, -0.12, 0.45).looking_at(Vec3::ZERO, Vec3::Y)
+        } else {
+            Transform::from_xyz(1.0, 0.55, 0.45).looking_at(Vec3::ZERO, Vec3::Y)
+        },
     ));
 
     let mut camera = commands.spawn((
@@ -303,7 +326,9 @@ fn setup(
         // The voxel pipeline renders without multisampling.
         Msaa::Off,
         // Raw sunlight is bright; compensate so the scene sits in a sane range.
-        Exposure { ev100: 13.0 },
+        Exposure {
+            ev100: if options.night { 5.0 } else { 13.0 },
+        },
         Tonemapping::AcesFitted,
         Transform::from_xyz(-6.0, 7.0, 22.0).looking_at(Vec3::new(20.0, 3.0, 2.0), Vec3::Y),
     ));
@@ -428,5 +453,88 @@ fn update_toggle_text(
         if **t != line {
             **t = line.clone();
         }
+    }
+}
+
+/// A point light circling a fixed centre.
+#[derive(Component)]
+struct OrbitLight {
+    center: Vec3,
+    radius: f32,
+    speed: f32,
+    phase: f32,
+}
+
+/// Marks that the scene's point lights have been placed.
+#[derive(Resource)]
+struct PointLightsSpawned;
+
+/// Scatters the requested point lights over the loaded voxel volumes once
+/// every model has loaded, so their bounds are known.
+fn spawn_point_lights(
+    mut commands: Commands,
+    options: Res<Options>,
+    spawned: Option<Res<PointLightsSpawned>>,
+    volumes: Query<(&VoxelVolume, &GlobalTransform)>,
+    models: Res<Assets<VoxModel>>,
+    voxel_world: Res<VoxelWorld>,
+) {
+    if spawned.is_some() || options.point_lights == 0 || volumes.is_empty() {
+        return;
+    }
+    let mut min = Vec3::MAX;
+    let mut max = Vec3::MIN;
+    for (volume, transform) in &volumes {
+        let Some(model) = models.get(&volume.model) else {
+            return;
+        };
+        let origin = transform.translation();
+        min = min.min(origin);
+        max = max.max(origin + model.size.as_vec3() * voxel_world.voxel_size);
+    }
+    // Deterministic pseudo-random placement so runs are comparable.
+    let mut state: u32 = 0x9E37_79B9;
+    let mut rand = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) as f32 / (1u32 << 24) as f32
+    };
+    for _ in 0..options.point_lights {
+        let center = Vec3::new(
+            min.x + rand() * (max.x - min.x),
+            min.y + 1.0 + rand() * 5.0,
+            min.z + rand() * (max.z - min.z),
+        );
+        let color = Color::hsl(rand() * 360.0, 0.9, 0.6);
+        commands.spawn((
+            PointLight {
+                color,
+                intensity: 1_500_000.0,
+                range: 25.0,
+                radius: 0.1,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            OrbitLight {
+                center,
+                radius: 1.0 + rand() * 3.0,
+                speed: 0.3 + rand() * 0.7,
+                phase: rand() * std::f32::consts::TAU,
+            },
+            Transform::from_translation(center),
+        ));
+    }
+    commands.insert_resource(PointLightsSpawned);
+}
+
+fn orbit_point_lights(time: Res<Time>, mut lights: Query<(&OrbitLight, &mut Transform)>) {
+    let t = time.elapsed_secs();
+    for (orbit, mut transform) in &mut lights {
+        let a = orbit.phase + t * orbit.speed;
+        transform.translation = orbit.center
+            + Vec3::new(
+                a.cos() * orbit.radius,
+                (a * 1.7).sin() * 0.5,
+                a.sin() * orbit.radius,
+            );
     }
 }
