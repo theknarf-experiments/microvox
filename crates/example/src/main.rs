@@ -26,8 +26,7 @@ use bevy::prelude::*;
 use bevy::window::ExitCondition;
 use bevy::winit::WinitPlugin;
 use microvox::{
-    MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin, VoxelLighting,
-    VoxelVolume,
+    MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin, VoxelVolume,
 };
 
 /// The workspace `assets/` directory, resolved at compile time so the binary
@@ -64,14 +63,8 @@ fn main() {
         ));
     }
     app.add_plugins((MicrovoxPlugin, RemoteControlPlugin::default()))
-        // The atmosphere's environment map provides ambient light for PBR
-        // meshes; voxels get an equivalent hemisphere sky term instead.
+        // The atmosphere's environment map provides ambient light instead.
         .insert_resource(GlobalAmbientLight::NONE)
-        .insert_resource(VoxelLighting {
-            sun_transmittance: Vec3::new(0.95, 0.9, 0.82),
-            sky_color: Color::srgb(0.6, 0.75, 1.0),
-            sky_brightness: 3_000.0,
-        })
         .add_systems(Startup, setup)
         .run();
 }

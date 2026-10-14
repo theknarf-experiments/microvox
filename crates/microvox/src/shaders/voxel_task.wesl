@@ -7,19 +7,10 @@ struct VoxelView {
     clip_from_world: mat4x4<f32>,
     camera_position: vec3<f32>,
     max_mesh_workgroups: u32,
-    // Unit vector toward the sun.
-    sun_direction: vec3<f32>,
     chunk_count: u32,
-    // Sun color * illuminance (lux) * transmittance.
-    sun_radiance: vec3<f32>,
-    // Camera exposure, applied like Bevy's PBR shader.
-    exposure: f32,
-    // Global ambient radiance (cd/m²).
-    ambient: vec3<f32>,
-    _pad0: f32,
-    // Sky hemisphere radiance (cd/m²).
-    sky: vec3<f32>,
-    _pad1: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 struct ChunkMeta {
@@ -43,10 +34,16 @@ struct TaskPayload {
     slices_before: array<u32, 32>,
 }
 
-@group(0) @binding(0) var<uniform> view: VoxelView;
-@group(0) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
-@group(0) @binding(2) var<storage, read> voxels: array<u32>;
-@group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
+// The main pipeline binds Bevy's mesh-view bind groups at 0 and 1, the
+// depth-only shadow pipeline has no view bind groups.
+@if(SHADOW_PASS) @group(0) @binding(0) var<uniform> voxel_view: VoxelView;
+@else @group(2) @binding(0) var<uniform> voxel_view: VoxelView;
+@if(SHADOW_PASS) @group(0) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
+@else @group(2) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
+@if(SHADOW_PASS) @group(0) @binding(2) var<storage, read> voxels: array<u32>;
+@else @group(2) @binding(2) var<storage, read> voxels: array<u32>;
+@if(SHADOW_PASS) @group(0) @binding(3) var<storage, read> palette: array<vec4<f32>>;
+@else @group(2) @binding(3) var<storage, read> palette: array<vec4<f32>>;
 
 const CHUNK_SIZE: u32 = 32u;
 const PADDED_SIZE: u32 = 34u;
@@ -64,7 +61,7 @@ fn box_visible(min_w: vec3<f32>, max_w: vec3<f32>) -> bool {
     var outside = array<u32, 5>(0u, 0u, 0u, 0u, 0u);
     for (var i = 0u; i < 8u; i++) {
         let corner = select(min_w, max_w, vec3<bool>((i & 1u) != 0u, (i & 2u) != 0u, (i & 4u) != 0u));
-        let c = view.clip_from_world * vec4(corner, 1.0);
+        let c = voxel_view.clip_from_world * vec4(corner, 1.0);
         outside[0] += u32(c.x < -c.w);
         outside[1] += u32(c.x > c.w);
         outside[2] += u32(c.y < -c.w);
@@ -114,7 +111,7 @@ fn task(
             slice_counts[i] = acc;
             acc += count;
         }
-        total_slices = min(acc, view.max_mesh_workgroups);
+        total_slices = min(acc, voxel_view.max_mesh_workgroups);
         payload.chunk_index = chunk_index;
     }
     workgroupBarrier();
