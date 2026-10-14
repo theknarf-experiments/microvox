@@ -42,6 +42,8 @@ struct ChunkMeta {
     // three words per brick holding 16-bit counts for directions
     // (-X,+X), (-Y,+Y), (-Z,+Z).
     brick_faces: array<u32, 192>,
+    // Per brick, occupancy of its 64 2³ cells (cx + 4 * (cy + 4 * cz)).
+    cell_occupancy: array<vec2<u32>, 64>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as

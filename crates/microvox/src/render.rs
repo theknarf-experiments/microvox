@@ -343,7 +343,7 @@ fn extract_volumes(
 
 // --- GPU data --------------------------------------------------------------
 
-/// Matches `ChunkMeta` in the shaders (816 bytes, 16-byte aligned).
+/// Matches `ChunkMeta` in the shaders (1328 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ChunkMetaGpu {
@@ -356,6 +356,8 @@ struct ChunkMetaGpu {
     /// Three words per brick: face counts for directions (0,1), (2,3), (4,5)
     /// packed as 16-bit pairs.
     brick_faces: [u32; 3 * BRICKS_PER_CHUNK],
+    /// Two words per brick: occupancy of its 2³ cells.
+    cell_occupancy: [[u32; 2]; BRICKS_PER_CHUNK],
 }
 
 /// Matches `VoxelView` in the shaders (144 bytes).
@@ -499,7 +501,8 @@ fn prepare_voxel_scene(
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
-        scene.free.extend(scene.capacity..capacity);
+        // Pushed high to low so popping hands out ascending slots.
+        scene.free.extend((scene.capacity..capacity).rev());
         scene.capacity = capacity;
         reupload_all = true;
         changed = true;
@@ -514,37 +517,61 @@ fn prepare_voxel_scene(
     }
     scene.generation = scene.generation.wrapping_add(1);
 
-    // Upload the new chunks, or everything after the slab grew.
+    // Upload the new chunks, or everything after the slab grew. Runs of
+    // consecutive slots are written with one copy each: many small copies in
+    // one submission are slow to issue and, on Apple GPUs, push the driver
+    // into a persistently slower mode.
     let chunk_world = CHUNK_SIZE as f32 * voxel_world.voxel_size;
     let chunks_buffer = scene.chunks.as_ref().unwrap();
     let voxels_buffer = scene.voxels.as_ref().unwrap();
-    let uploads: Vec<IVec3> = if reupload_all {
-        scene.resident.keys().copied().collect()
+    let mut uploads: Vec<(u32, IVec3)> = if reupload_all {
+        scene.resident.iter().map(|(c, (s, _))| (*s, *c)).collect()
     } else {
         new_coords
+            .iter()
+            .map(|c| (scene.resident[c].0, *c))
+            .collect()
     };
-    for coord in &uploads {
-        let (slot, slot_key) = scene.resident[coord];
-        let (_, chunk) = desired[coord];
-        let meta = ChunkMetaGpu {
-            origin: (coord.as_vec3() * chunk_world).to_array(),
-            data_offset: slot * PADDED_WORDS as u32,
-            coord: coord.to_array(),
-            palette_offset: slot_key.palette_offset,
-            brick_occupancy: chunk.brick_occupancy,
-            _pad: [0; 2],
-            brick_faces: pack_brick_faces(&chunk.brick_faces),
-        };
+    uploads.sort_unstable_by_key(|(slot, _)| *slot);
+    let mut run_start = 0;
+    while run_start < uploads.len() {
+        let first_slot = uploads[run_start].0;
+        let mut run_end = run_start + 1;
+        while run_end < uploads.len()
+            && uploads[run_end].0 == first_slot + (run_end - run_start) as u32
+        {
+            run_end += 1;
+        }
+        let run = &uploads[run_start..run_end];
+        let mut metas: Vec<u8> = Vec::with_capacity(run.len() * size_of::<ChunkMetaGpu>());
+        let mut words: Vec<u32> = Vec::with_capacity(run.len() * PADDED_WORDS);
+        for (slot, coord) in run {
+            let (_, slot_key) = scene.resident[coord];
+            let (_, chunk) = desired[coord];
+            let meta = ChunkMetaGpu {
+                origin: (coord.as_vec3() * chunk_world).to_array(),
+                data_offset: slot * PADDED_WORDS as u32,
+                coord: coord.to_array(),
+                palette_offset: slot_key.palette_offset,
+                brick_occupancy: chunk.brick_occupancy,
+                _pad: [0; 2],
+                brick_faces: pack_brick_faces(&chunk.brick_faces),
+                cell_occupancy: chunk.cell_occupancy,
+            };
+            metas.extend_from_slice(bytemuck::bytes_of(&meta));
+            words.extend_from_slice(&chunk.words);
+        }
         render_queue.write_buffer(
             chunks_buffer,
-            slot as u64 * size_of::<ChunkMetaGpu>() as u64,
-            bytemuck::bytes_of(&meta),
+            first_slot as u64 * size_of::<ChunkMetaGpu>() as u64,
+            &metas,
         );
         render_queue.write_buffer(
             voxels_buffer,
-            slot as u64 * (PADDED_WORDS * 4) as u64,
-            bytemuck::cast_slice(&chunk.words),
+            first_slot as u64 * (PADDED_WORDS * 4) as u64,
+            bytemuck::cast_slice(&words),
         );
+        run_start = run_end;
     }
 
     // Page table over the bounding box of the resident chunks, and the
@@ -642,8 +669,9 @@ impl Phase {
 enum CameraPipeline {
     /// Depth only.
     Depth(Phase),
-    /// Color with an equal-depth test against the depth passes.
-    Color(Phase),
+    /// Color with an equal-depth test against the depth passes; the flag
+    /// compiles in the sun shadow rays.
+    Color(Phase, bool),
 }
 
 #[derive(Resource)]
@@ -765,6 +793,7 @@ fn queue_voxel_pipelines(
     mesh_pipeline: Res<MeshPipeline>,
     mut pipelines: ResMut<VoxelPipelines>,
     pipeline_cache: Res<PipelineCache>,
+    lighting: Res<VoxelLighting>,
 ) {
     for (entity, view, occlusion_culling) in &views {
         let Some(&key) = view_key_cache.get(&view.retained_view_entity) else {
@@ -784,7 +813,12 @@ fn queue_voxel_pipelines(
                 let mut shader_defs = view_shader_defs(key, &mesh_pipeline);
                 let (phase, color) = match variant {
                     CameraPipeline::Depth(phase) => (phase, false),
-                    CameraPipeline::Color(phase) => (phase, true),
+                    CameraPipeline::Color(phase, sun_shadows) => {
+                        if sun_shadows {
+                            shader_defs.push("SUN_SHADOWS".into());
+                        }
+                        (phase, true)
+                    }
                 };
                 if let Some(def) = phase.shader_def() {
                     shader_defs.push(def.into());
@@ -848,13 +882,13 @@ fn queue_voxel_pipelines(
             VoxelViewPipelines {
                 early: pipeline_for(CameraPipeline::Depth(Phase::Early)),
                 late: Some(pipeline_for(CameraPipeline::Depth(Phase::Late))),
-                color: pipeline_for(CameraPipeline::Color(Phase::Visible)),
+                color: pipeline_for(CameraPipeline::Color(Phase::Visible, lighting.sun_shadows)),
             }
         } else {
             VoxelViewPipelines {
                 early: pipeline_for(CameraPipeline::Depth(Phase::Single)),
                 late: None,
-                color: pipeline_for(CameraPipeline::Color(Phase::Single)),
+                color: pipeline_for(CameraPipeline::Color(Phase::Single, lighting.sun_shadows)),
             }
         };
         commands.entity(entity).insert(view_pipelines);

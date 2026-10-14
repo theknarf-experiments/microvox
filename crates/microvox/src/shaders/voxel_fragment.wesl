@@ -3,7 +3,7 @@ import bevy_pbr::render::{
     mesh_view_bindings as view_bindings,
     mesh_view_bindings::view,
     pbr_ambient as ambient,
-    pbr_functions::main_pass_post_lighting_processing,
+    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     pbr_lighting as lighting,
     pbr_lighting::LAYER_BASE,
     pbr_types::{PbrInput, STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT, pbr_input_new},
@@ -55,6 +55,8 @@ struct ChunkMeta {
     // three words per brick holding 16-bit counts for directions
     // (-X,+X), (-Y,+Y), (-Z,+Z).
     brick_faces: array<u32, 192>,
+    // Per brick, occupancy of its 64 2³ cells (cx + 4 * (cy + 4 * cz)).
+    cell_occupancy: array<vec2<u32>, 64>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as
@@ -103,9 +105,6 @@ const FACE_NORMALS = array<vec3<f32>, 6>(
     vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0),
     vec3<f32>(0.0, 0.0, -1.0), vec3<f32>(0.0, 0.0, 1.0),
 );
-
-// `VoxelView.flags` bits; keep in sync with render.rs.
-const FLAG_SUN_SHADOWS: u32 = 1u;
 
 // Longest shadow ray, in voxels.
 const MAX_SHADOW_T: f32 = 4096.0;
@@ -163,6 +162,37 @@ fn advance(cell: ptr<function, vec3<i32>>, tmax: vec3<f32>, step: vec3<i32>) -> 
     return tmax.z;
 }
 
+fn cell_occupied(slot: u32, brick: vec3<i32>, c: vec3<i32>) -> bool {
+    let b = u32(brick.x) + 4u * (u32(brick.y) + 4u * u32(brick.z));
+    let i = u32(c.x) + 4u * (u32(c.y) + 4u * u32(c.z));
+    let words = chunks[slot].cell_occupancy[b];
+    let word = select(words.x, words.y, i >= 32u);
+    return ((word >> (i & 31u)) & 1u) != 0u;
+}
+
+// Walks the up-to-eight voxels of one 2³ cell.
+fn traverse_cell(
+    slot: u32, chunk_min: vec3<i32>, cell_min: vec3<i32>,
+    origin: vec3<f32>, dir: vec3<f32>, inv: vec3<f32>, step: vec3<i32>,
+    t_enter: f32, t_exit: f32,
+) -> bool {
+    let p = origin + dir * (t_enter + EPS) - vec3<f32>(chunk_min);
+    var v = clamp(vec3<i32>(floor(p)), cell_min, cell_min + vec3<i32>(1));
+    var t = t_enter;
+    for (var i = 0u; i < 6u; i++) {
+        if voxel_solid(slot, v) {
+            return true;
+        }
+        let tmax = boundary_t(vec3<f32>(chunk_min + v), 1.0, origin, inv, step);
+        t = advance(&v, tmax, step);
+        if t >= t_exit || any(v < cell_min) || any(v > cell_min + vec3<i32>(1)) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Walks the 2³ cells of one brick, descending into occupied ones.
 fn traverse_brick(
     slot: u32, chunk_min: vec3<i32>, brick: vec3<i32>,
     origin: vec3<f32>, dir: vec3<f32>, inv: vec3<f32>, step: vec3<i32>,
@@ -170,15 +200,18 @@ fn traverse_brick(
 ) -> bool {
     let brick_min = brick * 8;
     let p = origin + dir * (t_enter + EPS) - vec3<f32>(chunk_min);
-    var v = clamp(vec3<i32>(floor(p)), brick_min, brick_min + vec3<i32>(7));
+    var c = clamp(vec3<i32>(floor(p / 2.0)) - brick * 4, vec3<i32>(0), vec3<i32>(3));
     var t = t_enter;
-    for (var i = 0u; i < 24u; i++) {
-        if voxel_solid(slot, v) {
+    for (var i = 0u; i < 12u; i++) {
+        let cell_min = brick_min + c * 2;
+        let tmax = boundary_t(vec3<f32>(chunk_min + cell_min), 2.0, origin, inv, step);
+        let t_next = min(min(tmax.x, tmax.y), tmax.z);
+        if cell_occupied(slot, brick, c)
+            && traverse_cell(slot, chunk_min, cell_min, origin, dir, inv, step, t, min(t_next, t_exit)) {
             return true;
         }
-        let tmax = boundary_t(vec3<f32>(chunk_min + v), 1.0, origin, inv, step);
-        t = advance(&v, tmax, step);
-        if t >= t_exit || any(v < brick_min) || any(v > brick_min + vec3<i32>(7)) {
+        t = advance(&c, tmax, step);
+        if t >= t_exit || any(c < vec3<i32>(0)) || any(c > vec3<i32>(3)) {
             return false;
         }
     }
@@ -286,11 +319,10 @@ fn voxel_lighting(in: PbrInput) -> vec4<f32> {
         let light_id = clustering::get_clusterable_object_id(i);
         direct += lighting::spot_light(light_id, &lighting_input, true);
     }
-    let trace_sun = (voxel_view.flags & FLAG_SUN_SHADOWS) != 0u;
-    let ray_origin = in.world_position.xyz / voxel_view.voxel_size + in.world_normal * SURFACE_OFFSET;
     for (var i = 0u; i < view_bindings::lights.n_directional_lights; i++) {
         var shadow = 1.0;
-        if trace_sun {
+        @if(SUN_SHADOWS) {
+            let ray_origin = in.world_position.xyz / voxel_view.voxel_size + in.world_normal * SURFACE_OFFSET;
             let to_light = view_bindings::lights.directional_lights[i].direction_to_light;
             if dot(to_light, in.world_normal) <= 0.0 || ray_occluded(ray_origin, to_light, MAX_SHADOW_T) {
                 shadow = 0.0;
@@ -329,6 +361,9 @@ fn fragment(vertex: VertexOutput, primitive: PrimitiveInput) -> @location(0) vec
     pbr_input.V = normalize(view.world_position - world_position);
     pbr_input.is_orthographic = view.clip_from_view[3].w == 1.0;
 
+    @if(SUN_SHADOWS)
     let lit = voxel_lighting(pbr_input);
+    @else
+    let lit = apply_pbr_lighting(pbr_input);
     return main_pass_post_lighting_processing(pbr_input, lit);
 }
