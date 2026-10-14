@@ -38,6 +38,7 @@ use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, main_opaque_pass_3d};
 use bevy::core_pipeline::mip_generation::experimental::depth::{
     ViewDepthPyramid, early_downsample_depth,
 };
+use bevy::core_pipeline::prepass::node::early_prepass;
 use bevy::core_pipeline::{Core3d, FullscreenShader};
 use bevy::ecs::message::MessageReader;
 use bevy::material::descriptor::{MeshPipelineDescriptor, MeshState, TaskState};
@@ -260,10 +261,14 @@ impl Plugin for VoxelRenderPlugin {
                 Core3d,
                 (
                     // The early (or only) voxel pass runs before Bevy builds
-                    // its depth pyramid, so the pyramid contains the voxels,
-                    // and before the opaque pass so the first use of the depth
-                    // attachment (which clears it) is ours.
+                    // its depth pyramid, so the pyramid contains the voxels.
+                    // It must also be ordered against Bevy's own prepass: the
+                    // depth attachment is cleared by whichever pass *records*
+                    // first, while command buffers are submitted in schedule
+                    // order, so two unordered passes sharing it race (and the
+                    // clear lands after the voxels on some frames).
                     draw_voxel_gbuffer_early
+                        .after(early_prepass)
                         .before(early_downsample_depth)
                         .before(main_opaque_pass_3d),
                     // The late pass tests against the freshly built pyramid.
