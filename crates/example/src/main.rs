@@ -14,6 +14,10 @@
 //! `sponza` / `bistro` (after `mise run scenes:voxelize`), a MagicaVoxel
 //! sample such as `castle`, `room`, `cars`, or any path under `assets/`.
 //! `--voxel-size <meters>` sets the voxel size for that scene (default 0.1).
+//!
+//! Frame time and FPS are measured with Bevy's `FrameTimeDiagnosticsPlugin`.
+//! Windowed runs show them in the top-left overlay (with a frame time graph);
+//! headless runs can read them from the `microvox/status` remote method.
 
 use std::time::Duration;
 
@@ -21,6 +25,8 @@ use bevy::app::ScheduleRunnerPlugin;
 use bevy::camera::Exposure;
 use bevy::camera_controller::free_camera::{FreeCamera, FreeCameraPlugin};
 use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::dev_tools::fps_overlay::{FpsOverlayConfig, FpsOverlayPlugin};
+use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::light::{
     Atmosphere, AtmosphereEnvironmentMapLight, GlobalAmbientLight, SunDisk,
     atmosphere::ScatteringMedium, light_consts::lux,
@@ -102,14 +108,24 @@ fn main() {
                 .set(asset_plugin)
                 .set(microvox::render_plugin()),
             FreeCameraPlugin,
+            FpsOverlayPlugin {
+                config: FpsOverlayConfig {
+                    text_config: TextFont::from_font_size(20.0),
+                    ..default()
+                },
+            },
         ));
     }
-    app.add_plugins((MicrovoxPlugin, RemoteControlPlugin::default()))
-        // The atmosphere's environment map provides ambient light instead.
-        .insert_resource(GlobalAmbientLight::NONE)
-        .insert_resource(scene)
-        .add_systems(Startup, setup)
-        .run();
+    app.add_plugins((
+        MicrovoxPlugin,
+        RemoteControlPlugin::default(),
+        FrameTimeDiagnosticsPlugin::default(),
+    ))
+    // The atmosphere's environment map provides ambient light instead.
+    .insert_resource(GlobalAmbientLight::NONE)
+    .insert_resource(scene)
+    .add_systems(Startup, setup)
+    .run();
 }
 
 /// Models to show, with their X position and the voxel size to render at.

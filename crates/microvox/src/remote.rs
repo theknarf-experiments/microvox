@@ -6,11 +6,12 @@
 //!
 //! | method                | params                                      | result |
 //! |-----------------------|---------------------------------------------|--------|
-//! | `microvox/status`     | none                                        | volume and chunk counts |
+//! | `microvox/status`     | none                                        | volume and chunk counts, plus `fps` and `frame_time_ms` when `FrameTimeDiagnosticsPlugin` is active |
 //! | `microvox/camera`     | `{"position": [x,y,z], "look_at": [x,y,z]}` | cameras moved |
 //! | `microvox/screenshot` | `{"path": "shot.png"}`                      | the path, written a frame later |
 //! | `microvox/exit`       | none                                        | `true` |
 
+use bevy::diagnostic::{DiagnosticPath, DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 use bevy::remote::{BrpError, BrpResult, RemotePlugin, error_codes, http::RemoteHttpPlugin};
 use serde::Deserialize;
@@ -61,12 +62,22 @@ fn parse<T: for<'de> Deserialize<'de>>(params: Option<Value>) -> Result<T, BrpEr
 
 fn status(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
     let stats = VolumeStats::collect(world);
-    Ok(json!({
+    let mut status = json!({
         "volumes": stats.volumes,
         "ready_volumes": stats.ready_volumes,
         "chunks": stats.chunks,
         "faces": stats.faces,
-    }))
+    });
+    if let Some(diagnostics) = world.get_resource::<DiagnosticsStore>() {
+        let smoothed = |path: &DiagnosticPath| diagnostics.get(path).and_then(|d| d.smoothed());
+        if let Some(fps) = smoothed(&FrameTimeDiagnosticsPlugin::FPS) {
+            status["fps"] = json!(fps);
+        }
+        if let Some(frame_time) = smoothed(&FrameTimeDiagnosticsPlugin::FRAME_TIME) {
+            status["frame_time_ms"] = json!(frame_time);
+        }
+    }
+    Ok(status)
 }
 
 #[derive(Deserialize)]
