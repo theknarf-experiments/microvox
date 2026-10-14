@@ -149,17 +149,18 @@ fn main() {
             },
         ));
     }
-    app.add_plugins((
-        MicrovoxPlugin,
-        RemoteControlPlugin::default(),
-        FrameTimeDiagnosticsPlugin::default(),
-    ))
-    // The atmosphere's environment map provides ambient light instead.
-    .insert_resource(GlobalAmbientLight::NONE)
-    .insert_resource(scene)
-    .insert_resource(options)
-    .add_systems(Startup, setup)
-    .run();
+    // The FPS overlay registers FrameTimeDiagnosticsPlugin itself; headless
+    // runs need it added explicitly for the status endpoint.
+    if !app.is_plugin_added::<FrameTimeDiagnosticsPlugin>() {
+        app.add_plugins(FrameTimeDiagnosticsPlugin::default());
+    }
+    app.add_plugins((MicrovoxPlugin, RemoteControlPlugin::default()))
+        // The atmosphere's environment map provides ambient light instead.
+        .insert_resource(GlobalAmbientLight::NONE)
+        .insert_resource(scene)
+        .insert_resource(options)
+        .add_systems(Startup, setup)
+        .run();
 }
 
 /// Models to show, with their X position and the voxel size to render at.
