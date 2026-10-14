@@ -5,5 +5,5 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-bevy = { workspace = true, default-features = true }
-microvox.workspace = true
+bevy = { workspace = true, default-features = true, features = ["free_camera"] }
+microvox = { workspace = true, features = ["remote"] }

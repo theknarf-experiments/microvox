@@ -1,8 +1,62 @@
+//! Microvox: a mesh-shader based renderer for small-scale voxel worlds.
+//!
+//! The library owns everything needed to render voxel data with task and
+//! mesh shaders on Bevy 0.20: a MagicaVoxel `.vox` asset loader, a chunker
+//! that turns dense voxel grids into padded 32³ chunks with per-brick face
+//! counts, and the render-world plumbing that uploads chunks and dispatches
+//! one task workgroup per chunk.
+//!
+//! Mesh shaders are an optional wgpu feature, so the app has to request them
+//! when it configures Bevy's render plugin. Use [`render_plugin`] for that:
+//!
+//! ```ignore
+//! App::new()
+//!     .add_plugins((DefaultPlugins.set(microvox::render_plugin()), MicrovoxPlugin))
+//!     .run();
+//! ```
+
+mod chunk;
+pub mod offscreen;
+#[cfg(feature = "remote")]
+pub mod remote;
+mod render;
+mod vox;
+
 use bevy::prelude::*;
+use bevy::render::RenderPlugin;
+use bevy::render::settings::{RenderCreation, WgpuFeatures, WgpuSettings};
+
+pub use chunk::{BRICK_SIZE, CHUNK_SIZE, ChunkData, chunk_model};
+pub use offscreen::{OffscreenPlugin, OffscreenTarget, request_screenshot};
+#[cfg(feature = "remote")]
+pub use remote::RemoteControlPlugin;
+pub use render::{VolumeStats, VoxelVolume};
+pub use vox::{VoxLoadError, VoxLoader, VoxModel};
 
 /// Adds Microvox functionality to a Bevy application.
+///
+/// Must be added after `DefaultPlugins`, and the render plugin must enable
+/// mesh shaders (see [`render_plugin`]).
 pub struct MicrovoxPlugin;
 
 impl Plugin for MicrovoxPlugin {
-    fn build(&self, _app: &mut App) {}
+    fn build(&self, app: &mut App) {
+        app.init_asset::<VoxModel>()
+            .init_asset_loader::<VoxLoader>()
+            .add_plugins(render::VoxelRenderPlugin);
+    }
+}
+
+/// A [`RenderPlugin`] configured with the wgpu features and limits that mesh
+/// shaders require. Pass it to `DefaultPlugins.set(...)`.
+pub fn render_plugin() -> RenderPlugin {
+    let mut settings = WgpuSettings::default();
+    settings.features |= WgpuFeatures::EXPERIMENTAL_MESH_SHADER | WgpuFeatures::PASSTHROUGH_SHADERS;
+    settings.limits = settings
+        .limits
+        .using_recommended_minimum_mesh_shader_values();
+    RenderPlugin {
+        render_creation: RenderCreation::Automatic(Box::new(settings)),
+        ..default()
+    }
 }

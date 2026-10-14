@@ -1,0 +1,108 @@
+//! Bevy Remote Protocol methods for driving a running app from scripts.
+//!
+//! [`RemoteControlPlugin`] starts Bevy's JSON-RPC server (HTTP on
+//! 127.0.0.1:15702 by default) and registers these methods on top of the
+//! built-in `world.*` ones:
+//!
+//! | method                | params                                      | result |
+//! |-----------------------|---------------------------------------------|--------|
+//! | `microvox/status`     | none                                        | volume and chunk counts |
+//! | `microvox/camera`     | `{"position": [x,y,z], "look_at": [x,y,z]}` | cameras moved |
+//! | `microvox/screenshot` | `{"path": "shot.png"}`                      | the path, written a frame later |
+//! | `microvox/exit`       | none                                        | `true` |
+
+use bevy::prelude::*;
+use bevy::remote::{BrpError, BrpResult, RemotePlugin, error_codes, http::RemoteHttpPlugin};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::offscreen::request_screenshot;
+use crate::render::VolumeStats;
+
+/// Adds the remote protocol server with microvox methods.
+pub struct RemoteControlPlugin {
+    /// TCP port for the HTTP transport.
+    pub port: u16,
+}
+
+impl Default for RemoteControlPlugin {
+    fn default() -> Self {
+        Self {
+            port: bevy::remote::http::DEFAULT_PORT,
+        }
+    }
+}
+
+impl Plugin for RemoteControlPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((
+            RemotePlugin::default()
+                .with_method_main("microvox/status", status)
+                .with_method_main("microvox/camera", set_camera)
+                .with_method_main("microvox/screenshot", screenshot)
+                .with_method_main("microvox/exit", exit),
+            RemoteHttpPlugin::default().with_port(self.port),
+        ));
+    }
+}
+
+fn invalid_params(message: impl Into<String>) -> BrpError {
+    BrpError {
+        code: error_codes::INVALID_PARAMS,
+        message: message.into(),
+        data: None,
+    }
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(params: Option<Value>) -> Result<T, BrpError> {
+    let params = params.ok_or_else(|| invalid_params("missing params"))?;
+    serde_json::from_value(params).map_err(|e| invalid_params(e.to_string()))
+}
+
+fn status(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
+    let stats = VolumeStats::collect(world);
+    Ok(json!({
+        "volumes": stats.volumes,
+        "ready_volumes": stats.ready_volumes,
+        "chunks": stats.chunks,
+        "faces": stats.faces,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CameraParams {
+    position: [f32; 3],
+    #[serde(default)]
+    look_at: Option<[f32; 3]>,
+}
+
+fn set_camera(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
+    let params: CameraParams = parse(params)?;
+    let position = Vec3::from_array(params.position);
+    let mut moved = 0;
+    let mut cameras = world.query_filtered::<&mut Transform, With<Camera3d>>();
+    for mut transform in cameras.iter_mut(world) {
+        transform.translation = position;
+        if let Some(target) = params.look_at {
+            transform.look_at(Vec3::from_array(target), Vec3::Y);
+        }
+        moved += 1;
+    }
+    Ok(json!({ "cameras": moved }))
+}
+
+#[derive(Deserialize)]
+struct ScreenshotParams {
+    path: String,
+}
+
+fn screenshot(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
+    let params: ScreenshotParams = parse(params)?;
+    request_screenshot(world, params.path.clone());
+    Ok(json!({ "path": params.path }))
+}
+
+fn exit(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
+    world.write_message(AppExit::Success);
+    Ok(Value::Bool(true))
+}
