@@ -22,8 +22,10 @@
 //! `--cascades <n>` sets the number of sun shadow cascades (default 3), and
 //! `--no-atmosphere` drops the sky and its environment lighting,
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
-//! `--no-bloom` drops bloom, and `--resolution WxH` sets the window or
-//! offscreen size (default 1920x1080), all for benchmarking.
+//! `--no-bloom` drops bloom, `--resolution WxH` sets the offscreen size
+//! (default 1920x1080) or the window's logical size (default: Bevy's), and
+//! `--no-vsync` lets a windowed run exceed the display refresh rate, all for
+//! benchmarking. The overlay shows the physical render resolution.
 //!
 //! Frame time and FPS are measured with Bevy's `FrameTimeDiagnosticsPlugin`.
 //! Windowed runs show them in the top-left overlay (with a frame time graph);
@@ -46,7 +48,7 @@ use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::occlusion_culling::OcclusionCulling;
-use bevy::window::ExitCondition;
+use bevy::window::{ExitCondition, PresentMode, WindowResolution};
 use bevy::winit::WinitPlugin;
 use microvox::{
     MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin, StaticSkyLight,
@@ -68,8 +70,10 @@ struct Options {
     /// Cubemap size of the atmosphere sky light.
     sky_light_size: u32,
     bloom: bool,
-    /// Render resolution for the offscreen target or the window.
-    resolution: (u32, u32),
+    /// Offscreen target size, or the window's logical size when given.
+    resolution: Option<(u32, u32)>,
+    /// Present without waiting for the display (windowed runs only).
+    vsync: bool,
 }
 
 /// What the example shows.
@@ -102,12 +106,11 @@ fn parse_args() -> (bool, Scene, Options) {
             .and_then(|v| v.parse().ok())
             .unwrap_or(128),
         bloom: !args.iter().any(|a| a == "--no-bloom"),
-        resolution: value_of("--resolution")
-            .and_then(|v| {
-                let (w, h) = v.split_once('x')?;
-                Some((w.parse().ok()?, h.parse().ok()?))
-            })
-            .unwrap_or((1920, 1080)),
+        resolution: value_of("--resolution").and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        }),
+        vsync: !args.iter().any(|a| a == "--no-vsync"),
     };
     let value = |flag: &str| {
         args.iter()
@@ -156,8 +159,8 @@ fn main() {
             // Unthrottled, so headless frame times measure the renderer.
             ScheduleRunnerPlugin::run_loop(Duration::ZERO),
             OffscreenPlugin {
-                width: options.resolution.0,
-                height: options.resolution.1,
+                width: options.resolution.map_or(1920, |r| r.0),
+                height: options.resolution.map_or(1080, |r| r.1),
             },
         ));
     } else {
@@ -167,7 +170,15 @@ fn main() {
                 .set(microvox::render_plugin())
                 .set(WindowPlugin {
                     primary_window: Some(Window {
-                        resolution: options.resolution.into(),
+                        resolution: options
+                            .resolution
+                            .map(WindowResolution::from)
+                            .unwrap_or_default(),
+                        present_mode: if options.vsync {
+                            PresentMode::AutoVsync
+                        } else {
+                            PresentMode::AutoNoVsync
+                        },
                         ..default()
                     }),
                     ..default()
@@ -394,13 +405,26 @@ fn handle_toggles(
 fn update_toggle_text(
     lights: Query<&DirectionalLight>,
     cameras: Query<(Has<StaticSkyLight>, Has<Bloom>), With<Camera3d>>,
+    windows: Query<&Window>,
     mut text: Query<&mut Text, With<ToggleText>>,
 ) {
     let shadows = lights.iter().any(|l| l.shadow_maps_enabled);
     let (env_map, bloom) = cameras.iter().next().unwrap_or((false, false));
     let on_off = |v: bool| if v { "on" } else { "off" };
+    let size = windows
+        .iter()
+        .next()
+        .map(|w| {
+            format!(
+                "   {}x{} px, vsync {}",
+                w.physical_width(),
+                w.physical_height(),
+                on_off(w.present_mode != PresentMode::AutoNoVsync)
+            )
+        })
+        .unwrap_or_default();
     let line = format!(
-        "[1] shadows: {}   [2] sky light: {}   [3] bloom: {}",
+        "[1] shadows: {}   [2] sky light: {}   [3] bloom: {}{size}",
         on_off(shadows),
         on_off(env_map),
         on_off(bloom)
