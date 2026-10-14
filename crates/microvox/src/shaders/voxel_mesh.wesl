@@ -20,9 +20,10 @@ struct VoxelView {
     orthographic: u32,
     // FLAG_* bits.
     flags: u32,
+    // Pixels per shadow mask texel along each axis.
+    shadow_scale: u32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
 }
 
 struct ChunkMeta {

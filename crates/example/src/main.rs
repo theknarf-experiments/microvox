@@ -19,6 +19,7 @@
 //!
 //! `--no-occlusion` disables Bevy's occlusion culling (and the voxel brick
 //! culling built on it), `--no-shadows` turns off the ray-traced sun shadows,
+//! `--shadow-scale <n>` traces one sun ray per n² pixels (default 2),
 //! `--no-atmosphere` drops the sky and its environment lighting,
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
 //! `--no-bloom` drops bloom, `--resolution WxH` sets the offscreen size
@@ -74,6 +75,8 @@ struct Options {
     vsync: bool,
     /// Edge length of one voxel in world units.
     voxel_size: f32,
+    /// Pixels per traced sun shadow sample along each axis.
+    shadow_scale: u32,
 }
 
 /// What the example shows.
@@ -109,6 +112,9 @@ fn parse_args() -> (bool, Scene, Options) {
         }),
         vsync: !args.iter().any(|a| a == "--no-vsync"),
         voxel_size: 0.1,
+        shadow_scale: value_of("--shadow-scale")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2),
     };
     let value = |flag: &str| {
         args.iter()
@@ -217,6 +223,7 @@ fn main() {
     })
     .insert_resource(VoxelLighting {
         sun_shadows: options.shadows,
+        shadow_scale: options.shadow_scale,
     })
     .insert_resource(options)
     .add_systems(Startup, setup)

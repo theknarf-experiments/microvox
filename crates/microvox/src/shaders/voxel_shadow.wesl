@@ -24,9 +24,10 @@ struct VoxelView {
     orthographic: u32,
     // FLAG_* bits.
     flags: u32,
+    // Pixels per shadow mask texel along each axis.
+    shadow_scale: u32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
 }
 
 struct ChunkMeta {
@@ -275,13 +276,17 @@ fn ray_occluded(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> bool {
 // the voxel surface, 0 where a voxel blocks it. Pixels without voxels are lit.
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    let px = vec2<i32>(in.position.xy);
+    // One mask texel covers a `shadow_scale`² block of pixels; trace from the
+    // block's centre pixel.
+    let scale = i32(voxel_view.shadow_scale);
+    let dims = vec2<i32>(textureDimensions(gbuffer));
+    let px = min(vec2<i32>(in.position.xy) * scale + scale / 2, dims - vec2<i32>(1));
     let g = textureLoad(gbuffer, px, 0);
     if g.a == 0.0 || view_bindings::lights.n_directional_lights == 0u {
         return vec4<f32>(1.0);
     }
     let depth = textureLoad(depth_texture, px, 0);
-    let world = position_ndc_to_world(frag_coord_to_ndc(vec4(in.position.xy, depth, 1.0)));
+    let world = position_ndc_to_world(frag_coord_to_ndc(vec4(vec2<f32>(px) + 0.5, depth, 1.0)));
     let normal = FACE_NORMALS[u32(round(g.a * 255.0)) - 1u];
     let to_light = view_bindings::lights.directional_lights[0].direction_to_light;
     let origin = world / voxel_view.voxel_size + normal * SURFACE_OFFSET;

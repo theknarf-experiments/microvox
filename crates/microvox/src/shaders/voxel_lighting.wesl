@@ -87,6 +87,45 @@ fn voxel_lighting(in: PbrInput, sun_shadow: f32) -> vec4<f32> {
     return vec4<f32>(view.exposure * (direct + indirect), base_color.a);
 }
 
+// Sun visibility for a pixel from the (possibly lower resolution) shadow
+// mask: bilinear over the four nearest mask texels, dropping texels whose
+// traced pixel lies on a different face or at a clearly different depth, so
+// shadows stay crisp across silhouettes.
+fn sun_visibility(px: vec2<i32>, depth: f32, face: f32) -> f32 {
+    let dims_g = vec2<i32>(textureDimensions(gbuffer));
+    let dims_s = vec2<i32>(textureDimensions(shadow_mask));
+    let scale = max(1, dims_g.x / dims_s.x);
+    if scale == 1 {
+        return textureLoad(shadow_mask, px, 0).r;
+    }
+    let f = (vec2<f32>(px) + 0.5) / f32(scale) - 0.5;
+    let base = vec2<i32>(floor(f));
+    let frac = f - vec2<f32>(base);
+    var sum = 0.0;
+    var weight_sum = 0.0;
+    var nearest = 1.0;
+    var nearest_weight = -1.0;
+    for (var j = 0; j < 2; j++) {
+        for (var i = 0; i < 2; i++) {
+            let m = clamp(base + vec2<i32>(i, j), vec2<i32>(0), dims_s - vec2<i32>(1));
+            let bilinear = select(1.0 - frac.x, frac.x, i == 1) * select(1.0 - frac.y, frac.y, j == 1);
+            let traced = min(m * scale + scale / 2, dims_g - vec2<i32>(1));
+            let same_face = textureLoad(gbuffer, traced, 0).a == face;
+            let d = textureLoad(depth_texture, traced, 0);
+            let same_depth = abs(d - depth) <= 0.05 * max(d, depth);
+            let w = select(0.0, bilinear, same_face && same_depth);
+            let v = textureLoad(shadow_mask, m, 0).r;
+            sum += w * v;
+            weight_sum += w;
+            if bilinear > nearest_weight {
+                nearest_weight = bilinear;
+                nearest = v;
+            }
+        }
+    }
+    return select(nearest, sum / weight_sum, weight_sum > 0.0);
+}
+
 // Lights every pixel the voxel passes wrote as a rough, non-metallic surface,
 // so atmosphere, environment maps, fog and tonemapping match
 // `StandardMaterial`.
@@ -117,7 +156,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 
     var sun_shadow = 1.0;
     @if(SUN_SHADOWS) {
-        sun_shadow = textureLoad(shadow_mask, px, 0).r;
+        sun_shadow = sun_visibility(px, depth, g.a);
     }
     let lit = voxel_lighting(pbr_input, sun_shadow);
     return main_pass_post_lighting_processing(pbr_input, lit);

@@ -125,13 +125,19 @@ impl VoxelWorld {
 #[derive(Resource, ExtractResource, Clone, Copy, Debug)]
 #[extract_app(RenderApp)]
 pub struct VoxelLighting {
-    /// Shadow the sun by tracing a ray per pixel through the voxel world.
+    /// Shadow the sun by tracing rays through the voxel world.
     pub sun_shadows: bool,
+    /// Trace one sun ray per `shadow_scale`² pixels and upsample the result
+    /// with depth and face awareness. 1 traces every pixel.
+    pub shadow_scale: u32,
 }
 
 impl Default for VoxelLighting {
     fn default() -> Self {
-        Self { sun_shadows: true }
+        Self {
+            sun_shadows: true,
+            shadow_scale: 2,
+        }
     }
 }
 
@@ -386,7 +392,8 @@ struct VoxelViewUniform {
     table_size: [u32; 3],
     orthographic: u32,
     flags: u32,
-    _pad: [u32; 3],
+    shadow_scale: u32,
+    _pad: [u32; 2],
 }
 
 /// Page table entries without a chunk.
@@ -1264,7 +1271,8 @@ fn prepare_voxel_view_bind_groups(
             } else {
                 0
             },
-            _pad: [0; 3],
+            shadow_scale: lighting.shadow_scale.max(1),
+            _pad: [0; 2],
         };
         let uniform_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("microvox_view_uniform"),
@@ -1309,13 +1317,15 @@ fn prepare_voxel_view_inputs(
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<VoxelPipelines>,
+    lighting: Res<VoxelLighting>,
     mut texture_cache: ResMut<TextureCache>,
 ) {
     for (entity, camera, depth) in &views {
         let Some(size) = camera.physical_target_size else {
             continue;
         };
-        let mut texture = |label, format| {
+        let scale = lighting.shadow_scale.max(1);
+        let mut texture = |label, format, size: UVec2| {
             texture_cache.get(
                 &render_device,
                 TextureDescriptor {
@@ -1334,8 +1344,12 @@ fn prepare_voxel_view_inputs(
                 },
             )
         };
-        let gbuffer = texture("microvox_gbuffer", GBUFFER_FORMAT);
-        let shadow = texture("microvox_shadow_mask", SHADOW_MASK_FORMAT);
+        let gbuffer = texture("microvox_gbuffer", GBUFFER_FORMAT, size);
+        let shadow = texture(
+            "microvox_shadow_mask",
+            SHADOW_MASK_FORMAT,
+            (size + scale - 1) / scale,
+        );
         let depth_view = &depth.attachment.texture.default_view;
         let shadow_inputs = render_device.create_bind_group(
             "microvox_shadow_inputs",
@@ -1479,8 +1493,7 @@ fn draw_voxel_shadow_mask(
     mut render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
 ) {
-    let (camera, _, _, mesh_view, voxel_view, pipelines, inputs, resolution_override) =
-        view.into_inner();
+    let (_, _, _, mesh_view, voxel_view, pipelines, inputs, _) = view.into_inner();
     let Some(pipeline) = pipelines
         .shadow
         .and_then(|id| pipeline_cache.get_render_pipeline(id))
@@ -1511,11 +1524,6 @@ fn draw_voxel_shadow_mask(
     pass.set_bind_group(1, &mesh_view.binding_array, &[]);
     pass.set_bind_group(2, &voxel_view.0, &[]);
     pass.set_bind_group(3, &inputs.shadow_inputs, &[]);
-    if let Some(viewport) =
-        Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
-    {
-        pass.set_camera_viewport(&viewport);
-    }
     pass.draw(0..3, 0..1);
     span.end(&mut pass);
 }
