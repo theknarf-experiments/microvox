@@ -42,8 +42,8 @@ use bevy::core_pipeline::{Core3d, FullscreenShader};
 use bevy::ecs::message::MessageReader;
 use bevy::material::descriptor::{MeshPipelineDescriptor, MeshState, TaskState};
 use bevy::pbr::{
-    MeshPipeline, MeshPipelineKey, MeshViewBindGroup, TONEMAPPING_LUT_SAMPLER_BINDING_INDEX,
-    TONEMAPPING_LUT_TEXTURE_BINDING_INDEX, ViewKeyCache,
+    ExtractedPointLight, MeshPipeline, MeshPipelineKey, MeshViewBindGroup,
+    TONEMAPPING_LUT_SAMPLER_BINDING_INDEX, TONEMAPPING_LUT_TEXTURE_BINDING_INDEX, ViewKeyCache,
 };
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
@@ -1756,6 +1756,7 @@ fn draw_voxel_shadow_mask(
 /// and G-buffer for next frame's reprojection.
 fn draw_voxel_restir(
     view: ViewQuery<VoxelViewQuery>,
+    point_lights: Query<(), With<ExtractedPointLight>>,
     mut render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
 ) {
@@ -1763,6 +1764,8 @@ fn draw_voxel_restir(
     let Some(pipeline) = pipeline_cache.get_render_pipeline(pipelines.restir) else {
         return;
     };
+    // Without point lights the pass only has to leave zero radiance behind.
+    let any_lights = !point_lights.is_empty();
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     fn attachment(view: &TextureView) -> Option<RenderPassColorAttachment<'_>> {
@@ -1788,6 +1791,9 @@ fn draw_voxel_restir(
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    if !any_lights {
+        return;
+    }
     let span = diagnostics.pass_span(&mut pass, "microvox_restir_pass");
     pass.set_render_pipeline(pipeline);
     pass.set_bind_group(0, &mesh_view.main, &mesh_view.main_offsets);
