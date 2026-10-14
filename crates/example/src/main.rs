@@ -3,7 +3,9 @@
 //! Run `mise run models:download` first to fetch the models.
 //!
 //! Windowed (default): hold the right mouse button to look around, WASD to
-//! move, E/Q up and down, Shift to run.
+//! move, E/Q up and down, Shift to run. Number keys toggle the expensive
+//! parts of the frame to see what they cost: `1` shadow maps, `2` the
+//! atmosphere's environment-map lighting, `3` bloom.
 //!
 //! Headless (`--headless`): no window is opened; the scene renders to an
 //! offscreen image. Either mode starts the Bevy Remote Protocol on
@@ -147,7 +149,9 @@ fn main() {
                     ..default()
                 },
             },
-        ));
+        ))
+        .add_systems(Startup, spawn_toggle_text)
+        .add_systems(Update, (handle_toggles, update_toggle_text).chain());
     }
     // The FPS overlay registers FrameTimeDiagnosticsPlugin itself; headless
     // runs need it added explicitly for the status endpoint.
@@ -279,6 +283,81 @@ fn setup(
                 run_speed: 12.0,
                 ..default()
             });
+        }
+    }
+}
+
+/// On-screen line listing the toggleable features and their state.
+#[derive(Component)]
+struct ToggleText;
+
+fn spawn_toggle_text(mut commands: Commands) {
+    commands.spawn((
+        ToggleText,
+        Text::new(""),
+        TextFont::from_font_size(16.0),
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(70),
+            left: px(10),
+            ..default()
+        },
+    ));
+}
+
+/// Number keys flip the expensive parts of the frame on and off.
+fn handle_toggles(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut lights: Query<&mut DirectionalLight>,
+    cameras: Query<(Entity, Has<AtmosphereEnvironmentMapLight>, Has<Bloom>), With<Camera3d>>,
+) {
+    if keys.just_pressed(KeyCode::Digit1) {
+        for mut light in &mut lights {
+            light.shadow_maps_enabled = !light.shadow_maps_enabled;
+        }
+    }
+    if keys.just_pressed(KeyCode::Digit2) {
+        for (camera, has_env_map, _) in &cameras {
+            if has_env_map {
+                commands
+                    .entity(camera)
+                    .remove::<AtmosphereEnvironmentMapLight>();
+            } else {
+                commands
+                    .entity(camera)
+                    .insert(AtmosphereEnvironmentMapLight::default());
+            }
+        }
+    }
+    if keys.just_pressed(KeyCode::Digit3) {
+        for (camera, _, has_bloom) in &cameras {
+            if has_bloom {
+                commands.entity(camera).remove::<Bloom>();
+            } else {
+                commands.entity(camera).insert(Bloom::NATURAL);
+            }
+        }
+    }
+}
+
+fn update_toggle_text(
+    lights: Query<&DirectionalLight>,
+    cameras: Query<(Has<AtmosphereEnvironmentMapLight>, Has<Bloom>), With<Camera3d>>,
+    mut text: Query<&mut Text, With<ToggleText>>,
+) {
+    let shadows = lights.iter().any(|l| l.shadow_maps_enabled);
+    let (env_map, bloom) = cameras.iter().next().unwrap_or((false, false));
+    let on_off = |v: bool| if v { "on" } else { "off" };
+    let line = format!(
+        "[1] shadows: {}   [2] sky light: {}   [3] bloom: {}",
+        on_off(shadows),
+        on_off(env_map),
+        on_off(bloom)
+    );
+    for mut t in &mut text {
+        if **t != line {
+            **t = line.clone();
         }
     }
 }
