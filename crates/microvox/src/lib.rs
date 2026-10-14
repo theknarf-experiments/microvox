@@ -27,11 +27,11 @@ use bevy::prelude::*;
 use bevy::render::RenderPlugin;
 use bevy::render::settings::{RenderCreation, WgpuFeatures, WgpuSettings};
 
-pub use chunk::{BRICK_SIZE, CHUNK_SIZE, ChunkData, chunk_model};
+pub use chunk::{BRICK_SIZE, CHUNK_SIZE, ChunkData, chunk_model, chunk_model_at};
 pub use offscreen::{OffscreenPlugin, OffscreenTarget, request_screenshot};
 #[cfg(feature = "remote")]
 pub use remote::RemoteControlPlugin;
-pub use render::{VolumeStats, VoxelVolume};
+pub use render::{VolumeStats, VoxelVolume, VoxelWorld};
 pub use sky::{StaticSkyLight, StaticSkyLightPlugin};
 pub use vox::{BLOCK_SIZE, VoxLoadError, VoxLoader, VoxModel};
 

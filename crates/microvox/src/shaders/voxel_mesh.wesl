@@ -9,21 +9,28 @@ struct VoxelView {
     max_mesh_workgroups: u32,
     // Direction the view looks along (used for orthographic views).
     view_forward: vec3<f32>,
+    // Resident chunks, i.e. the length of `active_slots`.
     chunk_count: u32,
+    // Chunk coordinate of the page table's first entry.
+    table_origin: vec3<i32>,
+    // Edge length of one voxel in world units.
+    voxel_size: f32,
+    // Page table extent in chunks.
+    table_size: vec3<u32>,
     orthographic: u32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 }
 
 struct ChunkMeta {
     // World position of the chunk's first interior voxel corner.
     origin: vec3<f32>,
-    voxel_size: f32,
     // Offset into `voxels`, in u32 words.
     data_offset: u32,
+    // World chunk coordinate.
+    coord: vec3<i32>,
     // Offset into `palette`, in entries.
     palette_offset: u32,
+    // Bricks with any solid voxel, one bit per brick.
+    brick_occupancy: vec2<u32>,
     _pad0: u32,
     _pad1: u32,
     // Visible faces per 8³ brick (bx + 4 * (by + 4 * bz)) and direction:
@@ -45,6 +52,7 @@ struct TaskPayload {
 // depth-only shadow pipeline has no view bind groups.
 @if(SHADOW_PASS) @group(0) @binding(0) var<uniform> voxel_view: VoxelView;
 @else @group(2) @binding(0) var<uniform> voxel_view: VoxelView;
+// Chunk slots; `chunks[s]` and `voxels[s * PADDED_WORDS..]` describe slot s.
 @if(SHADOW_PASS) @group(0) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
 @else @group(2) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
 @if(SHADOW_PASS) @group(0) @binding(2) var<storage, read> voxels: array<u32>;
@@ -55,10 +63,18 @@ struct TaskPayload {
 // occlusion culling; a 1x1 zero texture when the view has none.
 @if(SHADOW_PASS) @group(0) @binding(4) var depth_pyramid: texture_2d<f32>;
 @else @group(2) @binding(4) var depth_pyramid: texture_2d<f32>;
-// Per-brick visibility from the previous frame, two words per chunk.
+// Per-brick visibility from the previous frame, two words per slot.
 @if(SHADOW_PASS) @group(0) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
 @else @group(2) @binding(5) var<storage, read_write> brick_visibility: array<u32>;
+// Dense chunk page table over `table_origin`/`table_size`: the slot of each
+// chunk coordinate, or NO_CHUNK.
+@if(SHADOW_PASS) @group(0) @binding(6) var<storage, read> page_table: array<u32>;
+@else @group(2) @binding(6) var<storage, read> page_table: array<u32>;
+// Slots of the resident chunks, one per task workgroup.
+@if(SHADOW_PASS) @group(0) @binding(7) var<storage, read> active_slots: array<u32>;
+@else @group(2) @binding(7) var<storage, read> active_slots: array<u32>;
 
+const NO_CHUNK: u32 = 0xffffffffu;
 const CHUNK_SIZE: u32 = 32u;
 const PADDED_SIZE: u32 = 34u;
 const BRICK_SIZE: u32 = 8u;
@@ -244,7 +260,7 @@ fn mesh(
     let data_offset = chunks[chunk_index].data_offset;
     let palette_offset = chunks[chunk_index].palette_offset;
     let origin = chunks[chunk_index].origin;
-    let voxel_size = chunks[chunk_index].voxel_size;
+    let voxel_size = voxel_view.voxel_size;
     let brick_origin = vec3<i32>(i32(brick & 3u), i32((brick >> 2u) & 3u), i32(brick >> 4u)) * i32(BRICK_SIZE);
     // Brick voxel (0,0,0) sits at padded coordinate brick_origin + 1, so the
     // cache (which starts one voxel earlier) begins at brick_origin.

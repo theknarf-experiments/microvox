@@ -43,6 +43,9 @@ pub const FACE_DIRECTIONS: [IVec3; 6] = [
 /// One 32³ chunk of a model, ready for upload.
 #[derive(Debug, Clone)]
 pub struct ChunkData {
+    /// World chunk coordinate (units of [`CHUNK_SIZE`] voxels), relative to
+    /// the offset the model was chunked at.
+    pub coord: IVec3,
     /// Position of the chunk's first interior voxel, in model voxel units.
     pub local_origin: IVec3,
     /// Padded voxel data, four voxels per word, `PADDED_WORDS` long.
@@ -52,6 +55,9 @@ pub struct ChunkData {
     pub brick_faces: [[u16; 6]; BRICKS_PER_CHUNK],
     /// Sum of `brick_faces`.
     pub face_count: u32,
+    /// Bricks holding at least one solid voxel, one bit per brick (same
+    /// indexing as `brick_faces`).
+    pub brick_occupancy: [u32; 2],
 }
 
 /// Index of a padded-space voxel inside the chunk's byte array.
@@ -61,25 +67,48 @@ pub fn padded_index(p: UVec3) -> usize {
 }
 
 /// Splits `model` into chunks, dropping chunks that would emit no faces.
-///
-/// The model's sparse 32³ blocks line up with chunks, so only occupied blocks
-/// are visited.
 pub fn chunk_model(model: &VoxModel) -> Vec<ChunkData> {
+    chunk_model_at(model, IVec3::ZERO)
+}
+
+/// Splits `model` into world-aligned chunks with the model's voxel `(0, 0, 0)`
+/// at world voxel `offset`, dropping chunks that would emit no faces.
+///
+/// Only world chunks overlapping the model's occupied 32³ blocks are visited;
+/// a model that is not chunk-aligned straddles up to eight chunks per block.
+pub fn chunk_model_at(model: &VoxModel, offset: IVec3) -> Vec<ChunkData> {
     const _: () = assert!(CHUNK_SIZE == crate::vox::BLOCK_SIZE);
-    let mut coords: Vec<IVec3> = model.block_coords().collect();
+    let size = IVec3::splat(CHUNK_SIZE as i32);
+    let mut coords: Vec<IVec3> = Vec::new();
+    for block in model.block_coords() {
+        let lo = (block * size + offset).div_euclid(size);
+        let hi = (block * size + offset + size - IVec3::ONE).div_euclid(size);
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    coords.push(IVec3::new(x, y, z));
+                }
+            }
+        }
+    }
     coords.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+    coords.dedup();
     let mut chunks = Vec::new();
     let mut bytes = vec![0u8; PADDED_VOXELS];
     for coord in coords {
-        let local_origin = coord * CHUNK_SIZE as i32;
-        if let Some(chunk) = build_chunk(model, local_origin, &mut bytes) {
+        if let Some(chunk) = build_chunk(model, coord, coord * size - offset, &mut bytes) {
             chunks.push(chunk);
         }
     }
     chunks
 }
 
-fn build_chunk(model: &VoxModel, local_origin: IVec3, bytes: &mut [u8]) -> Option<ChunkData> {
+fn build_chunk(
+    model: &VoxModel,
+    coord: IVec3,
+    local_origin: IVec3,
+    bytes: &mut [u8],
+) -> Option<ChunkData> {
     // Fill the padded grid, border included.
     for z in 0..PADDED_SIZE {
         for y in 0..PADDED_SIZE {
@@ -94,6 +123,7 @@ fn build_chunk(model: &VoxModel, local_origin: IVec3, bytes: &mut [u8]) -> Optio
     // Count visible faces per brick with the same rule the mesh shader uses:
     // a non-empty interior voxel emits a face toward every empty neighbor.
     let mut brick_faces = [[0u16; 6]; BRICKS_PER_CHUNK];
+    let mut brick_occupancy = [0u32; 2];
     let mut face_count = 0u32;
     for z in 0..CHUNK_SIZE {
         for y in 0..CHUNK_SIZE {
@@ -103,8 +133,9 @@ fn build_chunk(model: &VoxModel, local_origin: IVec3, bytes: &mut [u8]) -> Optio
                     continue;
                 }
                 let b = UVec3::new(x, y, z) / BRICK_SIZE;
-                let brick = &mut brick_faces
-                    [(b.x + BRICKS_PER_AXIS * (b.y + BRICKS_PER_AXIS * b.z)) as usize];
+                let brick_index = (b.x + BRICKS_PER_AXIS * (b.y + BRICKS_PER_AXIS * b.z)) as usize;
+                brick_occupancy[brick_index / 32] |= 1 << (brick_index % 32);
+                let brick = &mut brick_faces[brick_index];
                 for (dir, n) in FACE_DIRECTIONS.iter().enumerate() {
                     let q = (p.as_ivec3() + *n).as_uvec3();
                     if bytes[padded_index(q)] == 0 {
@@ -125,10 +156,12 @@ fn build_chunk(model: &VoxModel, local_origin: IVec3, bytes: &mut [u8]) -> Optio
     }
 
     Some(ChunkData {
+        coord,
         local_origin,
         words,
         brick_faces,
         face_count,
+        brick_occupancy,
     })
 }
 
@@ -171,6 +204,23 @@ mod tests {
         let total: u32 = chunks.iter().map(|c| c.face_count).sum();
         // 4 long sides of 64 faces each plus the two end caps.
         assert_eq!(total, 4 * 2 * CHUNK_SIZE + 2);
+    }
+
+    #[test]
+    fn offset_models_land_in_world_aligned_chunks() {
+        // A 32-voxel bar shifted by 8 straddles world chunks 0 and 1.
+        let model = solid_box(UVec3::new(CHUNK_SIZE, 1, 1));
+        let chunks = chunk_model_at(&model, IVec3::new(8, 0, 0));
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].coord, IVec3::ZERO);
+        assert_eq!(chunks[0].local_origin, IVec3::new(-8, 0, 0));
+        assert_eq!(chunks[1].coord, IVec3::X);
+        assert_eq!(chunks[1].local_origin, IVec3::new(24, 0, 0));
+        let total: u32 = chunks.iter().map(|c| c.face_count).sum();
+        assert_eq!(total, 4 * CHUNK_SIZE + 2);
+        // Only the first brick row of each chunk holds voxels.
+        assert_eq!(chunks[0].brick_occupancy, [0b1110, 0]);
+        assert_eq!(chunks[1].brick_occupancy, [0b0001, 0]);
     }
 
     #[test]

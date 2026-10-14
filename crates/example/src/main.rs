@@ -52,7 +52,7 @@ use bevy::window::{ExitCondition, PresentMode, WindowResolution};
 use bevy::winit::WinitPlugin;
 use microvox::{
     MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin, StaticSkyLight,
-    StaticSkyLightPlugin, VoxelVolume,
+    StaticSkyLightPlugin, VoxelVolume, VoxelWorld,
 };
 
 /// The workspace `assets/` directory, resolved at compile time so the binary
@@ -74,6 +74,8 @@ struct Options {
     resolution: Option<(u32, u32)>,
     /// Present without waiting for the display (windowed runs only).
     vsync: bool,
+    /// Edge length of one voxel in world units.
+    voxel_size: f32,
 }
 
 /// What the example shows.
@@ -82,7 +84,7 @@ enum Scene {
     /// The row of MagicaVoxel example models.
     ModelRow,
     /// One `.vox` file (asset path) at the given voxel size.
-    Vox { path: String, voxel_size: f32 },
+    Vox { path: String },
 }
 
 fn parse_args() -> (bool, Scene, Options) {
@@ -111,6 +113,7 @@ fn parse_args() -> (bool, Scene, Options) {
             Some((w.parse().ok()?, h.parse().ok()?))
         }),
         vsync: !args.iter().any(|a| a == "--no-vsync"),
+        voxel_size: 0.1,
     };
     let value = |flag: &str| {
         args.iter()
@@ -118,9 +121,12 @@ fn parse_args() -> (bool, Scene, Options) {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    let voxel_size = value("--voxel-size")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.1);
+    let options = Options {
+        voxel_size: value("--voxel-size")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.1),
+        ..options
+    };
     let scene = match value("--scene") {
         None => Scene::ModelRow,
         Some(name) if name == "models" => Scene::ModelRow,
@@ -132,7 +138,7 @@ fn parse_args() -> (bool, Scene, Options) {
             } else {
                 format!("scenes/downloads/magicavoxel/vox/{name}.vox")
             };
-            Scene::Vox { path, voxel_size }
+            Scene::Vox { path }
         }
     };
     (headless, scene, options)
@@ -211,21 +217,23 @@ fn main() {
     // The atmosphere's environment map provides ambient light instead.
     .insert_resource(GlobalAmbientLight::NONE)
     .insert_resource(scene)
+    .insert_resource(VoxelWorld {
+        voxel_size: options.voxel_size,
+    })
     .insert_resource(options)
     .add_systems(Startup, setup)
     .run();
 }
 
-/// Models to show, with their X position and the voxel size to render at.
-/// At 0.1 m per voxel a 20-voxel character is 2 m tall and the 126-voxel
-/// monuments are over 12 m wide.
-const MODELS: &[(&str, f32, f32)] = &[
-    ("models/vox/character/chr_knight.vox", 0.0, 0.1),
-    ("models/vox/character/chr_fox.vox", 3.0, 0.1),
-    ("models/vox/anim/deer.vox", 6.0, 0.1),
-    ("models/vox/scan/teapot.vox", 10.0, 0.1),
-    ("models/vox/procedure/nature.vox", 24.0, 0.1),
-    ("models/vox/monument/monu1.vox", 38.0, 0.1),
+/// Models to show with their X position. At 0.1 m per voxel a 20-voxel
+/// character is 2 m tall and the 126-voxel monuments are over 12 m wide.
+const MODELS: &[(&str, f32)] = &[
+    ("models/vox/character/chr_knight.vox", 0.0),
+    ("models/vox/character/chr_fox.vox", 3.0),
+    ("models/vox/anim/deer.vox", 6.0),
+    ("models/vox/scan/teapot.vox", 10.0),
+    ("models/vox/procedure/nature.vox", 24.0),
+    ("models/vox/monument/monu1.vox", 38.0),
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -241,23 +249,17 @@ fn setup(
 ) {
     match &*scene {
         Scene::ModelRow => {
-            for (path, x, voxel_size) in MODELS {
+            for (path, x) in MODELS {
                 commands.spawn((
-                    VoxelVolume {
-                        model: asset_server.load(*path),
-                        voxel_size: *voxel_size,
-                    },
+                    VoxelVolume::new(asset_server.load(*path)),
                     Transform::from_xyz(*x, 0.0, 0.0),
                     Name::new(*path),
                 ));
             }
         }
-        Scene::Vox { path, voxel_size } => {
+        Scene::Vox { path } => {
             commands.spawn((
-                VoxelVolume {
-                    model: asset_server.load(path.clone()),
-                    voxel_size: *voxel_size,
-                },
+                VoxelVolume::new(asset_server.load(path.clone())),
                 Transform::from_xyz(0.0, 0.0, 0.0),
                 Name::new(path.clone()),
             ));

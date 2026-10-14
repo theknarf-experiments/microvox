@@ -49,6 +49,7 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::diagnostic::RecordDiagnostics;
+use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::render_resource::{
     BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
@@ -61,49 +62,86 @@ use bevy::render::render_resource::{
         storage_buffer_read_only_sized, storage_buffer_sized, texture_2d, uniform_buffer_sized,
     },
 };
-use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::view::{ExtractedView, ViewDepthStencilTexture, ViewTarget};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::ShaderDefVal;
 use bytemuck::{Pod, Zeroable};
 
 use crate::chunk::{
-    BRICKS_PER_CHUNK, ChunkData, FACES_PER_MESH_WORKGROUP, PADDED_WORDS, chunk_model,
+    BRICKS_PER_CHUNK, CHUNK_SIZE, ChunkData, FACES_PER_MESH_WORKGROUP, PADDED_WORDS, chunk_model_at,
 };
 use crate::vox::VoxModel;
 
 /// Places a voxel model in the world.
 ///
-/// The model's voxel `(0, 0, 0)` corner sits at the entity's translation;
-/// rotation and scale are ignored for now.
+/// The model's voxel `(0, 0, 0)` corner sits at the entity's translation,
+/// snapped to the world voxel grid ([`VoxelWorld`]); rotation and scale are
+/// ignored for now.
 #[derive(Component, Clone, Debug)]
 #[require(Transform, Visibility)]
 pub struct VoxelVolume {
     /// The model to render.
     pub model: Handle<VoxModel>,
+}
+
+impl VoxelVolume {
+    /// A volume showing `model`.
+    pub fn new(model: Handle<VoxModel>) -> Self {
+        Self { model }
+    }
+}
+
+/// The world voxel grid every volume is placed on. One global grid is what
+/// lets the renderer treat all volumes as a single chunked world: chunks are
+/// looked up by coordinate, so rays, edits and streaming share one layout.
+#[derive(Resource, ExtractResource, Clone, Copy, Debug)]
+#[extract_app(RenderApp)]
+pub struct VoxelWorld {
     /// Edge length of one voxel in world units.
     pub voxel_size: f32,
 }
 
-impl VoxelVolume {
-    /// A volume with 0.1 m voxels, the "microvoxel" scale.
-    pub fn new(model: Handle<VoxModel>) -> Self {
-        Self {
-            model,
-            voxel_size: 0.1,
-        }
+impl Default for VoxelWorld {
+    /// 0.1 m voxels, the "microvoxel" scale.
+    fn default() -> Self {
+        Self { voxel_size: 0.1 }
     }
 }
 
-/// A model split into chunks, plus the palette its voxels index into.
+impl VoxelWorld {
+    /// World voxel coordinate of a volume's model origin.
+    fn voxel_offset(&self, transform: &GlobalTransform) -> IVec3 {
+        (transform.translation() / self.voxel_size)
+            .round()
+            .as_ivec3()
+    }
+}
+
+/// A model split into world-aligned chunks, plus the palette its voxels index
+/// into. Chunk coordinates are relative to the volume's chunk base.
 struct ChunkedModel {
     chunks: Vec<ChunkData>,
     palette: [[f32; 4]; 256],
 }
 
-/// Chunked versions of every loaded model, shared with the render world.
+/// Key of a chunked model: the asset and the model origin's position within
+/// a chunk (the same model at another chunk-aligned position reuses it).
+type ChunkKey = (AssetId<VoxModel>, IVec3);
+
+/// Splits a volume's placement into the chunk key and the world chunk the
+/// model's relative chunk `(0, 0, 0)` lands in.
+fn chunk_placement(volume: &VoxelVolume, offset: IVec3) -> (ChunkKey, IVec3) {
+    let size = IVec3::splat(CHUNK_SIZE as i32);
+    (
+        (volume.model.id(), offset.rem_euclid(size)),
+        offset.div_euclid(size),
+    )
+}
+
+/// Chunked versions of every placed model, shared with the render world.
 #[derive(Resource, Default)]
-struct ChunkedModels(HashMap<AssetId<VoxModel>, Arc<ChunkedModel>>);
+struct ChunkedModels(HashMap<ChunkKey, Arc<ChunkedModel>>);
 
 /// A snapshot of what the renderer currently has to draw.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -122,15 +160,22 @@ impl VolumeStats {
     /// Gathers stats from the main world.
     pub fn collect(world: &mut World) -> Self {
         let mut stats = Self::default();
-        let mut volumes = world.query::<&VoxelVolume>();
-        let ids: Vec<_> = volumes.iter(world).map(|v| v.model.id()).collect();
+        let voxel_world = world
+            .get_resource::<VoxelWorld>()
+            .copied()
+            .unwrap_or_default();
+        let mut volumes = world.query::<(&VoxelVolume, &GlobalTransform)>();
+        let keys: Vec<ChunkKey> = volumes
+            .iter(world)
+            .map(|(v, t)| chunk_placement(v, voxel_world.voxel_offset(t)).0)
+            .collect();
         let Some(chunked) = world.get_resource::<ChunkedModels>() else {
-            stats.volumes = ids.len();
+            stats.volumes = keys.len();
             return stats;
         };
-        for id in ids {
+        for key in keys {
             stats.volumes += 1;
-            if let Some(model) = chunked.0.get(&id) {
+            if let Some(model) = chunked.0.get(&key) {
                 stats.ready_volumes += 1;
                 stats.chunks += model.chunks.len();
                 stats.faces += model
@@ -153,7 +198,9 @@ impl Plugin for VoxelRenderPlugin {
         embedded_asset!(app, "shaders/voxel_fragment.wesl");
 
         app.init_resource::<ChunkedModels>()
-            .add_systems(Update, chunk_changed_models);
+            .init_resource::<VoxelWorld>()
+            .add_plugins(ExtractResourcePlugin::<VoxelWorld>::default())
+            .add_systems(PostUpdate, chunk_volumes);
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -209,40 +256,48 @@ impl Plugin for VoxelRenderPlugin {
     }
 }
 
-/// Re-chunks models when they load or change.
-fn chunk_changed_models(
+/// Chunks placed models when they load, change or move to a new position
+/// within a chunk, and drops the chunks of removed models.
+fn chunk_volumes(
     mut events: MessageReader<AssetEvent<VoxModel>>,
     models: Res<Assets<VoxModel>>,
+    voxel_world: Res<VoxelWorld>,
+    volumes: Query<(&VoxelVolume, &GlobalTransform)>,
     mut chunked: ResMut<ChunkedModels>,
 ) {
     for event in events.read() {
-        match event {
-            AssetEvent::Added { id } | AssetEvent::Modified { id } => {
-                let Some(model) = models.get(*id) else {
-                    continue;
-                };
-                let chunks = chunk_model(model);
-                let max_faces = chunks.iter().map(|c| c.face_count).max().unwrap_or(0);
-                let limit = 1024 * FACES_PER_MESH_WORKGROUP;
-                if max_faces > limit {
-                    warn!(
-                        "voxel model {id:?} has a chunk with {max_faces} faces, above the {limit} \
-                         this renderer can dispatch per chunk; some faces will be dropped"
-                    );
-                }
-                let mut palette = [[0.0; 4]; 256];
-                for (dst, src) in palette.iter_mut().zip(&model.palette) {
-                    *dst = *src;
-                }
-                chunked
-                    .0
-                    .insert(*id, Arc::new(ChunkedModel { chunks, palette }));
-            }
-            AssetEvent::Removed { id } | AssetEvent::Unused { id } => {
-                chunked.0.remove(id);
-            }
-            AssetEvent::LoadedWithDependencies { .. } => {}
+        if let AssetEvent::Modified { id }
+        | AssetEvent::Removed { id }
+        | AssetEvent::Unused { id } = event
+        {
+            chunked.0.retain(|(model, _), _| model != id);
         }
+    }
+    for (volume, transform) in &volumes {
+        let (key, _) = chunk_placement(volume, voxel_world.voxel_offset(transform));
+        if chunked.0.contains_key(&key) {
+            continue;
+        }
+        let Some(model) = models.get(key.0) else {
+            continue;
+        };
+        let chunks = chunk_model_at(model, key.1);
+        let max_faces = chunks.iter().map(|c| c.face_count).max().unwrap_or(0);
+        let limit = 1024 * FACES_PER_MESH_WORKGROUP;
+        if max_faces > limit {
+            warn!(
+                "voxel model {:?} has a chunk with {max_faces} faces, above the {limit} this \
+                 renderer can dispatch per chunk; some faces will be dropped",
+                key.0
+            );
+        }
+        let mut palette = [[0.0; 4]; 256];
+        for (dst, src) in palette.iter_mut().zip(&model.palette) {
+            *dst = *src;
+        }
+        chunked
+            .0
+            .insert(key, Arc::new(ChunkedModel { chunks, palette }));
     }
 }
 
@@ -250,8 +305,8 @@ fn chunk_changed_models(
 
 struct ExtractedVolume {
     model: Arc<ChunkedModel>,
-    translation: Vec3,
-    voxel_size: f32,
+    /// World chunk coordinate the model's relative chunk `(0, 0, 0)` lands in.
+    chunk_base: IVec3,
 }
 
 #[derive(Resource, Default)]
@@ -260,6 +315,7 @@ struct ExtractedVolumes(Vec<ExtractedVolume>);
 fn extract_volumes(
     mut extracted: ResMut<ExtractedVolumes>,
     chunked: Extract<Res<ChunkedModels>>,
+    voxel_world: Extract<Res<VoxelWorld>>,
     volumes: Extract<Query<(&VoxelVolume, &GlobalTransform, &ViewVisibility)>>,
 ) {
     extracted.0.clear();
@@ -267,34 +323,35 @@ fn extract_volumes(
         if !visibility.get() {
             continue;
         }
-        let Some(model) = chunked.0.get(&volume.model.id()) else {
+        let (key, chunk_base) = chunk_placement(volume, voxel_world.voxel_offset(transform));
+        let Some(model) = chunked.0.get(&key) else {
             continue;
         };
         extracted.0.push(ExtractedVolume {
             model: model.clone(),
-            translation: transform.translation(),
-            voxel_size: volume.voxel_size,
+            chunk_base,
         });
     }
 }
 
 // --- GPU data --------------------------------------------------------------
 
-/// Matches `ChunkMeta` in the shaders (800 bytes, 16-byte aligned).
+/// Matches `ChunkMeta` in the shaders (816 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ChunkMetaGpu {
     origin: [f32; 3],
-    voxel_size: f32,
     data_offset: u32,
+    coord: [i32; 3],
     palette_offset: u32,
+    brick_occupancy: [u32; 2],
     _pad: [u32; 2],
     /// Three words per brick: face counts for directions (0,1), (2,3), (4,5)
     /// packed as 16-bit pairs.
     brick_faces: [u32; 3 * BRICKS_PER_CHUNK],
 }
 
-/// Matches `VoxelView` in the shaders (112 bytes).
+/// Matches `VoxelView` in the shaders (128 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct VoxelViewUniform {
@@ -303,91 +360,226 @@ struct VoxelViewUniform {
     max_mesh_workgroups: u32,
     view_forward: [f32; 3],
     chunk_count: u32,
+    table_origin: [i32; 3],
+    voxel_size: f32,
+    table_size: [u32; 3],
     orthographic: u32,
-    _pad: [u32; 3],
 }
 
-/// Identifies the uploaded scene so buffers are only rebuilt on change.
-#[derive(PartialEq, Eq, Clone)]
-struct SceneKey(Vec<(usize, [u32; 3], u32)>);
+/// Page table entries without a chunk.
+const NO_CHUNK: u32 = u32::MAX;
+/// Slots are allocated in blocks of this many chunks.
+const SLOT_GRANULARITY: u32 = 256;
 
+/// What a resident slot holds, so a chunk is only re-uploaded when its data
+/// changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SlotKey {
+    model: usize,
+    chunk: usize,
+    palette_offset: u32,
+}
+
+/// Identifies the placed volumes so the resident set is only rebuilt on
+/// change.
+#[derive(PartialEq, Eq, Clone)]
+struct SceneKey(Vec<(usize, IVec3)>);
+
+/// The chunked world on the GPU: a slab of chunk slots that persists across
+/// frames (chunks are uploaded and freed individually), a dense page table
+/// mapping chunk coordinates to slots, and the list of occupied slots the
+/// mesh pipeline dispatches over.
 #[derive(Resource, Default)]
 struct VoxelGpuScene {
     key: Option<SceneKey>,
+    /// Slots the `chunks` and `voxels` buffers hold.
+    capacity: u32,
+    /// Occupied slots; the task shader runs one workgroup per entry.
     chunk_count: u32,
     chunks: Option<Buffer>,
     voxels: Option<Buffer>,
     palette: Option<Buffer>,
+    page_table: Option<Buffer>,
+    active_slots: Option<Buffer>,
+    table_origin: IVec3,
+    table_size: UVec3,
+    resident: HashMap<IVec3, (u32, SlotKey)>,
+    free: Vec<u32>,
+    /// Bumped whenever slots are assigned or freed; per-view state indexed
+    /// by slot (brick visibility) resets when it changes.
+    generation: u32,
+}
+
+impl VoxelGpuScene {
+    fn page_index(&self, coord: IVec3) -> usize {
+        let p = (coord - self.table_origin).as_uvec3();
+        (p.x + self.table_size.x * (p.y + self.table_size.y * p.z)) as usize
+    }
 }
 
 fn prepare_voxel_scene(
     extracted: Res<ExtractedVolumes>,
+    voxel_world: Res<VoxelWorld>,
     render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
     mut scene: ResMut<VoxelGpuScene>,
 ) {
     let key = SceneKey(
         extracted
             .0
             .iter()
-            .map(|v| {
-                (
-                    Arc::as_ptr(&v.model) as usize,
-                    v.translation.to_array().map(f32::to_bits),
-                    v.voxel_size.to_bits(),
-                )
-            })
+            .map(|v| (Arc::as_ptr(&v.model) as usize, v.chunk_base))
             .collect(),
     );
     if scene.key.as_ref() == Some(&key) {
         return;
     }
+    scene.key = Some(key);
+    let scene = &mut *scene;
 
-    let total_chunks: usize = extracted.0.iter().map(|v| v.model.chunks.len()).sum();
-    let mut metas: Vec<ChunkMetaGpu> = Vec::with_capacity(total_chunks);
-    let mut words: Vec<u32> = Vec::with_capacity(total_chunks * PADDED_WORDS);
+    // The chunks the world should hold, keyed by world chunk coordinate. A
+    // later volume wins where volumes overlap.
+    let mut desired: HashMap<IVec3, (SlotKey, &ChunkData)> = HashMap::default();
     let mut palette: Vec<[f32; 4]> = Vec::with_capacity(extracted.0.len() * 256);
-
     for volume in &extracted.0 {
-        // Each volume gets its own 256-entry palette slot.
         let palette_offset = palette.len() as u32;
-        for chunk in &volume.model.chunks {
-            metas.push(ChunkMetaGpu {
-                origin: (volume.translation + chunk.local_origin.as_vec3() * volume.voxel_size)
-                    .to_array(),
-                voxel_size: volume.voxel_size,
-                data_offset: words.len() as u32,
-                palette_offset,
-                _pad: [0; 2],
-                brick_faces: pack_brick_faces(&chunk.brick_faces),
-            });
-            words.extend_from_slice(&chunk.words);
-        }
         palette.extend_from_slice(&volume.model.palette);
+        for (index, chunk) in volume.model.chunks.iter().enumerate() {
+            let slot_key = SlotKey {
+                model: Arc::as_ptr(&volume.model) as usize,
+                chunk: index,
+                palette_offset,
+            };
+            desired.insert(volume.chunk_base + chunk.coord, (slot_key, chunk));
+        }
     }
+
+    // Free the slots of chunks that are gone or changed, then give slots to
+    // the new ones, growing the slab when it runs out.
+    let mut changed = false;
+    let stale: Vec<IVec3> = scene
+        .resident
+        .iter()
+        .filter(|(coord, (_, key))| desired.get(*coord).is_none_or(|(k, _)| k != key))
+        .map(|(coord, _)| *coord)
+        .collect();
+    for coord in stale {
+        let (slot, _) = scene.resident.remove(&coord).unwrap();
+        scene.free.push(slot);
+        changed = true;
+    }
+    let mut new_coords: Vec<IVec3> = desired
+        .keys()
+        .filter(|c| !scene.resident.contains_key(*c))
+        .copied()
+        .collect();
+    new_coords.sort_unstable_by_key(|c| (c.z, c.y, c.x));
+    let needed = (scene.resident.len() + new_coords.len()) as u32;
+    let mut reupload_all = false;
+    if needed > scene.capacity {
+        let capacity = needed.div_ceil(SLOT_GRANULARITY) * SLOT_GRANULARITY;
+        scene.chunks = Some(render_device.create_buffer(&BufferDescriptor {
+            label: Some("microvox_chunk_meta"),
+            size: capacity as u64 * size_of::<ChunkMetaGpu>() as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        scene.voxels = Some(render_device.create_buffer(&BufferDescriptor {
+            label: Some("microvox_voxels"),
+            size: capacity as u64 * (PADDED_WORDS * 4) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        scene.free.extend(scene.capacity..capacity);
+        scene.capacity = capacity;
+        reupload_all = true;
+        changed = true;
+    }
+    for coord in &new_coords {
+        let slot = scene.free.pop().expect("slab has room for every new chunk");
+        scene.resident.insert(*coord, (slot, desired[coord].0));
+        changed = true;
+    }
+    if !changed {
+        return;
+    }
+    scene.generation = scene.generation.wrapping_add(1);
+
+    // Upload the new chunks, or everything after the slab grew.
+    let chunk_world = CHUNK_SIZE as f32 * voxel_world.voxel_size;
+    let chunks_buffer = scene.chunks.as_ref().unwrap();
+    let voxels_buffer = scene.voxels.as_ref().unwrap();
+    let uploads: Vec<IVec3> = if reupload_all {
+        scene.resident.keys().copied().collect()
+    } else {
+        new_coords
+    };
+    for coord in &uploads {
+        let (slot, slot_key) = scene.resident[coord];
+        let (_, chunk) = desired[coord];
+        let meta = ChunkMetaGpu {
+            origin: (coord.as_vec3() * chunk_world).to_array(),
+            data_offset: slot * PADDED_WORDS as u32,
+            coord: coord.to_array(),
+            palette_offset: slot_key.palette_offset,
+            brick_occupancy: chunk.brick_occupancy,
+            _pad: [0; 2],
+            brick_faces: pack_brick_faces(&chunk.brick_faces),
+        };
+        render_queue.write_buffer(
+            chunks_buffer,
+            slot as u64 * size_of::<ChunkMetaGpu>() as u64,
+            bytemuck::bytes_of(&meta),
+        );
+        render_queue.write_buffer(
+            voxels_buffer,
+            slot as u64 * (PADDED_WORDS * 4) as u64,
+            bytemuck::cast_slice(&chunk.words),
+        );
+    }
+
+    // Page table over the bounding box of the resident chunks, and the
+    // active list in coordinate order for locality.
+    let mut min = IVec3::MAX;
+    let mut max = IVec3::MIN;
+    for coord in scene.resident.keys() {
+        min = min.min(*coord);
+        max = max.max(*coord);
+    }
+    if scene.resident.is_empty() {
+        min = IVec3::ZERO;
+        max = IVec3::ZERO;
+    }
+    scene.table_origin = min;
+    scene.table_size = (max - min + IVec3::ONE).as_uvec3();
+    let mut table = vec![NO_CHUNK; scene.table_size.element_product() as usize];
+    let mut active: Vec<(IVec3, u32)> = scene.resident.iter().map(|(c, (s, _))| (*c, *s)).collect();
+    active.sort_unstable_by_key(|(c, _)| (c.z, c.y, c.x));
+    for (coord, slot) in &active {
+        let index = scene.page_index(*coord);
+        table[index] = *slot;
+    }
+    let mut active: Vec<u32> = active.iter().map(|(_, s)| *s).collect();
+    scene.chunk_count = active.len() as u32;
 
     // Keep bindings valid when there is nothing to draw.
-    if metas.is_empty() {
-        metas.push(ChunkMetaGpu::zeroed());
-    }
-    if words.is_empty() {
-        words.push(0);
+    if active.is_empty() {
+        active.push(0);
     }
     if palette.is_empty() {
         palette.push([0.0; 4]);
     }
-
-    scene.chunk_count = total_chunks as u32;
-    scene.chunks = Some(
+    scene.page_table = Some(
         render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("microvox_chunk_meta"),
-            contents: bytemuck::cast_slice(&metas),
+            label: Some("microvox_page_table"),
+            contents: bytemuck::cast_slice(&table),
             usage: BufferUsages::STORAGE,
         }),
     );
-    scene.voxels = Some(
+    scene.active_slots = Some(
         render_device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("microvox_voxels"),
-            contents: bytemuck::cast_slice(&words),
+            label: Some("microvox_active_slots"),
+            contents: bytemuck::cast_slice(&active),
             usage: BufferUsages::STORAGE,
         }),
     );
@@ -398,7 +590,6 @@ fn prepare_voxel_scene(
             usage: BufferUsages::STORAGE,
         }),
     );
-    scene.key = Some(key);
 }
 
 fn pack_brick_faces(faces: &[[u16; 6]; BRICKS_PER_CHUNK]) -> [u32; 3 * BRICKS_PER_CHUNK] {
@@ -481,6 +672,8 @@ fn init_voxel_pipelines(
                 storage_buffer_read_only_sized(false, None),
                 texture_2d(TextureSampleType::Float { filterable: false }),
                 storage_buffer_sized(false, None),
+                storage_buffer_read_only_sized(false, None),
+                storage_buffer_read_only_sized(false, None),
             ),
         ),
     );
@@ -853,7 +1046,7 @@ struct VoxelViewBindGroup(BindGroup);
 #[derive(Component)]
 struct VoxelVisibility {
     buffer: Buffer,
-    chunk_count: u32,
+    generation: u32,
 }
 
 type VoxelViewPrepQuery = (
@@ -871,10 +1064,15 @@ fn prepare_voxel_view_bind_groups(
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<VoxelPipelines>,
     scene: Res<VoxelGpuScene>,
+    voxel_world: Res<VoxelWorld>,
 ) {
-    let (Some(chunks), Some(voxels), Some(palette)) =
-        (&scene.chunks, &scene.voxels, &scene.palette)
-    else {
+    let (Some(chunks), Some(voxels), Some(palette), Some(page_table), Some(active_slots)) = (
+        &scene.chunks,
+        &scene.voxels,
+        &scene.palette,
+        &scene.page_table,
+        &scene.active_slots,
+    ) else {
         return;
     };
     let max_mesh_workgroups = render_device.limits().max_mesh_workgroup_total_count;
@@ -882,20 +1080,20 @@ fn prepare_voxel_view_bind_groups(
 
     for (entity, view, occlusion_culling, visibility, pyramid) in &views {
         // Visibility bits live across frames; recreate them (all hidden, so the
-        // late pass redraws everything once) when the chunk set changes.
+        // late pass redraws everything once) when slots are reassigned.
         let visibility_buffer = if occlusion_culling {
             match visibility {
-                Some(v) if v.chunk_count == scene.chunk_count => v.buffer.clone(),
+                Some(v) if v.generation == scene.generation => v.buffer.clone(),
                 _ => {
                     let buffer = render_device.create_buffer(&BufferDescriptor {
                         label: Some("microvox_brick_visibility"),
-                        size: 8 * scene.chunk_count.max(1) as u64,
+                        size: 8 * scene.capacity.max(1) as u64,
                         usage: BufferUsages::STORAGE,
                         mapped_at_creation: false,
                     });
                     commands.entity(entity).insert(VoxelVisibility {
                         buffer: buffer.clone(),
-                        chunk_count: scene.chunk_count,
+                        generation: scene.generation,
                     });
                     buffer
                 }
@@ -914,9 +1112,11 @@ fn prepare_voxel_view_bind_groups(
             max_mesh_workgroups,
             view_forward: view.world_from_view.forward().to_array(),
             chunk_count: scene.chunk_count,
+            table_origin: scene.table_origin.to_array(),
+            voxel_size: voxel_world.voxel_size,
+            table_size: scene.table_size.to_array(),
             // `clip_from_view[3][3] == 1` is the standard orthographic check.
             orthographic: (view.clip_from_view.w_axis.w == 1.0) as u32,
-            _pad: [0; 3],
         };
         let uniform_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("microvox_view_uniform"),
@@ -933,6 +1133,8 @@ fn prepare_voxel_view_bind_groups(
                 palette.as_entire_binding(),
                 pyramid,
                 visibility_buffer.as_entire_binding(),
+                page_table.as_entire_binding(),
+                active_slots.as_entire_binding(),
             )),
         );
         commands
