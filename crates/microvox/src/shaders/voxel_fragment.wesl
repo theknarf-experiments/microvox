@@ -55,8 +55,6 @@ struct ChunkMeta {
     // three words per brick holding 16-bit counts for directions
     // (-X,+X), (-Y,+Y), (-Z,+Z).
     brick_faces: array<u32, 192>,
-    // Per brick, occupancy of its 64 2³ cells (cx + 4 * (cy + 4 * cz)).
-    cell_occupancy: array<vec2<u32>, 64>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as
@@ -84,6 +82,11 @@ struct TaskPayload {
 @group(2) @binding(6) var<storage, read> page_table: array<u32>;
 // Slots of the resident chunks, one per task workgroup.
 @group(2) @binding(7) var<storage, read> active_slots: array<u32>;
+// Per slot, 16 words per brick holding one bit per voxel (x + 8 * (y + 8 * z)).
+@group(2) @binding(8) var<storage, read> brick_bits: array<u32>;
+// Coarse table over 4³-chunk groups of the page table: non-zero where any
+// chunk of the group is resident.
+@group(2) @binding(9) var<storage, read> group_table: array<u32>;
 
 const NO_CHUNK: u32 = 0xffffffffu;
 const CHUNK_SIZE: u32 = 32u;
@@ -115,9 +118,26 @@ const EPS: f32 = 1e-3;
 
 // --- Voxel ray traversal -----------------------------------------------
 //
-// Rays walk the world in voxel units through three nested grids: the chunk
-// page table (32 voxels), the brick occupancy bits of a chunk (8 voxels) and
-// the voxels themselves. Empty chunks and bricks are skipped in one step.
+// Rays walk the world in voxel units through four nested grids: groups of
+// 4³ chunks (128 voxels), the chunk page table (32), the brick occupancy bits
+// of a chunk (8) and the per-brick voxel bit masks (1). Empty groups, chunks
+// and bricks are skipped in one step each; inside a brick the voxel tests are
+// bit tests on a word that is reloaded only when the ray leaves it.
+
+const GROUP_VOXELS: f32 = 128.0;
+
+fn group_size() -> vec3<u32> {
+    return (voxel_view.table_size + vec3<u32>(3u)) / 4u;
+}
+
+fn group_occupied(g: vec3<i32>) -> bool {
+    let size = group_size();
+    if any(g < vec3<i32>(0)) || any(g >= vec3<i32>(size)) {
+        return false;
+    }
+    let q = vec3<u32>(g);
+    return group_table[q.x + size.x * (q.y + size.y * q.z)] != 0u;
+}
 
 fn chunk_slot(c: vec3<i32>) -> u32 {
     let p = c - voxel_view.table_origin;
@@ -133,14 +153,6 @@ fn brick_occupied(slot: u32, b: vec3<i32>) -> bool {
     let i = u32(b.x) + 4u * (u32(b.y) + 4u * u32(b.z));
     let word = select(chunks[slot].brick_occupancy.x, chunks[slot].brick_occupancy.y, i >= 32u);
     return ((word >> (i & 31u)) & 1u) != 0u;
-}
-
-// `local` is a voxel inside the chunk (0..32 per axis).
-fn voxel_solid(slot: u32, local: vec3<i32>) -> bool {
-    let p = vec3<u32>(local + vec3<i32>(1));
-    let i = p.x + PADDED_SIZE * (p.y + PADDED_SIZE * p.z);
-    let word = voxels[chunks[slot].data_offset + (i >> 2u)];
-    return ((word >> (8u * (i & 3u))) & 0xffu) != 0u;
 }
 
 // Distance along the ray to the next boundary of a cell on each axis.
@@ -162,62 +174,39 @@ fn advance(cell: ptr<function, vec3<i32>>, tmax: vec3<f32>, step: vec3<i32>) -> 
     return tmax.z;
 }
 
-fn cell_occupied(slot: u32, brick: vec3<i32>, c: vec3<i32>) -> bool {
-    let b = u32(brick.x) + 4u * (u32(brick.y) + 4u * u32(brick.z));
-    let i = u32(c.x) + 4u * (u32(c.y) + 4u * u32(c.z));
-    let words = chunks[slot].cell_occupancy[b];
-    let word = select(words.x, words.y, i >= 32u);
-    return ((word >> (i & 31u)) & 1u) != 0u;
-}
-
-// Walks the up-to-eight voxels of one 2³ cell.
-fn traverse_cell(
-    slot: u32, chunk_min: vec3<i32>, cell_min: vec3<i32>,
-    origin: vec3<f32>, dir: vec3<f32>, inv: vec3<f32>, step: vec3<i32>,
-    t_enter: f32, t_exit: f32,
-) -> bool {
-    let p = origin + dir * (t_enter + EPS) - vec3<f32>(chunk_min);
-    var v = clamp(vec3<i32>(floor(p)), cell_min, cell_min + vec3<i32>(1));
-    var t = t_enter;
-    for (var i = 0u; i < 6u; i++) {
-        if voxel_solid(slot, v) {
-            return true;
-        }
-        let tmax = boundary_t(vec3<f32>(chunk_min + v), 1.0, origin, inv, step);
-        t = advance(&v, tmax, step);
-        if t >= t_exit || any(v < cell_min) || any(v > cell_min + vec3<i32>(1)) {
-            return false;
-        }
-    }
-    return false;
-}
-
-// Walks the 2³ cells of one brick, descending into occupied ones.
+// Walks the voxels of one brick through its bit mask.
 fn traverse_brick(
     slot: u32, chunk_min: vec3<i32>, brick: vec3<i32>,
     origin: vec3<f32>, dir: vec3<f32>, inv: vec3<f32>, step: vec3<i32>,
     t_enter: f32, t_exit: f32,
 ) -> bool {
-    let brick_min = brick * 8;
-    let p = origin + dir * (t_enter + EPS) - vec3<f32>(chunk_min);
-    var c = clamp(vec3<i32>(floor(p / 2.0)) - brick * 4, vec3<i32>(0), vec3<i32>(3));
+    let brick_min = chunk_min + brick * 8;
+    let base = slot * 1024u + 16u * (u32(brick.x) + 4u * (u32(brick.y) + 4u * u32(brick.z)));
+    let p = origin + dir * (t_enter + EPS) - vec3<f32>(brick_min);
+    var v = clamp(vec3<i32>(floor(p)), vec3<i32>(0), vec3<i32>(7));
     var t = t_enter;
-    for (var i = 0u; i < 12u; i++) {
-        let cell_min = brick_min + c * 2;
-        let tmax = boundary_t(vec3<f32>(chunk_min + cell_min), 2.0, origin, inv, step);
-        let t_next = min(min(tmax.x, tmax.y), tmax.z);
-        if cell_occupied(slot, brick, c)
-            && traverse_cell(slot, chunk_min, cell_min, origin, dir, inv, step, t, min(t_next, t_exit)) {
+    var word_index = 0xffffffffu;
+    var word = 0u;
+    for (var i = 0u; i < 24u; i++) {
+        let bit = u32(v.x) + 8u * (u32(v.y) + 8u * u32(v.z));
+        let wi = bit >> 5u;
+        if wi != word_index {
+            word = brick_bits[base + wi];
+            word_index = wi;
+        }
+        if ((word >> (bit & 31u)) & 1u) != 0u {
             return true;
         }
-        t = advance(&c, tmax, step);
-        if t >= t_exit || any(c < vec3<i32>(0)) || any(c > vec3<i32>(3)) {
+        let tmax = boundary_t(vec3<f32>(brick_min + v), 1.0, origin, inv, step);
+        t = advance(&v, tmax, step);
+        if t >= t_exit || any(v < vec3<i32>(0)) || any(v > vec3<i32>(7)) {
             return false;
         }
     }
     return false;
 }
 
+// Walks the bricks of one chunk, descending into occupied ones.
 fn traverse_chunk(
     slot: u32, chunk: vec3<i32>,
     origin: vec3<f32>, dir: vec3<f32>, inv: vec3<f32>, step: vec3<i32>,
@@ -242,28 +231,53 @@ fn traverse_chunk(
     return false;
 }
 
+// Walks the chunks of one group, descending into resident ones.
+fn traverse_group(
+    g: vec3<i32>,
+    origin: vec3<f32>, dir: vec3<f32>, inv: vec3<f32>, step: vec3<i32>,
+    t_enter: f32, t_exit: f32,
+) -> bool {
+    let gmin = voxel_view.table_origin + g * 4;
+    let p = origin + dir * (t_enter + EPS);
+    var c = clamp(vec3<i32>(floor(p / 32.0)), gmin, gmin + vec3<i32>(3));
+    var t = t_enter;
+    for (var i = 0u; i < 12u; i++) {
+        let tmax = boundary_t(vec3<f32>(c * 32), 32.0, origin, inv, step);
+        let t_next = min(min(tmax.x, tmax.y), tmax.z);
+        let slot = chunk_slot(c);
+        if slot != NO_CHUNK
+            && traverse_chunk(slot, c, origin, dir, inv, step, t, min(t_next, t_exit)) {
+            return true;
+        }
+        t = advance(&c, tmax, step);
+        if t >= t_exit || any(c < gmin) || any(c > gmin + vec3<i32>(3)) {
+            return false;
+        }
+    }
+    return false;
+}
+
 // True when a solid voxel lies on the ray within `max_t` voxels.
 fn ray_occluded(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> bool {
     let inv = select(vec3<f32>(1e30), 1.0 / dir, dir != vec3<f32>(0.0));
     let step = vec3<i32>(sign(dir));
-    var cell = vec3<i32>(floor(origin / 32.0));
+    let table_min = vec3<f32>(voxel_view.table_origin * 32);
+    let size = vec3<i32>(group_size());
+    var g = vec3<i32>(floor((origin - table_min) / GROUP_VOXELS));
     var t = 0.0;
-    for (var i = 0u; i < 256u; i++) {
-        let tmax = boundary_t(vec3<f32>(cell * 32), 32.0, origin, inv, step);
+    for (var i = 0u; i < 64u; i++) {
+        let tmax = boundary_t(table_min + vec3<f32>(g) * GROUP_VOXELS, GROUP_VOXELS, origin, inv, step);
         let t_exit = min(min(tmax.x, tmax.y), tmax.z);
-        let slot = chunk_slot(cell);
-        if slot != NO_CHUNK
-            && traverse_chunk(slot, cell, origin, dir, inv, step, t, min(t_exit, max_t)) {
+        if group_occupied(g)
+            && traverse_group(g, origin, dir, inv, step, t, min(t_exit, max_t)) {
             return true;
         }
-        t = advance(&cell, tmax, step);
+        t = advance(&g, tmax, step);
         if t >= max_t {
             return false;
         }
-        // Past the page table and heading away from it: nothing left to hit.
-        let p = cell - voxel_view.table_origin;
-        let size = vec3<i32>(voxel_view.table_size);
-        if any((p < vec3<i32>(0)) & (step <= vec3<i32>(0))) || any((p >= size) & (step >= vec3<i32>(0))) {
+        // Past the table and heading away from it: nothing left to hit.
+        if any((g < vec3<i32>(0)) & (step <= vec3<i32>(0))) || any((g >= size) & (step >= vec3<i32>(0))) {
             return false;
         }
     }

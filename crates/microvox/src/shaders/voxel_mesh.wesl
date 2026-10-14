@@ -42,8 +42,6 @@ struct ChunkMeta {
     // three words per brick holding 16-bit counts for directions
     // (-X,+X), (-Y,+Y), (-Z,+Z).
     brick_faces: array<u32, 192>,
-    // Per brick, occupancy of its 64 2³ cells (cx + 4 * (cy + 4 * cz)).
-    cell_occupancy: array<vec2<u32>, 64>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as
@@ -71,6 +69,11 @@ struct TaskPayload {
 @group(2) @binding(6) var<storage, read> page_table: array<u32>;
 // Slots of the resident chunks, one per task workgroup.
 @group(2) @binding(7) var<storage, read> active_slots: array<u32>;
+// Per slot, 16 words per brick holding one bit per voxel (x + 8 * (y + 8 * z)).
+@group(2) @binding(8) var<storage, read> brick_bits: array<u32>;
+// Coarse table over 4³-chunk groups of the page table: non-zero where any
+// chunk of the group is resident.
+@group(2) @binding(9) var<storage, read> group_table: array<u32>;
 
 const NO_CHUNK: u32 = 0xffffffffu;
 const CHUNK_SIZE: u32 = 32u;

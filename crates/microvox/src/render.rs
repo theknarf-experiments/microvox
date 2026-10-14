@@ -343,7 +343,7 @@ fn extract_volumes(
 
 // --- GPU data --------------------------------------------------------------
 
-/// Matches `ChunkMeta` in the shaders (1328 bytes, 16-byte aligned).
+/// Matches `ChunkMeta` in the shaders (816 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ChunkMetaGpu {
@@ -356,9 +356,12 @@ struct ChunkMetaGpu {
     /// Three words per brick: face counts for directions (0,1), (2,3), (4,5)
     /// packed as 16-bit pairs.
     brick_faces: [u32; 3 * BRICKS_PER_CHUNK],
-    /// Two words per brick: occupancy of its 2³ cells.
-    cell_occupancy: [[u32; 2]; BRICKS_PER_CHUNK],
 }
+
+/// Words of voxel occupancy bits per chunk slot (16 per brick).
+const BITS_WORDS: usize = 16 * BRICKS_PER_CHUNK;
+/// Chunks per edge of one group of the coarse occupancy table.
+const GROUP_CHUNKS: u32 = 4;
 
 /// Matches `VoxelView` in the shaders (144 bytes).
 #[repr(C)]
@@ -409,8 +412,13 @@ struct VoxelGpuScene {
     chunk_count: u32,
     chunks: Option<Buffer>,
     voxels: Option<Buffer>,
+    /// Per slot, one bit per voxel for ray traversal.
+    bits: Option<Buffer>,
     palette: Option<Buffer>,
     page_table: Option<Buffer>,
+    /// Coarse table over `GROUP_CHUNKS`³ chunk groups: non-zero where any
+    /// chunk of the group is resident.
+    group_table: Option<Buffer>,
     active_slots: Option<Buffer>,
     table_origin: IVec3,
     table_size: UVec3,
@@ -501,6 +509,12 @@ fn prepare_voxel_scene(
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
+        scene.bits = Some(render_device.create_buffer(&BufferDescriptor {
+            label: Some("microvox_voxel_bits"),
+            size: capacity as u64 * (BITS_WORDS * 4) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
         // Pushed high to low so popping hands out ascending slots.
         scene.free.extend((scene.capacity..capacity).rev());
         scene.capacity = capacity;
@@ -524,6 +538,7 @@ fn prepare_voxel_scene(
     let chunk_world = CHUNK_SIZE as f32 * voxel_world.voxel_size;
     let chunks_buffer = scene.chunks.as_ref().unwrap();
     let voxels_buffer = scene.voxels.as_ref().unwrap();
+    let bits_buffer = scene.bits.as_ref().unwrap();
     let mut uploads: Vec<(u32, IVec3)> = if reupload_all {
         scene.resident.iter().map(|(c, (s, _))| (*s, *c)).collect()
     } else {
@@ -545,6 +560,7 @@ fn prepare_voxel_scene(
         let run = &uploads[run_start..run_end];
         let mut metas: Vec<u8> = Vec::with_capacity(run.len() * size_of::<ChunkMetaGpu>());
         let mut words: Vec<u32> = Vec::with_capacity(run.len() * PADDED_WORDS);
+        let mut bits: Vec<u32> = Vec::with_capacity(run.len() * BITS_WORDS);
         for (slot, coord) in run {
             let (_, slot_key) = scene.resident[coord];
             let (_, chunk) = desired[coord];
@@ -556,10 +572,10 @@ fn prepare_voxel_scene(
                 brick_occupancy: chunk.brick_occupancy,
                 _pad: [0; 2],
                 brick_faces: pack_brick_faces(&chunk.brick_faces),
-                cell_occupancy: chunk.cell_occupancy,
             };
             metas.extend_from_slice(bytemuck::bytes_of(&meta));
             words.extend_from_slice(&chunk.words);
+            bits.extend(chunk.voxel_bits.iter().flatten());
         }
         render_queue.write_buffer(
             chunks_buffer,
@@ -570,6 +586,11 @@ fn prepare_voxel_scene(
             voxels_buffer,
             first_slot as u64 * (PADDED_WORDS * 4) as u64,
             bytemuck::cast_slice(&words),
+        );
+        render_queue.write_buffer(
+            bits_buffer,
+            first_slot as u64 * (BITS_WORDS * 4) as u64,
+            bytemuck::cast_slice(&bits),
         );
         run_start = run_end;
     }
@@ -589,11 +610,15 @@ fn prepare_voxel_scene(
     scene.table_origin = min;
     scene.table_size = (max - min + IVec3::ONE).as_uvec3();
     let mut table = vec![NO_CHUNK; scene.table_size.element_product() as usize];
+    let group_size = (scene.table_size + UVec3::splat(GROUP_CHUNKS - 1)) / GROUP_CHUNKS;
+    let mut groups = vec![0u32; group_size.element_product() as usize];
     let mut active: Vec<(IVec3, u32)> = scene.resident.iter().map(|(c, (s, _))| (*c, *s)).collect();
     active.sort_unstable_by_key(|(c, _)| (c.z, c.y, c.x));
     for (coord, slot) in &active {
         let index = scene.page_index(*coord);
         table[index] = *slot;
+        let g = (*coord - scene.table_origin).as_uvec3() / GROUP_CHUNKS;
+        groups[(g.x + group_size.x * (g.y + group_size.y * g.z)) as usize] = 1;
     }
     let mut active: Vec<u32> = active.iter().map(|(_, s)| *s).collect();
     scene.chunk_count = active.len() as u32;
@@ -609,6 +634,13 @@ fn prepare_voxel_scene(
         render_device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("microvox_page_table"),
             contents: bytemuck::cast_slice(&table),
+            usage: BufferUsages::STORAGE,
+        }),
+    );
+    scene.group_table = Some(
+        render_device.create_buffer_with_data(&BufferInitDescriptor {
+            label: Some("microvox_group_table"),
+            contents: bytemuck::cast_slice(&groups),
             usage: BufferUsages::STORAGE,
         }),
     );
@@ -705,6 +737,8 @@ fn init_voxel_pipelines(
                 storage_buffer_read_only_sized(false, None),
                 texture_2d(TextureSampleType::Float { filterable: false }),
                 storage_buffer_sized(false, None),
+                storage_buffer_read_only_sized(false, None),
+                storage_buffer_read_only_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
             ),
@@ -1075,13 +1109,24 @@ fn prepare_voxel_view_bind_groups(
     voxel_world: Res<VoxelWorld>,
     lighting: Res<VoxelLighting>,
 ) {
-    let (Some(chunks), Some(voxels), Some(palette), Some(page_table), Some(active_slots)) = (
+    let (
+        Some(chunks),
+        Some(voxels),
+        Some(bits),
+        Some(palette),
+        Some(page_table),
+        Some(group_table),
+        Some(active_slots),
+    ) = (
         &scene.chunks,
         &scene.voxels,
+        &scene.bits,
         &scene.palette,
         &scene.page_table,
+        &scene.group_table,
         &scene.active_slots,
-    ) else {
+    )
+    else {
         return;
     };
     let max_mesh_workgroups = render_device.limits().max_mesh_workgroup_total_count;
@@ -1150,6 +1195,8 @@ fn prepare_voxel_view_bind_groups(
                 visibility_buffer.as_entire_binding(),
                 page_table.as_entire_binding(),
                 active_slots.as_entire_binding(),
+                bits.as_entire_binding(),
+                group_table.as_entire_binding(),
             )),
         );
         commands

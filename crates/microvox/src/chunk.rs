@@ -58,9 +58,9 @@ pub struct ChunkData {
     /// Bricks holding at least one solid voxel, one bit per brick (same
     /// indexing as `brick_faces`).
     pub brick_occupancy: [u32; 2],
-    /// Per brick, which of its 64 2³ cells (indexed `cx + 4 * (cy + 4 * cz)`)
-    /// hold a solid voxel, as two 32-bit words.
-    pub cell_occupancy: [[u32; 2]; BRICKS_PER_CHUNK],
+    /// Per brick, one bit per voxel (bit `x + 8 * (y + 8 * z)`, sixteen
+    /// words), for ray traversal.
+    pub voxel_bits: [[u32; 16]; BRICKS_PER_CHUNK],
 }
 
 /// Index of a padded-space voxel inside the chunk's byte array.
@@ -127,7 +127,7 @@ fn build_chunk(
     // a non-empty interior voxel emits a face toward every empty neighbor.
     let mut brick_faces = [[0u16; 6]; BRICKS_PER_CHUNK];
     let mut brick_occupancy = [0u32; 2];
-    let mut cell_occupancy = [[0u32; 2]; BRICKS_PER_CHUNK];
+    let mut voxel_bits = [[0u32; 16]; BRICKS_PER_CHUNK];
     let mut face_count = 0u32;
     for z in 0..CHUNK_SIZE {
         for y in 0..CHUNK_SIZE {
@@ -139,9 +139,9 @@ fn build_chunk(
                 let b = UVec3::new(x, y, z) / BRICK_SIZE;
                 let brick_index = (b.x + BRICKS_PER_AXIS * (b.y + BRICKS_PER_AXIS * b.z)) as usize;
                 brick_occupancy[brick_index / 32] |= 1 << (brick_index % 32);
-                let c = (UVec3::new(x, y, z) % BRICK_SIZE) / 2;
-                let cell = (c.x + 4 * (c.y + 4 * c.z)) as usize;
-                cell_occupancy[brick_index][cell / 32] |= 1 << (cell % 32);
+                let l = UVec3::new(x, y, z) % BRICK_SIZE;
+                let bit = (l.x + BRICK_SIZE * (l.y + BRICK_SIZE * l.z)) as usize;
+                voxel_bits[brick_index][bit / 32] |= 1 << (bit % 32);
                 let brick = &mut brick_faces[brick_index];
                 for (dir, n) in FACE_DIRECTIONS.iter().enumerate() {
                     let q = (p.as_ivec3() + *n).as_uvec3();
@@ -169,7 +169,7 @@ fn build_chunk(
         brick_faces,
         face_count,
         brick_occupancy,
-        cell_occupancy,
+        voxel_bits,
     })
 }
 
@@ -229,9 +229,11 @@ mod tests {
         // Only the first brick row of each chunk holds voxels.
         assert_eq!(chunks[0].brick_occupancy, [0b1110, 0]);
         assert_eq!(chunks[1].brick_occupancy, [0b0001, 0]);
-        // The bar fills the bottom row of 2³ cells of each occupied brick.
-        assert_eq!(chunks[1].cell_occupancy[0], [0b1111, 0]);
-        assert_eq!(chunks[1].cell_occupancy[1], [0, 0]);
+        // The bar fills the bottom voxel row (x 0..8 at y = z = 0) of each
+        // occupied brick.
+        assert_eq!(chunks[1].voxel_bits[0][0], 0xff);
+        assert!(chunks[1].voxel_bits[0][1..].iter().all(|w| *w == 0));
+        assert_eq!(chunks[1].voxel_bits[1], [0; 16]);
     }
 
     #[test]
