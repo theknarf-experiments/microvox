@@ -1,0 +1,9 @@
+[package]
+name = "microvox-example"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bevy = { workspace = true, default-features = true }
+microvox.workspace = true

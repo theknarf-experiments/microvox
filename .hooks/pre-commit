@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+mise exec -- cargo fmt --all -- --check
+mise exec -- cargo check --workspace --all-targets
+mise exec -- cargo clippy --workspace --all-targets -- -D warnings
+mise exec -- cargo nextest run --workspace --all-targets --no-tests=pass

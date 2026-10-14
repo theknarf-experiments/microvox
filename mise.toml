@@ -1,0 +1,6 @@
+[tools]
+rust = "1.99.0"
+"cargo:cargo-nextest" = "0.9.145"
+
+[tasks]
+"hooks:activate" = "git config core.hooksPath .hooks"
