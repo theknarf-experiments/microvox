@@ -4,3 +4,49 @@ rust = "1.99.0"
 
 [tasks]
 "hooks:activate" = "git config core.hooksPath .hooks"
+
+[tasks.run]
+description = "Run the example with a window"
+run = "cargo run -p microvox-example"
+
+[tasks."run:headless"]
+description = "Run the example without a window, controllable via scripts/microvox-ctl.py"
+run = "cargo run -p microvox-example -- --headless"
+
+[tasks.ctl]
+description = "Control a running example over the Bevy Remote Protocol (status, wait, camera, screenshot, exit, rpc)"
+run = "python3 scripts/microvox-ctl.py"
+
+[tasks."models:download"]
+description = "Download the MagicaVoxel example models (ephtracy/voxel-model, MIT) into assets/models/vox"
+run = '''
+set -eu
+base="https://raw.githubusercontent.com/ephtracy/voxel-model/master/vox"
+dest="assets/models/vox"
+files="
+character/chr_bow.vox character/chr_cat.vox character/chr_fox.vox character/chr_gumi.vox
+character/chr_jp.vox character/chr_knight.vox character/chr_man.vox character/chr_mom.vox
+character/chr_old.vox character/chr_poem.vox character/chr_rain.vox character/chr_sasami.vox
+character/chr_sol.vox character/chr_sword.vox character/chr_tale.vox character/chr_tama.vox
+character/chr_tsurugi.vox
+monument/monu0.vox monument/monu1.vox monument/monu2.vox monument/monu3.vox monument/monu4.vox
+monument/monu5.vox monument/monu6.vox monument/monu6-without-water.vox monument/monu7.vox
+monument/monu8.vox monument/monu8-without-water.vox monument/monu9.vox monument/monu10.vox
+monument/monu16.vox
+procedure/ff1.vox procedure/ff2.vox procedure/ff3.vox procedure/maze.vox procedure/maze2D.vox
+procedure/menger.vox procedure/nature.vox procedure/snow.vox
+scan/dragon.vox scan/teapot.vox
+anim/T-Rex.vox anim/deer.vox anim/horse.vox
+"
+count=0
+for f in $files; do
+  out="$dest/$f"
+  if [ -s "$out" ]; then
+    continue
+  fi
+  echo "downloading $f"
+  curl -sSfL --create-dirs -o "$out" "$base/$f"
+  count=$((count + 1))
+done
+echo "done: $count new file(s) in $dest"
+'''

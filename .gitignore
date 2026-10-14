@@ -3,3 +3,7 @@
 
 # macOS metadata
 .DS_Store
+
+# Downloaded MagicaVoxel example models (run `mise run models:download`)
+/assets/models/vox/*
+!/assets/models/vox/.gitkeep
