@@ -16,6 +16,11 @@
 //! every render-to-compute switch is a full flush. A render-world system
 //! drops those components once the generator is gone; the atmosphere probe
 //! types are private to Bevy, so they are removed by registered name.
+//!
+//! The warmup is counted in frames where every pipeline the renderer had
+//! queued was compiled. The probe and filtering passes skip silently until
+//! their compute pipelines are ready, which at startup takes longer than a
+//! handful of frames, so counting plain frames would freeze an empty map.
 
 use bevy::light::{
     AtmosphereEnvironmentMapLight, DirectionalLight, EnvironmentMapLight,
@@ -26,8 +31,9 @@ use bevy::pbr::generate::{
     extract_generated_environment_map_entities,
 };
 use bevy::prelude::*;
+use bevy::render::render_resource::PipelineCache;
 use bevy::render::sync_world::RenderEntity;
-use bevy::render::{Extract, ExtractSchedule, RenderApp};
+use bevy::render::{Extract, ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems};
 
 /// Marks a camera whose atmosphere environment-map light should be computed
 /// once and kept, instead of regenerated every frame.
@@ -83,18 +89,45 @@ pub struct StaticSkyLightPlugin;
 
 impl Plugin for StaticSkyLightPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
+        app.init_resource::<PipelinesReadyFrames>().add_systems(
             PostUpdate,
             (refresh_sky_light_on_sun_change, freeze_sky_light).chain(),
         );
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-            render_app.add_systems(
-                ExtractSchedule,
-                remove_stale_render_environment_maps
-                    .after(extract_generated_environment_map_entities),
-            );
+            render_app
+                .init_resource::<PipelinesReadyFrames>()
+                .add_systems(
+                    ExtractSchedule,
+                    (
+                        remove_stale_render_environment_maps
+                            .after(extract_generated_environment_map_entities),
+                        report_pipelines_ready,
+                    ),
+                )
+                .add_systems(Render, count_pipelines_ready.in_set(RenderSystems::Cleanup));
         }
     }
+}
+
+/// Consecutive rendered frames in which no queued pipeline was still
+/// compiling, so every pass that wanted to run did. Counted in the render
+/// world and copied to the main world each frame.
+#[derive(Resource, Default, Clone, Copy)]
+struct PipelinesReadyFrames(u32);
+
+fn count_pipelines_ready(
+    pipeline_cache: Res<PipelineCache>,
+    mut ready: ResMut<PipelinesReadyFrames>,
+) {
+    ready.0 = if pipeline_cache.waiting_pipelines().next().is_none() {
+        ready.0.saturating_add(1)
+    } else {
+        0
+    };
+}
+
+fn report_pipelines_ready(ready: Res<PipelinesReadyFrames>, mut main_world: ResMut<MainWorld>) {
+    main_world.insert_resource(*ready);
 }
 
 /// Static-sky cameras and whether they are currently generating.
@@ -184,6 +217,7 @@ fn refresh_sky_light_on_sun_change(
 /// After the warmup, replaces the per-frame generator with its result.
 fn freeze_sky_light(
     mut commands: Commands,
+    ready: Res<PipelinesReadyFrames>,
     mut cameras: Query<(
         Entity,
         &mut StaticSkyLight,
@@ -195,6 +229,12 @@ fn freeze_sky_light(
         let Some(result) = result else {
             continue;
         };
+        if ready.0 == 0 {
+            // A pipeline is still compiling, so the generation passes may
+            // have been skipped; start the warmup over.
+            sky.frames_generated = 0;
+            continue;
+        }
         if sky.frames_generated < sky.warmup_frames {
             sky.frames_generated += 1;
             continue;

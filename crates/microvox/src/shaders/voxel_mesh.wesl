@@ -194,23 +194,42 @@ fn exclusive_scan(t: u32) -> vec2<u32> {
     return vec2(start, total);
 }
 
+// How far a quad is grown past its voxel edges within its plane, in voxels.
+// Neighbouring quads are coplanar but, because runs merge, often meet at
+// T-junctions rather than at shared vertices, and the rasterizer is only
+// watertight across identical edges. Without the overlap, hairline cracks
+// let the background through as isolated pixels that flicker as the view
+// moves. The overlap hides inside neighbouring solids at concave edges and
+// protrudes a fraction of a voxel at convex ones.
+const EDGE_PAD: f32 = 1.0 / 256.0;
+
 // Emits one quad covering `run` voxels along x (only valid for faces whose
-// normal is not along x), starting at the voxel whose minimum corner is
-// `voxel_min`.
-fn emit_face(slot: u32, voxel_min: vec3<f32>, size: f32, run: u32, face: u32, color: u32) {
+// normal is not along x), starting at the voxel at `voxel_min` (in voxels
+// from the chunk origin).
+fn emit_face(slot: u32, origin: vec3<f32>, size: f32, voxel_min: vec3<i32>, run: u32, face: u32, color: u32) {
     let axis = face >> 1u;
     let positive = (face & 1u) == 1u;
+    let a1 = (axis + 1u) % 3u;
+    let a2 = (axis + 2u) % 3u;
 
-    var normal = vec3<f32>(0.0);
-    normal[axis] = select(-1.0, 1.0, positive);
-    let extent = vec3(size * f32(run), size, size);
-    var u = vec3<f32>(0.0);
-    u[(axis + 1u) % 3u] = extent[(axis + 1u) % 3u];
-    var v = vec3<f32>(0.0);
-    v[(axis + 2u) % 3u] = extent[(axis + 2u) % 3u];
-
-    let base = voxel_min + select(vec3<f32>(0.0), normal * size, positive);
-    var corners = array<vec3<f32>, 4>(base, base + u, base + u + v, base + v);
+    // Corner coordinates stay integers until the final scale, so quads that
+    // share a corner compute the same position bit for bit.
+    var lo = voxel_min;
+    var hi = voxel_min + vec3<i32>(i32(run), 1, 1);
+    if positive {
+        lo[axis] = hi[axis];
+    } else {
+        hi[axis] = lo[axis];
+    }
+    var pad = vec3<f32>(EDGE_PAD);
+    pad[axis] = 0.0;
+    let p_lo = origin + (vec3<f32>(lo) - pad) * size;
+    let p_hi = origin + (vec3<f32>(hi) + pad) * size;
+    var c1 = p_lo;
+    c1[a1] = p_hi[a1];
+    var c3 = p_lo;
+    c3[a2] = p_hi[a2];
+    var corners = array<vec3<f32>, 4>(p_lo, c1, p_hi, c3);
 
     let vi = slot * 4u;
     for (var k = 0u; k < 4u; k++) {
@@ -338,10 +357,9 @@ fn mesh(
             // Close the previous run, if any.
             if run_len > 0u {
                 if g >= face_begin && g < face_end {
-                    let p0 = row + vec3<i32>(run_start, 0, 0);
-                    let voxel_min = origin + vec3<f32>(brick_origin + p0) * voxel_size;
+                    let voxel_min = brick_origin + row + vec3<i32>(run_start, 0, 0);
                     let color = pack4x8unorm(palette[palette_offset + run_voxel - 1u]);
-                    emit_face(g - face_begin, voxel_min, voxel_size, run_len, f, color);
+                    emit_face(g - face_begin, origin, voxel_size, voxel_min, run_len, f, color);
                 }
                 g += 1u;
             }
