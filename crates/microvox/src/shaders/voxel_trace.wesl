@@ -152,6 +152,16 @@ struct LightCacheEntry {
     // same lights and would retrace the same ray every frame.
     vis_a: u32,
     vis_b: u32,
+    // Sunlight arriving at the cell (white surface, shadowed), its running
+    // average and per-frame sums, and the cell's cached sun visibility
+    // tagged by the sun's direction.
+    sun_rg: u32,
+    sun_bn: u32,
+    sacc_r: atomic<u32>,
+    sacc_g: atomic<u32>,
+    sacc_b: atomic<u32>,
+    sacc_n: atomic<u32>,
+    sun_vis: u32,
 }
 
 // Visibility tags: light index in the low 16 bits, a hash of the light's
@@ -189,6 +199,17 @@ struct SampleState {
     // Visibility tag of the light the point ray tests, for the entry's
     // visibility slots; zero when nothing is to be recorded.
     vis_tag: u32,
+    // Sky radiance along the bounce ray, used if it misses everything.
+    sky_r: f32,
+    sky_g: f32,
+    sky_b: f32,
+    // Sun ray index (NO_RAY, RAY_RESOLVED or a ray), the sun's unshadowed
+    // light on a white surface, and the visibility tag to record.
+    sun_ray: u32,
+    sun_r: f32,
+    sun_g: f32,
+    sun_b: f32,
+    sun_tag: u32,
 }
 
 // A ray to trace, in voxel units.
@@ -533,6 +554,18 @@ fn cache_add(idx: u32, sample: vec3<f32>) {
     atomicAdd(&light_cache[idx].acc_n, 1u);
 }
 
+fn cache_add_sun(idx: u32, sample: vec3<f32>) {
+    if unpack2x16float(light_cache[idx].sun_bn).y == 0.0 {
+        light_cache[idx].sun_rg = pack2x16float(sample.rg);
+        light_cache[idx].sun_bn = pack2x16float(vec2(sample.b, 1.0));
+    }
+    let s = vec3<u32>(clamp(sample, vec3<f32>(0.0), vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
+    atomicAdd(&light_cache[idx].sacc_r, s.r);
+    atomicAdd(&light_cache[idx].sacc_g, s.g);
+    atomicAdd(&light_cache[idx].sacc_b, s.b);
+    atomicAdd(&light_cache[idx].sacc_n, 1u);
+}
+
 fn cache_add_indirect(idx: u32, sample: vec3<f32>) {
     if unpack2x16float(light_cache[idx].indirect_bn).y == 0.0 {
         light_cache[idx].indirect_rg = pack2x16float(sample.rg);
@@ -555,7 +588,9 @@ fn cached_incoming(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f3
     if direct != NO_ENTRY {
         let bn = unpack2x16float(light_keys[direct].display_bn);
         if bn.y > 0.0 {
-            return vec3(unpack2x16float(light_keys[direct].display_rg), bn.x);
+            let srg = unpack2x16float(light_cache[direct].sun_rg);
+            let sbn = unpack2x16float(light_cache[direct].sun_bn);
+            return vec3(unpack2x16float(light_keys[direct].display_rg), bn.x) + vec3(srg, sbn.x);
         }
     }
     var point_sum = vec3<f32>(0.0);
@@ -684,10 +719,10 @@ fn entered_face(dir: vec3<f32>, axis: u32) -> u32 {
 }
 
 // Light leaving the voxel face a bounce ray stopped in, from the cache,
-// coloured by that voxel and with its emission.
-fn bounce_light(ray: Ray, result: RayResult) -> vec3<f32> {
+// coloured by that voxel; or the sky, if it stopped nowhere.
+fn bounce_light(ray: Ray, result: RayResult, sky: vec3<f32>) -> vec3<f32> {
     if (result.axis_hit & HIT) == 0u {
-        return vec3<f32>(0.0);
+        return sky;
     }
     let entry = voxel_palette_entry(result.cell);
     let face = entered_face(ray.dir, result.axis_hit & 0xffu);
@@ -724,13 +759,28 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     var bounce = vec3<f32>(0.0);
     var bounced = false;
     if state.bounce_ray != NO_RAY {
-        bounce = bounce_light(rays[state.bounce_ray], results[state.bounce_ray]);
+        bounce = bounce_light(rays[state.bounce_ray], results[state.bounce_ray], vec3(state.sky_r, state.sky_g, state.sky_b));
         bounced = true;
+    }
+    var sun = vec3(state.sun_r, state.sun_g, state.sun_b);
+    var sun_sampled = state.sun_ray != NO_RAY;
+    var sun_lit = true;
+    if sun_sampled && state.sun_ray != RAY_RESOLVED {
+        sun_lit = (results[state.sun_ray].axis_hit & HIT) == 0u;
+        if !sun_lit {
+            sun = vec3<f32>(0.0);
+        }
     }
     if state.entry != NO_ENTRY {
         cache_add(state.entry, point);
         if bounced {
             cache_add_indirect(state.entry, bounce);
+        }
+        if sun_sampled {
+            cache_add_sun(state.entry, sun);
+            if state.sun_tag != 0u && state.sun_ray != RAY_RESOLVED {
+                light_cache[state.entry].sun_vis = state.sun_tag | select(0u, VIS_LIT, sun_lit);
+            }
         }
         // Remember the traced visibility, replacing the older of the two
         // slots.

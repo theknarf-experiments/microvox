@@ -1,4 +1,5 @@
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
+import bevy_render::maths::quat_rotate;
 import bevy_pbr::render::{
     clustered_forward as clustering,
     mesh_view_bindings as view_bindings,
@@ -195,6 +196,16 @@ struct LightCacheEntry {
     // same lights and would retrace the same ray every frame.
     vis_a: u32,
     vis_b: u32,
+    // Sunlight arriving at the cell (white surface, shadowed), its running
+    // average and per-frame sums, and the cell's cached sun visibility
+    // tagged by the sun's direction.
+    sun_rg: u32,
+    sun_bn: u32,
+    sacc_r: atomic<u32>,
+    sacc_g: atomic<u32>,
+    sacc_b: atomic<u32>,
+    sacc_n: atomic<u32>,
+    sun_vis: u32,
 }
 
 // Visibility tags: light index in the low 16 bits, a hash of the light's
@@ -232,6 +243,17 @@ struct SampleState {
     // Visibility tag of the light the point ray tests, for the entry's
     // visibility slots; zero when nothing is to be recorded.
     vis_tag: u32,
+    // Sky radiance along the bounce ray, used if it misses everything.
+    sky_r: f32,
+    sky_g: f32,
+    sky_b: f32,
+    // Sun ray index (NO_RAY, RAY_RESOLVED or a ray), the sun's unshadowed
+    // light on a white surface, and the visibility tag to record.
+    sun_ray: u32,
+    sun_r: f32,
+    sun_g: f32,
+    sun_b: f32,
+    sun_tag: u32,
 }
 
 // A ray to trace, in voxel units.
@@ -607,6 +629,13 @@ fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
         light_cache[idx].indirect_stats = 0u;
         light_cache[idx].vis_a = 0u;
         light_cache[idx].vis_b = 0u;
+        light_cache[idx].sun_rg = 0u;
+        light_cache[idx].sun_bn = 0u;
+        atomicStore(&light_cache[idx].sacc_r, 0u);
+        atomicStore(&light_cache[idx].sacc_g, 0u);
+        atomicStore(&light_cache[idx].sacc_b, 0u);
+        atomicStore(&light_cache[idx].sacc_n, 0u);
+        light_cache[idx].sun_vis = 0u;
         light_keys[idx].display_rg = 0u;
         light_keys[idx].display_bn = 0u;
         atomicStore(&light_cache[idx].acc_r, 0u);
@@ -661,6 +690,24 @@ fn cache_merge(idx: u32, parent: u32) -> bool {
             atomicAdd(&light_cache[parent].acc_g, s.g);
             atomicAdd(&light_cache[parent].acc_b, s.b);
             atomicAdd(&light_cache[parent].acc_n, 1u);
+        }
+    }
+    let k = atomicExchange(&light_cache[idx].sacc_n, 0u);
+    if k > 0u {
+        let sum = vec3<f32>(
+            f32(atomicExchange(&light_cache[idx].sacc_r, 0u)),
+            f32(atomicExchange(&light_cache[idx].sacc_g, 0u)),
+            f32(atomicExchange(&light_cache[idx].sacc_b, 0u)),
+        ) / (ACC_SCALE * f32(k));
+        let packed = average_step(light_cache[idx].sun_rg, light_cache[idx].sun_bn, sum);
+        light_cache[idx].sun_rg = packed.x;
+        light_cache[idx].sun_bn = packed.y;
+        if parent != NO_ENTRY {
+            let s = vec3<u32>(min(sum, vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
+            atomicAdd(&light_cache[parent].sacc_r, s.r);
+            atomicAdd(&light_cache[parent].sacc_g, s.g);
+            atomicAdd(&light_cache[parent].sacc_b, s.b);
+            atomicAdd(&light_cache[parent].sacc_n, 1u);
         }
     }
     let m = atomicExchange(&light_cache[idx].iacc_n, 0u);
@@ -824,6 +871,35 @@ fn cell_shift(cell: vec3<i32>) -> f32 {
     return fract(dot(vec3<f32>(cell), vec3<f32>(0.8191725134, 0.6710436067, 0.5497004779)));
 }
 
+// Longest sun ray, in voxels.
+const MAX_SHADOW_T: f32 = 4096.0;
+
+// Radiance of the view's environment map (the frozen sky) in a direction;
+// black for views without one.
+@if(!ENVIRONMENT_MAP)
+fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(0.0);
+}
+@if(ENVIRONMENT_MAP && MULTIPLE_LIGHT_PROBES_IN_ARRAY)
+fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
+    let i = view_bindings::light_probes.view_cubemap_index;
+    if i < 0 {
+        return vec3<f32>(0.0);
+    }
+    let d = quat_rotate(view_bindings::light_probes.view_rotation, dir);
+    return textureSampleLevel(view_bindings::specular_environment_maps[i], view_bindings::environment_map_sampler, d, 1.0).rgb
+        * view_bindings::light_probes.intensity_for_view;
+}
+@if(ENVIRONMENT_MAP && !MULTIPLE_LIGHT_PROBES_IN_ARRAY)
+fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
+    if view_bindings::light_probes.view_cubemap_index < 0 {
+        return vec3<f32>(0.0);
+    }
+    let d = quat_rotate(view_bindings::light_probes.view_rotation, dir);
+    return textureSampleLevel(view_bindings::specular_environment_map, view_bindings::environment_map_sampler, d, 1.0).rgb
+        * view_bindings::light_probes.intensity_for_view;
+}
+
 // The direction bin of a ray: its dominant axis and sign, split 4x4 by the
 // other two components.
 fn ray_bin(dir: vec3<f32>) -> u32 {
@@ -878,7 +954,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let g = textureLoad(gbuffer, px, 0);
     let depth = textureLoad(depth_texture, px, 0);
     if g.a == 0.0 {
-        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0u);
+        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0u, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
         return vec4<f32>(0.0);
     }
 
@@ -946,7 +1022,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             light_cache[idx].w,
         );
     }
-    var state = SampleState(0.0, 0.0, 0.0, idx, parent, u32(count > 0u), NO_RAY, NO_RAY, 0u);
+    var state = SampleState(0.0, 0.0, 0.0, idx, parent, u32(count > 0u), NO_RAY, NO_RAY, 0u, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
     let origin = P / voxel_view.voxel_size + N * SURFACE_OFFSET;
 
     // Reference: every light in reach, each traced here and now.
@@ -1054,6 +1130,39 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         light_cache[idx].w = r.w;
     }
 
+    // The sun: its unshadowed light on a white surface, with the cell's
+    // cached visibility if the sun has not moved since, else a ray.
+    if params.sun_up != 0u && view_bindings::lights.n_directional_lights > 0u {
+        let to_sun = view_bindings::lights.directional_lights[0].direction_to_light;
+        let sun_light = lighting::directional_light(0u, &input, true);
+        state.sun_r = sun_light.r;
+        state.sun_g = sun_light.g;
+        state.sun_b = sun_light.b;
+        if dot(to_sun, N) > 0.0 {
+            let tag = visibility_tag(0xffffu, to_sun * 64.0);
+            var cached = 0u;
+            if idx != NO_ENTRY && (light_cache[idx].sun_vis & VIS_TAG_MASK) == tag {
+                cached = light_cache[idx].sun_vis;
+            }
+            if cached != 0u {
+                state.sun_ray = RAY_RESOLVED;
+                if (cached & VIS_LIT) == 0u {
+                    state.sun_r = 0.0;
+                    state.sun_g = 0.0;
+                    state.sun_b = 0.0;
+                }
+            } else {
+                state.sun_ray = queue_ray(origin, to_sun, MAX_SHADOW_T);
+                state.sun_tag = tag;
+            }
+        } else {
+            state.sun_ray = RAY_RESOLVED;
+            state.sun_r = 0.0;
+            state.sun_g = 0.0;
+            state.sun_b = 0.0;
+        }
+    }
+
     // One cosine-weighted bounce ray, resolved from the cache where it
     // lands. Once the cell's bounced light has settled, only every other
     // frame traces one.
@@ -1074,6 +1183,11 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let bitangent = cross(N, tangent);
     let bounce_dir = tangent * (rad * cos(phi)) + bitangent * (rad * sin(phi)) + N * sqrt(max(1.0 - u1, 0.0));
     state.bounce_ray = queue_ray(origin, bounce_dir, MAX_BOUNCE_T);
+    // What the ray would see if it left the world: the sky.
+    let sky = sky_radiance(bounce_dir);
+    state.sky_r = sky.r;
+    state.sky_g = sky.g;
+    state.sky_b = sky.b;
 
     samples[sample_index] = state;
     return vec4(unshadowed, 1.0);

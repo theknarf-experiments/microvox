@@ -143,7 +143,7 @@ pub struct VoxelLighting {
     /// grow with resolution. Each sample traces two rays.
     pub light_samples_per_frame: u32,
     /// Voxel faces the light cache can hold at least; rounded up to a power
-    /// of two, 100 bytes each (16 of them in a separate key array that every
+    /// of two, 128 bytes each (16 of them in a separate key array that every
     /// probe touches), and raised to half the largest view's pixel
     /// count so a full screen of cells fits. Faces not seen for a while are
     /// recycled.
@@ -999,7 +999,7 @@ struct RestirParams {
 /// Match `LightKey` and `LightCacheEntry` in the shaders: the hot half every
 /// probe touches, and the rest.
 const LIGHT_KEY_BYTES: u64 = 16;
-const LIGHT_CACHE_ENTRY_BYTES: u64 = 84;
+const LIGHT_CACHE_ENTRY_BYTES: u64 = 112;
 
 /// The world-space light cache: a hash grid of voxel faces with their ReSTIR
 /// reservoir and accumulated point light radiance, shared by all views.
@@ -1640,10 +1640,10 @@ struct VoxelViewInputs {
 struct VoxelRestirFrame(u32);
 
 /// Matches the trace shader's structs and bin count.
-const SAMPLE_STATE_BYTES: u64 = 36;
+const SAMPLE_STATE_BYTES: u64 = 68;
 const RAY_BYTES: u64 = 32;
 const RAY_RESULT_BYTES: u64 = 16;
-const RAYS_PER_SAMPLE: u64 = 2;
+const RAYS_PER_SAMPLE: u64 = 3;
 const RAY_BINS: u64 = 6144;
 const RAY_QUEUE_BYTES: u64 = 16 + RAY_BINS * 4 * 3;
 
@@ -2010,7 +2010,6 @@ fn draw_voxel_shadow_mask(
 /// and G-buffer for next frame's reprojection.
 fn draw_voxel_restir(
     view: ViewQuery<(VoxelViewQuery, &VoxelTraceBuffers)>,
-    point_lights: Query<(), With<ExtractedPointLight>>,
     mut render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
     voxel_pipelines: Res<VoxelPipelines>,
@@ -2027,11 +2026,6 @@ fn draw_voxel_restir(
     ) else {
         return;
     };
-    // Without point lights there is nothing to sample; the cache was emptied
-    // when the last one went.
-    if point_lights.is_empty() {
-        return;
-    }
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     // The sampling pass appends to the ray queue, so it starts empty.

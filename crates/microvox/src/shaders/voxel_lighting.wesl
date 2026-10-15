@@ -123,7 +123,7 @@ fn emission_strength(level: u32) -> f32 {
     return select(0.0, exp2(f32(level) / 2.0), level > 0u);
 }
 
-fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>, emission: vec3<f32>) -> vec4<f32> {
+fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>, emission: vec3<f32>, use_environment: bool) -> vec4<f32> {
     let base_color = in.material.base_color;
     let metallic = in.material.metallic;
     let perceptual_roughness = in.material.perceptual_roughness;
@@ -171,9 +171,13 @@ fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>, emis
     }
 
     var indirect = vec3<f32>(0.0);
+    // The light cache carries sky and bounced light with visibility; the
+    // unoccluded environment map only stands in for faces it has not seen.
     @if(ENVIRONMENT_MAP) {
-        let env = environment_map::environment_map_light(&lighting_input, &ranges, false);
-        indirect += env.diffuse + env.specular;
+        if use_environment {
+            let env = environment_map::environment_map_light(&lighting_input, &ranges, false);
+            indirect += env.diffuse + env.specular;
+        }
     }
     indirect += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, vec3<f32>(1.0));
 
@@ -319,6 +323,6 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         // sampling pass gets to it.
         point_radiance = unshadowed_point_lights(pbr_input) * g.rgb;
     }
-    let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission);
+    let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission, !found);
     return main_pass_post_lighting_processing(pbr_input, lit);
 }
