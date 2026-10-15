@@ -483,11 +483,14 @@ fn fragment(in: FullscreenVertexOutput) -> Outputs {
         let p = target_pdf(r.light, &input);
         r.w = min(select(0.0, r.weight_sum / (r.m * p), p > 0.0 && r.m > 0.0), MAX_WEIGHT);
         if r.w > 0.0 {
-            let light_pos = view_bindings::clustered_lights.data[r.light].position_radius.xyz;
-            let to_light = light_pos - P;
+            let position_radius = view_bindings::clustered_lights.data[r.light].position_radius;
+            let to_light = position_radius.xyz - P;
             let dist = length(to_light);
             let origin = P / voxel_view.voxel_size + N * SURFACE_OFFSET;
-            if !ray_occluded(origin, to_light / dist, dist / voxel_view.voxel_size - 1.0) {
+            // The ray stops at the light's radius (at least one voxel), so
+            // a bulb modelled inside its own lamp still lights the scene.
+            let skip = max(1.0, position_radius.w / voxel_view.voxel_size);
+            if !ray_occluded(origin, to_light / dist, dist / voxel_view.voxel_size - skip) {
                 out.radiance = vec4(lighting::point_light(r.light, &input, true, true) * r.w, 1.0);
             }
         }

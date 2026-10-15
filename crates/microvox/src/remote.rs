@@ -6,8 +6,9 @@
 //!
 //! | method                | params                                      | result |
 //! |-----------------------|---------------------------------------------|--------|
-//! | `microvox/status`     | none                                        | volume and chunk counts, plus `fps`, `frame_time_ms` and per-pass `gpu_ms` when the diagnostics plugins are active |
+//! | `microvox/status`     | none                                        | volume and chunk counts, the `hour` of the day cycle, plus `fps`, `frame_time_ms` and per-pass `gpu_ms` when the diagnostics plugins are active |
 //! | `microvox/camera`     | `{"position": [x,y,z], "look_at": [x,y,z]}` | cameras moved |
+//! | `microvox/time`       | `{"hour": 0..24}`                           | the hour set (needs `DayCyclePlugin`) |
 //! | `microvox/screenshot` | `{"path": "shot.png"}`                      | the path, written a frame later |
 //! | `microvox/exit`       | none                                        | `true` |
 
@@ -17,6 +18,7 @@ use bevy::remote::{BrpError, BrpResult, RemotePlugin, error_codes, http::RemoteH
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::day::TimeOfDay;
 use crate::offscreen::request_screenshot;
 use crate::render::VolumeStats;
 
@@ -40,6 +42,7 @@ impl Plugin for RemoteControlPlugin {
             RemotePlugin::default()
                 .with_method_main("microvox/status", status)
                 .with_method_main("microvox/camera", set_camera)
+                .with_method_main("microvox/time", set_time)
                 .with_method_main("microvox/screenshot", screenshot)
                 .with_method_main("microvox/exit", exit),
             RemoteHttpPlugin::default().with_port(self.port),
@@ -72,6 +75,9 @@ fn status(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
     let frozen: Vec<bool> = sky_lights.iter(world).map(|s| s.is_frozen()).collect();
     if !frozen.is_empty() {
         status["sky_light_frozen"] = json!(frozen);
+    }
+    if let Some(time) = world.get_resource::<TimeOfDay>() {
+        status["hour"] = json!(time.hour);
     }
     if let Some(diagnostics) = world.get_resource::<DiagnosticsStore>() {
         let smoothed = |path: &DiagnosticPath| diagnostics.get(path).and_then(|d| d.smoothed());
@@ -120,6 +126,21 @@ fn set_camera(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
         moved += 1;
     }
     Ok(json!({ "cameras": moved }))
+}
+
+#[derive(Deserialize)]
+struct TimeParams {
+    hour: f32,
+}
+
+fn set_time(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
+    let params: TimeParams = parse(params)?;
+    if !world.contains_resource::<TimeOfDay>() {
+        return Err(invalid_params("no day cycle in this app"));
+    }
+    let time = TimeOfDay::new(params.hour);
+    world.insert_resource(time);
+    Ok(json!({ "hour": time.hour }))
 }
 
 #[derive(Deserialize)]

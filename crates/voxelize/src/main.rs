@@ -8,11 +8,15 @@
 //!
 //! Textures may be PNG/JPEG or BC1/BC3/BC7 DDS files referenced through the
 //! `MSFT_texture_dds` extension (as in the Bistro conversions).
+//!
+//! Point lights from the `KHR_lights_punctual` extension are written to a
+//! `<output>.lights.json` file next to the `.vox`, positioned in voxels of
+//! the written grid, since the `.vox` format has no lights.
 
 mod textures;
 mod vox_writer;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -52,6 +56,18 @@ struct Args {
     /// Samples with texture alpha below this are skipped (foliage cut-outs, glass).
     #[arg(long, default_value_t = 0.5)]
     alpha_cutoff: f32,
+}
+
+/// A point light from the glTF's `KHR_lights_punctual` extension.
+struct SceneLight {
+    name: String,
+    /// World position in meters.
+    position: Vec3,
+    color: [f32; 3],
+    /// Candela.
+    intensity: f32,
+    /// Cutoff in meters, when the file gives one.
+    range: Option<f32>,
 }
 
 /// A triangle in voxel space with per-vertex texture coordinates.
@@ -143,8 +159,18 @@ fn main() -> Result<()> {
         .or_else(|| document.scenes().next())
         .context("glTF has no scenes")?;
     let scale = Mat4::from_scale(Vec3::splat(args.scale));
+    let mut lights: Vec<SceneLight> = Vec::new();
+    let mut visited = HashSet::new();
     for node in scene.nodes() {
         collect_instances(&node, scale, &mut instances);
+        collect_lights(&node, scale, &mut lights, &mut visited);
+    }
+    // Some exporters (Bistro's among them) leave light nodes out of the
+    // scene's node list; take those as world-space roots.
+    for node in document.nodes() {
+        if !visited.contains(&node.index()) && node.children().len() == 0 {
+            collect_lights(&node, scale, &mut lights, &mut visited);
+        }
     }
 
     // Scene bounds in meters, to derive the voxel size.
@@ -260,6 +286,39 @@ fn main() -> Result<()> {
         stats.colors,
         start.elapsed()
     );
+
+    // Lights go in a sidecar, placed in voxels of the written grid, whose
+    // origin the loader puts at the lowest occupied voxel.
+    let lights_path = args.output.with_extension("lights.json");
+    if lights.is_empty() {
+        let _ = std::fs::remove_file(&lights_path);
+    } else {
+        let grid_min = grid
+            .voxels()
+            .fold(IVec3::MAX, |acc, (p, _)| acc.min(p))
+            .as_vec3();
+        let entries: Vec<serde_json::Value> = lights
+            .iter()
+            .map(|light| {
+                let p = (light.position - origin) * inv_voxel - grid_min;
+                serde_json::json!({
+                    "name": light.name,
+                    "position": [p.x, p.y, p.z],
+                    "color": light.color,
+                    "intensity": light.intensity,
+                    "range": light.range,
+                })
+            })
+            .collect();
+        let json = serde_json::json!({ "voxel_size": voxel_size, "lights": entries });
+        std::fs::write(&lights_path, serde_json::to_string_pretty(&json)?)
+            .with_context(|| format!("writing {}", lights_path.display()))?;
+        println!(
+            "wrote {}: {} point lights",
+            lights_path.display(),
+            lights.len()
+        );
+    }
     Ok(())
 }
 
@@ -276,6 +335,31 @@ fn collect_instances<'a>(
     }
     for child in node.children() {
         collect_instances(&child, world, out);
+    }
+}
+
+/// Collects the point lights under `node` with their world positions.
+fn collect_lights(
+    node: &gltf::Node<'_>,
+    parent: Mat4,
+    out: &mut Vec<SceneLight>,
+    visited: &mut HashSet<usize>,
+) {
+    visited.insert(node.index());
+    let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+    if let Some(light) = node.light()
+        && matches!(light.kind(), gltf::khr_lights_punctual::Kind::Point)
+    {
+        out.push(SceneLight {
+            name: light.name().unwrap_or_default().to_owned(),
+            position: world.transform_point3(Vec3::ZERO),
+            color: light.color(),
+            intensity: light.intensity(),
+            range: light.range(),
+        });
+    }
+    for child in node.children() {
+        collect_lights(&child, world, out, visited);
     }
 }
 

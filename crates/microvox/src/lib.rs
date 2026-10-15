@@ -16,6 +16,8 @@
 //! ```
 
 mod chunk;
+pub mod day;
+pub mod lights;
 pub mod offscreen;
 #[cfg(feature = "remote")]
 pub mod remote;
@@ -28,6 +30,8 @@ use bevy::render::RenderPlugin;
 use bevy::render::settings::{RenderCreation, WgpuFeatures, WgpuSettings};
 
 pub use chunk::{BRICK_SIZE, CHUNK_SIZE, ChunkData, chunk_model, chunk_model_at};
+pub use day::{DayCyclePlugin, SunCycle, SunExposure, TimeOfDay};
+pub use lights::{VoxLights, VoxLightsLoader, VoxPointLight, VoxelVolumeLights};
 pub use offscreen::{OffscreenPlugin, OffscreenTarget, request_screenshot};
 #[cfg(feature = "remote")]
 pub use remote::RemoteControlPlugin;
@@ -45,6 +49,9 @@ impl Plugin for MicrovoxPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<VoxModel>()
             .init_asset_loader::<VoxLoader>()
+            .init_asset::<VoxLights>()
+            .init_asset_loader::<VoxLightsLoader>()
+            .add_systems(Update, lights::spawn_volume_lights)
             .add_plugins(render::VoxelRenderPlugin);
     }
 }

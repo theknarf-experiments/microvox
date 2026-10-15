@@ -5,7 +5,9 @@
 //! Windowed (default): hold the right mouse button to look around, WASD to
 //! move, E/Q up and down, Shift to run. Number keys toggle the expensive
 //! parts of the frame to see what they cost: `1` shadow maps, `2` the
-//! atmosphere's environment-map lighting, `3` bloom.
+//! atmosphere's environment-map lighting, `3` bloom. The slider under the
+//! overlay sets the time of day, which moves the sun and fades the exposure
+//! between day and night.
 //!
 //! Headless (`--headless`): no window is opened; the scene renders to an
 //! offscreen image. Either mode starts the Bevy Remote Protocol on
@@ -22,8 +24,10 @@
 //! `--shadow-scale <n>` traces one sun ray per n² pixels (default 2),
 //! `--restir-scale <n>` resolves point lights once per n² pixels (default 2),
 //! `--point-lights <n>` scatters n moving coloured point lights over the
-//! loaded voxels, `--night` puts the sun below the horizon with a night
-//! exposure so those lights show,
+//! loaded voxels, `--time <hour>` starts the day cycle at that hour (default
+//! 15, `--night` is midnight), `--no-scene-lights` leaves out the point
+//! lights a scene came with (`scenes/bistro.lights.json`, written by the
+//! voxelizer from the glTF's lights),
 //! `--no-atmosphere` drops the sky and its environment lighting,
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
 //! `--no-bloom` drops bloom, `--resolution WxH` sets the offscreen size
@@ -35,6 +39,7 @@
 //! Windowed runs show them in the top-left overlay (with a frame time graph);
 //! headless runs can read them from the `microvox/status` remote method.
 
+use std::path::Path;
 use std::time::Duration;
 
 use bevy::app::ScheduleRunnerPlugin;
@@ -52,11 +57,16 @@ use bevy::pbr::AtmosphereSettings;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::occlusion_culling::OcclusionCulling;
+use bevy::ui_widgets::{
+    Slider, SliderOrientation, SliderRange, SliderThumb, SliderValue, TrackClick, UiWidgetsPlugins,
+    ValueChange,
+};
 use bevy::window::{ExitCondition, PresentMode, WindowResolution};
 use bevy::winit::WinitPlugin;
 use microvox::{
-    MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin, StaticSkyLight,
-    StaticSkyLightPlugin, VoxModel, VoxelLighting, VoxelVolume, VoxelWorld,
+    DayCyclePlugin, MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin,
+    StaticSkyLight, StaticSkyLightPlugin, SunCycle, SunExposure, TimeOfDay, VoxModel,
+    VoxelLighting, VoxelVolume, VoxelVolumeLights, VoxelWorld,
 };
 
 /// The workspace `assets/` directory, resolved at compile time so the binary
@@ -85,8 +95,10 @@ struct Options {
     restir_scale: u32,
     /// Moving point lights to scatter over the loaded voxels.
     point_lights: usize,
-    /// Sun below the horizon and a night exposure, so point lights show.
-    night: bool,
+    /// Hour of the day cycle to start at.
+    time: f32,
+    /// Spawn the point lights that come with the scene.
+    scene_lights: bool,
 }
 
 /// What the example shows.
@@ -131,7 +143,14 @@ fn parse_args() -> (bool, Scene, Options) {
         point_lights: value_of("--point-lights")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
-        night: args.iter().any(|a| a == "--night"),
+        time: value_of("--time").and_then(|v| v.parse().ok()).unwrap_or(
+            if args.iter().any(|a| a == "--night") {
+                0.0
+            } else {
+                15.0
+            },
+        ),
+        scene_lights: !args.iter().any(|a| a == "--no-scene-lights"),
     };
     let value = |flag: &str| {
         args.iter()
@@ -214,9 +233,13 @@ fn main() {
                     ..default()
                 },
             },
+            UiWidgetsPlugins,
         ))
-        .add_systems(Startup, spawn_toggle_text)
-        .add_systems(Update, (handle_toggles, update_toggle_text).chain());
+        .add_systems(Startup, (spawn_toggle_text, spawn_time_slider))
+        .add_systems(
+            Update,
+            (handle_toggles, update_toggle_text, sync_time_slider).chain(),
+        );
     }
     // The FPS overlay registers FrameTimeDiagnosticsPlugin itself; headless
     // runs need it added explicitly for the status endpoint.
@@ -231,9 +254,11 @@ fn main() {
         MicrovoxPlugin,
         RemoteControlPlugin::default(),
         StaticSkyLightPlugin,
+        DayCyclePlugin,
     ))
     // The atmosphere's environment map provides ambient light instead.
     .insert_resource(GlobalAmbientLight::NONE)
+    .insert_resource(TimeOfDay::new(options.time))
     .insert_resource(scene)
     .insert_resource(VoxelWorld {
         voxel_size: options.voxel_size,
@@ -282,11 +307,16 @@ fn setup(
             }
         }
         Scene::Vox { path } => {
-            commands.spawn((
+            let mut volume = commands.spawn((
                 VoxelVolume::new(asset_server.load(path.clone())),
                 Transform::from_xyz(0.0, 0.0, 0.0),
                 Name::new(path.clone()),
             ));
+            // The voxelizer writes a scene's point lights next to the .vox.
+            let lights_path = path.replace(".vox", ".lights.json");
+            if options.scene_lights && Path::new(ASSET_DIR).join(&lights_path).exists() {
+                volume.insert(VoxelVolumeLights::new(asset_server.load(lights_path)));
+            }
         }
     }
 
@@ -306,7 +336,7 @@ fn setup(
         ));
     }
     // Sun shadows are traced per pixel through the voxel world, so the light
-    // itself casts no shadow maps.
+    // itself casts no shadow maps. The day cycle places it.
     commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
@@ -314,21 +344,22 @@ fn setup(
             ..default()
         },
         SunDisk::EARTH,
-        if options.night {
-            Transform::from_xyz(1.0, -0.12, 0.45).looking_at(Vec3::ZERO, Vec3::Y)
-        } else {
-            Transform::from_xyz(1.0, 0.55, 0.45).looking_at(Vec3::ZERO, Vec3::Y)
+        SunCycle {
+            // Rises over the Bistro street's far end.
+            azimuth: 35f32.to_radians(),
+            ..default()
         },
+        Transform::default(),
     ));
 
     let mut camera = commands.spawn((
         Camera3d::default(),
         // The voxel pipeline renders without multisampling.
         Msaa::Off,
-        // Raw sunlight is bright; compensate so the scene sits in a sane range.
-        Exposure {
-            ev100: if options.night { 5.0 } else { 13.0 },
-        },
+        // Raw sunlight is bright; compensate so the scene sits in a sane
+        // range, and open up at night so the lamps show.
+        Exposure { ev100: 13.0 },
+        SunExposure::default(),
         Tonemapping::AcesFitted,
         Transform::from_xyz(-6.0, 7.0, 22.0).looking_at(Vec3::new(20.0, 3.0, 2.0), Vec3::Y),
     ));
@@ -383,6 +414,104 @@ fn spawn_toggle_text(mut commands: Commands) {
             ..default()
         },
     ));
+}
+
+/// Marks the time-of-day slider and its readout.
+#[derive(Component)]
+struct TimeSlider;
+
+#[derive(Component)]
+struct TimeText;
+
+const TIME_TRACK_WIDTH: f32 = 240.0;
+const TIME_THUMB_WIDTH: f32 = 10.0;
+
+/// A slider for the hour of the day: Bevy's headless slider widget for the
+/// pointer handling, with a plain track and thumb drawn here.
+fn spawn_time_slider(mut commands: Commands, time: Res<TimeOfDay>) {
+    let row = commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            top: px(95),
+            left: px(10),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(10),
+            ..default()
+        })
+        .id();
+    commands.spawn((
+        TimeText,
+        Text::new(""),
+        TextFont::from_font_size(16.0),
+        ChildOf(row),
+    ));
+    commands
+        .spawn((
+            TimeSlider,
+            Slider {
+                track_click: TrackClick::Drag,
+                orientation: SliderOrientation::Horizontal,
+            },
+            SliderValue(time.hour),
+            SliderRange::new(0.0, 24.0),
+            Node {
+                width: px(TIME_TRACK_WIDTH),
+                height: px(12),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.3)),
+            ChildOf(row),
+            children![(
+                SliderThumb,
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: px(TIME_THUMB_WIDTH),
+                    height: px(20),
+                    top: px(-4),
+                    left: px(0),
+                    ..default()
+                },
+                BackgroundColor(Color::WHITE),
+            )],
+        ))
+        .observe(
+            |change: On<ValueChange<f32>>, mut commands: Commands, mut time: ResMut<TimeOfDay>| {
+                time.hour = change.value;
+                commands
+                    .entity(change.source)
+                    .insert(SliderValue(change.value));
+            },
+        );
+}
+
+/// Keeps the slider, its thumb and the readout in step with the time, which
+/// the remote protocol can also change.
+fn sync_time_slider(
+    mut commands: Commands,
+    time: Res<TimeOfDay>,
+    sliders: Query<(Entity, &SliderValue, &SliderRange, &Children), With<TimeSlider>>,
+    mut thumbs: Query<&mut Node, With<SliderThumb>>,
+    mut texts: Query<&mut Text, With<TimeText>>,
+) {
+    for (slider, value, range, children) in &sliders {
+        if time.is_changed() && value.0 != time.hour {
+            commands.entity(slider).insert(SliderValue(time.hour));
+        }
+        let position = range.thumb_position(value.0) * (TIME_TRACK_WIDTH - TIME_THUMB_WIDTH);
+        for child in children {
+            if let Ok(mut node) = thumbs.get_mut(*child) {
+                node.left = px(position);
+            }
+        }
+    }
+    if time.is_changed() {
+        let minutes = (time.hour * 60.0).round() as u32;
+        let line = format!("time {:02}:{:02}", minutes / 60 % 24, minutes % 60);
+        for mut text in &mut texts {
+            **text = line.clone();
+        }
+    }
 }
 
 /// Number keys flip the expensive parts of the frame on and off.
