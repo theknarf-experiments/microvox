@@ -165,10 +165,12 @@ struct LightCacheEntry {
 }
 
 // Visibility tags: light index in the low 16 bits, a hash of the light's
-// position (quantized) in the next 14, VIS_VALID and VIS_LIT above.
+// position (quantized) in the next 14, VIS_VALID and VIS_LIT above. A slot
+// matches a tag when everything but VIS_LIT is equal; the tag carries
+// VIS_VALID so a match is never zero.
 const VIS_VALID: u32 = 0x40000000u;
 const VIS_LIT: u32 = 0x80000000u;
-const VIS_TAG_MASK: u32 = 0x3fffffffu;
+const VIS_TAG_MASK: u32 = 0x7fffffffu;
 
 fn visibility_tag(light: u32, position: vec3<f32>) -> u32 {
     let q = vec3<u32>(vec3<i32>(floor(position * 4.0)));
