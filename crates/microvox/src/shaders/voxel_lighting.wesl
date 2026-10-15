@@ -43,6 +43,8 @@ struct LightCacheEntry {
     w: f32,
     radiance_rg: u32,
     radiance_bn: u32,
+    indirect_rg: u32,
+    indirect_bn: u32,
 }
 
 const PROBES: u32 = 16u;
@@ -92,44 +94,65 @@ fn surface_cell(P: vec3<f32>, N: vec3<f32>, level: i32) -> vec3<i32> {
     return vec3<i32>(floor((P / params.voxel_size - N * 0.5) * exp2(f32(-level))));
 }
 
-// One cache entry's value (rgb) and sample count (a), or zero.
-fn cache_lookup(key: vec2<u32>) -> vec4<f32> {
+// A cache entry's index, or NO_ENTRY.
+const NO_ENTRY: u32 = 0xffffffffu;
+
+fn cache_find(key: vec2<u32>) -> u32 {
     for (var i = 0u; i < PROBES; i++) {
         let idx = (key.y + i) & params.cache_mask;
         let k0 = light_cache[idx].key0;
         if k0 == 0u {
-            return vec4<f32>(0.0);
+            return NO_ENTRY;
         }
         if k0 == key.x && light_cache[idx].key1 == key.y {
-            let rg = unpack2x16float(light_cache[idx].radiance_rg);
-            let bn = unpack2x16float(light_cache[idx].radiance_bn);
-            return vec4(rg, bn.x, bn.y);
+            return idx;
         }
     }
-    return vec4<f32>(0.0);
+    return NO_ENTRY;
 }
 
-// The cached point light of a face: incoming light shaded for a white
+// The cached light of a face, point and bounced, shaded for a white
 // surface, from the pixel's level blended with the coarser levels: always
-// a little, and more while the entry has few samples. Black where nothing
+// a little, and more while an entry has few samples. Black where nothing
 // has been sampled yet.
-fn cached_point_light(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f32> {
-    var sum = vec3<f32>(0.0);
-    var remaining = 1.0;
-    for (var k = level; k <= MAX_LEVEL && remaining > 0.001; k++) {
-        let entry = cache_lookup(face_key(surface_cell(P, N, k), face, k));
-        if entry.a <= 0.0 {
+fn cached_light(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f32> {
+    var point_sum = vec3<f32>(0.0);
+    var point_left = 1.0;
+    var indirect_sum = vec3<f32>(0.0);
+    var indirect_left = 1.0;
+    for (var k = level; k <= MAX_LEVEL && (point_left > 0.001 || indirect_left > 0.001); k++) {
+        let idx = cache_find(face_key(surface_cell(P, N, k), face, k));
+        if idx == NO_ENTRY {
             continue;
         }
-        var share = min(entry.a / CONFIDENCE, 1.0);
-        if k == level {
+        let own = k == level;
+        let rg = unpack2x16float(light_cache[idx].radiance_rg);
+        let bn = unpack2x16float(light_cache[idx].radiance_bn);
+        var share = min(bn.y / CONFIDENCE, 1.0);
+        if own {
             share = min(share, 1.0 - PARENT_SHARE);
         }
-        let w = remaining * share;
-        sum += w * entry.rgb;
-        remaining -= w;
+        let w = point_left * share;
+        point_sum += w * vec3(rg, bn.x);
+        point_left -= w;
+        let irg = unpack2x16float(light_cache[idx].indirect_rg);
+        let ibn = unpack2x16float(light_cache[idx].indirect_bn);
+        var ishare = min(ibn.y / CONFIDENCE, 1.0);
+        if own {
+            ishare = min(ishare, 1.0 - PARENT_SHARE);
+        }
+        let iw = indirect_left * ishare;
+        indirect_sum += iw * vec3(irg, ibn.x);
+        indirect_left -= iw;
     }
-    return select(sum / (1.0 - remaining), vec3<f32>(0.0), remaining >= 0.999);
+    var result = vec3<f32>(0.0);
+    if point_left < 0.999 {
+        result += point_sum / (1.0 - point_left);
+    }
+    if indirect_left < 0.999 {
+        result += indirect_sum / (1.0 - indirect_left);
+    }
+    return result;
 }
 
 const FACE_NORMALS = array<vec3<f32>, 6>(
@@ -285,7 +308,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         view.view_from_world[3].z
     ), vec4(world_position, 1.0));
     let level = cache_level(view_z, pbr_input.is_orthographic);
-    let point_radiance = cached_point_light(world_position, normal, face, level) * g.rgb;
+    let point_radiance = cached_light(world_position, normal, face, level) * g.rgb;
     let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission);
     return main_pass_post_lighting_processing(pbr_input, lit);
 }

@@ -115,6 +115,12 @@ const FACES_PER_SLICE: u32 = 64u;
 // light instead, to check the estimate against. Only point lights are
 // handled here; the sun has its own mask and spot lights are shaded
 // directly.
+//
+// Each sample also traces one cosine-weighted bounce ray. Where it lands on
+// a voxel it reads that face's cached light (point and bounced, so bounces
+// chain across frames), colours it with the voxel's palette entry and adds
+// its emission; that goes into a second, indirect, average per entry. Rays
+// that miss contribute nothing yet: the sun and sky are not in the cache.
 
 struct Reservoir {
     // Light index into `clustered_lights`, or NO_LIGHT.
@@ -150,9 +156,12 @@ struct LightCacheEntry {
     weight_sum: f32,
     m: f32,
     w: f32,
-    // Accumulated radiance as packed halves: (r, g) and (b, frames).
+    // Accumulated point light as packed halves: (r, g) and (b, frames).
     radiance_rg: u32,
     radiance_bn: u32,
+    // Accumulated bounced light, likewise.
+    indirect_rg: u32,
+    indirect_bn: u32,
 }
 
 @group(3) @binding(0) var gbuffer: texture_2d<f32>;
@@ -193,6 +202,9 @@ const MAX_LEVEL: i32 = 3;
 // above which a face is split into cells.
 const LEVEL_PIXELS: f32 = 4.0;
 const SUBDIVIDE_PIXELS: f32 = 16.0;
+// Samples an entry needs before it is trusted on its own rather than
+// blended towards its parent. Matches the lighting shader.
+const CONFIDENCE: f32 = 8.0;
 // Cap on a reservoir's contribution weight, per light in reach. Moving
 // lights make the target of a reused sample drift between frames, and
 // weights computed against a stale target can grow without bound. Candidates
@@ -203,6 +215,13 @@ const MAX_WEIGHT_PER_LIGHT: f32 = 8.0;
 const SURFACE_OFFSET: f32 = 0.25;
 // Nudge past a cell boundary when entering the next traversal level.
 const EPS: f32 = 1e-3;
+// Longest bounce ray, in voxels.
+const MAX_BOUNCE_T: f32 = 256.0;
+
+// Where the last ray stopped: the solid voxel and the axis it was entered
+// along, kept by `advance` and `traverse_brick`.
+var<private> hit_cell: vec3<i32>;
+var<private> hit_axis: u32;
 
 // --- Voxel ray traversal -----------------------------------------------
 //
@@ -253,12 +272,15 @@ fn boundary_t(cell_min: vec3<f32>, cell_size: f32, origin: vec3<f32>, inv: vec3<
 fn advance(cell: ptr<function, vec3<i32>>, tmax: vec3<f32>, step: vec3<i32>) -> f32 {
     if tmax.x <= tmax.y && tmax.x <= tmax.z {
         (*cell).x += step.x;
+        hit_axis = 0u;
         return tmax.x;
     } else if tmax.y <= tmax.z {
         (*cell).y += step.y;
+        hit_axis = 1u;
         return tmax.y;
     }
     (*cell).z += step.z;
+    hit_axis = 2u;
     return tmax.z;
 }
 
@@ -283,6 +305,7 @@ fn traverse_brick(
             word_index = wi;
         }
         if ((word >> (bit & 31u)) & 1u) != 0u {
+            hit_cell = brick_min + v;
             return true;
         }
         let tmax = boundary_t(vec3<f32>(brick_min + v), 1.0, origin, inv, step);
@@ -452,6 +475,8 @@ fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
         light_cache[idx].w = 0.0;
         light_cache[idx].radiance_rg = 0u;
         light_cache[idx].radiance_bn = 0u;
+        light_cache[idx].indirect_rg = 0u;
+        light_cache[idx].indirect_bn = 0u;
         return true;
     }
     // Someone else claimed it meanwhile; it may even have been for us.
@@ -505,6 +530,126 @@ fn cache_accumulate(idx: u32, sample: vec3<f32>, any_lights: bool) -> vec3<f32> 
     light_cache[idx].radiance_bn = pack2x16float(vec2(value.b, frames));
     light_cache[idx].frame = params.frame;
     return value;
+}
+
+
+// Traces a ray and reports the solid voxel it stops in through `hit_cell`
+// and the face it entered through `hit_face`.
+fn ray_hit(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> bool {
+    let a = abs(dir);
+    hit_axis = select(select(2u, 1u, a.y >= a.z), 0u, a.x >= a.y && a.x >= a.z);
+    return ray_occluded(origin, dir, max_t);
+}
+
+// Face index (-X, +X, -Y, +Y, -Z, +Z) a ray along `dir` entered the voxel
+// it stopped in.
+fn hit_face(dir: vec3<f32>) -> u32 {
+    let positive = select(select(dir.z, dir.y, hit_axis == 1u), dir.x, hit_axis == 0u) > 0.0;
+    return hit_axis * 2u + select(1u, 0u, positive);
+}
+
+// Palette entry (linear colour, emission strength) of a solid voxel, or zero
+// when it is not resident.
+fn voxel_palette_entry(cell: vec3<i32>) -> vec4<f32> {
+    let slot = chunk_slot(cell >> vec3<u32>(5u));
+    if slot == NO_CHUNK {
+        return vec4<f32>(0.0);
+    }
+    let local = vec3<u32>(cell & vec3<i32>(31)) + vec3<u32>(1u);
+    let index = local.x + PADDED_SIZE * (local.y + PADDED_SIZE * local.z);
+    let word = voxels[chunks[slot].data_offset + (index >> 2u)];
+    let value = (word >> (8u * (index & 3u))) & 0xffu;
+    if value == 0u {
+        return vec4<f32>(0.0);
+    }
+    return palette[chunks[slot].palette_offset + value - 1u];
+}
+
+// A cache entry's index without claiming one, or NO_ENTRY.
+fn cache_find(key: vec2<u32>) -> u32 {
+    for (var i = 0u; i < PROBES; i++) {
+        let idx = (key.y + i) & params.cache_mask;
+        let k0 = atomicLoad(&light_cache[idx].key0);
+        if k0 == 0u {
+            return NO_ENTRY;
+        }
+        if k0 == key.x && light_cache[idx].key1 == key.y {
+            return idx;
+        }
+    }
+    return NO_ENTRY;
+}
+
+// Cached light (point plus bounced) arriving at a face, shaded for a white
+// surface, from the given level blended towards coarser ones while entries
+// have few samples. Mirrors the lighting shader's lookup.
+fn cached_incoming(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f32> {
+    var point_sum = vec3<f32>(0.0);
+    var point_left = 1.0;
+    var indirect_sum = vec3<f32>(0.0);
+    var indirect_left = 1.0;
+    for (var k = level; k <= MAX_LEVEL && (point_left > 0.001 || indirect_left > 0.001); k++) {
+        let idx = cache_find(face_key(surface_cell(P, N, k), face, k));
+        if idx == NO_ENTRY {
+            continue;
+        }
+        let rg = unpack2x16float(light_cache[idx].radiance_rg);
+        let bn = unpack2x16float(light_cache[idx].radiance_bn);
+        let w = point_left * min(bn.y / CONFIDENCE, 1.0);
+        point_sum += w * vec3(rg, bn.x);
+        point_left -= w;
+        let irg = unpack2x16float(light_cache[idx].indirect_rg);
+        let ibn = unpack2x16float(light_cache[idx].indirect_bn);
+        let iw = indirect_left * min(ibn.y / CONFIDENCE, 1.0);
+        indirect_sum += iw * vec3(irg, ibn.x);
+        indirect_left -= iw;
+    }
+    var result = vec3<f32>(0.0);
+    if point_left < 0.999 {
+        result += point_sum / (1.0 - point_left);
+    }
+    if indirect_left < 0.999 {
+        result += indirect_sum / (1.0 - indirect_left);
+    }
+    return result;
+}
+
+// Folds a bounce sample into an entry's indirect average.
+fn cache_accumulate_indirect(idx: u32, sample: vec3<f32>) {
+    let rg = unpack2x16float(light_cache[idx].indirect_rg);
+    let bn = unpack2x16float(light_cache[idx].indirect_bn);
+    let frames = min(bn.y + 1.0, ACCUMULATION);
+    let value = mix(vec3(rg, bn.x), sample, 1.0 / frames);
+    light_cache[idx].indirect_rg = pack2x16float(value.rg);
+    light_cache[idx].indirect_bn = pack2x16float(vec2(value.b, frames));
+}
+
+// One cosine-weighted bounce from a surface: the light leaving whatever
+// voxel face the ray lands on, from the cache, coloured by that voxel and
+// with its emission. Misses are black until the sun and sky join the cache.
+fn bounce_sample(P: vec3<f32>, N: vec3<f32>, rng: ptr<function, u32>) -> vec3<f32> {
+    let u1 = pcg(rng);
+    let u2 = pcg(rng);
+    let r = sqrt(u1);
+    let phi = 6.2831853 * u2;
+    // Face normals are axis aligned, so any other axis is a tangent.
+    let tangent = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(N.x) > 0.5);
+    let bitangent = cross(N, tangent);
+    let dir = tangent * (r * cos(phi)) + bitangent * (r * sin(phi)) + N * sqrt(max(1.0 - u1, 0.0));
+    let origin = P / voxel_view.voxel_size + N * SURFACE_OFFSET;
+    if !ray_hit(origin, dir, MAX_BOUNCE_T) {
+        return vec3<f32>(0.0);
+    }
+    let entry = voxel_palette_entry(hit_cell);
+    let face = hit_face(dir);
+    let hit_normal = FACE_NORMALS[face];
+    // Centre of the face that was hit, and how far away it is in voxels.
+    let hit_point = (vec3<f32>(hit_cell) + 0.5 + 0.5 * hit_normal) * voxel_view.voxel_size;
+    let distance = length(hit_point / voxel_view.voxel_size - origin);
+    let level = clamp(i32(floor(log2(max(distance, 1.0) / 8.0))), 0, MAX_LEVEL);
+    let incoming = cached_incoming(hit_point, hit_normal, face, level);
+    let emission = entry.rgb * select(0.0, entry.a, entry.a >= 1.0);
+    return entry.rgb * incoming + emission;
 }
 
 @fragment
@@ -647,7 +792,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         }
     }
 
-    // Fold the sample into this level's entry and the parent's.
+    // One bounce, read from the cache where it lands.
+    let bounce = bounce_sample(P, N, &rng);
+
+    // Fold the samples into this level's entry and the parent's.
     var value = sample;
     if idx != NO_ENTRY {
         light_cache[idx].light = r.light;
@@ -655,12 +803,14 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         light_cache[idx].m = r.m;
         light_cache[idx].w = r.w;
         value = cache_accumulate(idx, sample, count > 0u);
+        cache_accumulate_indirect(idx, bounce);
     }
     if level < MAX_LEVEL {
         let parent = cache_acquire(face_key(surface_cell(P, N, level + 1), face, level + 1));
         if parent != NO_ENTRY {
             cache_accumulate(parent, sample, count > 0u);
+            cache_accumulate_indirect(parent, bounce);
         }
     }
-    return vec4(value, 1.0);
+    return vec4(value + bounce, 1.0);
 }
