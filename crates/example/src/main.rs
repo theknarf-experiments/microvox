@@ -29,6 +29,10 @@
 //! `--no-settled-skip` samples every light cache cell every frame instead of
 //! leaving settled cells (64 frames averaged) to one sample in four while
 //! the lights stand still (for A/B comparisons),
+//! `--lod-pixels <n>` sets the distance LOD of the voxel geometry: a brick is
+//! drawn at full detail while its voxels cover at least n pixels (default
+//! 2), at half resolution down to n/2 pixels and at quarter resolution
+//! below that; `--no-lod` draws every brick at full detail (for A/B),
 //! `--low-dpi` renders the window at its logical size (a quarter of the
 //! pixels on a 2x display, scaled up by the OS),
 //! `--point-lights <n>` scatters n moving coloured point lights over the
@@ -114,6 +118,8 @@ struct Options {
     light_cache_entries: u32,
     /// Sample settled light cache cells only every fourth frame.
     settled_skip: bool,
+    /// Pixels a voxel must cover to be drawn at full detail; 0 disables LOD.
+    lod_pixels: f32,
     /// Render the window at its logical size instead of the display's
     /// physical pixels.
     low_dpi: bool,
@@ -173,6 +179,13 @@ fn parse_args() -> (bool, Scene, Options) {
             .and_then(|v| v.parse().ok())
             .unwrap_or(1 << 20),
         settled_skip: !args.iter().any(|a| a == "--no-settled-skip"),
+        lod_pixels: if args.iter().any(|a| a == "--no-lod") {
+            0.0
+        } else {
+            value_of("--lod-pixels")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2.0)
+        },
         low_dpi: args.iter().any(|a| a == "--low-dpi"),
         tonemapping: match value_of("--tonemapping").as_deref() {
             Some("tony") | None => Tonemapping::TonyMcMapface,
@@ -312,6 +325,7 @@ fn main() {
         reference_point_lights: std::env::args().any(|a| a == "--reference-lights"),
         light_cache_entries: options.light_cache_entries,
         settled_skip: options.settled_skip,
+        lod_pixels: options.lod_pixels,
         ..default()
     })
     .insert_resource(options)

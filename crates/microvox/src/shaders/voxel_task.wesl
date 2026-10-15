@@ -22,8 +22,11 @@ struct VoxelView {
     flags: u32,
     // Pixels per shadow mask texel along each axis.
     shadow_scale: u32,
-    _pad0: u32,
-    _pad1: u32,
+    // Pixels one world unit covers at distance one (perspective) or anywhere
+    // (orthographic), for picking a brick's LOD level.
+    lod_scale: f32,
+    // Pixels a voxel must cover to be drawn at level 0; 0 disables LOD.
+    lod_pixels: f32,
 }
 
 struct ChunkMeta {
@@ -37,12 +40,15 @@ struct ChunkMeta {
     palette_offset: u32,
     // Bricks with any solid voxel, one bit per brick.
     brick_occupancy: vec2<u32>,
-    _pad0: u32,
+    // Offset into `voxels` of the level-1 mip volume (18³ padded, 2³ voxels
+    // per entry), in words; the level-2 volume (10³ padded) follows it.
+    lod_offset: u32,
     _pad1: u32,
     // Visible faces per 8³ brick (bx + 4 * (by + 4 * bz)) and direction:
     // three words per brick holding 16-bit counts for directions
-    // (-X,+X), (-Y,+Y), (-Z,+Z).
-    brick_faces: array<u32, 192>,
+    // (-X,+X), (-Y,+Y), (-Z,+Z); 192 words for level 0, then the same for
+    // mip levels 1 and 2 (counted over their coarser voxels).
+    brick_faces: array<u32, 576>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as
@@ -50,13 +56,14 @@ struct ChunkMeta {
 struct TaskPayload {
     chunk_index: u32,
     slices_before: array<u32, 32>,
-    // Per brick, which of the six face directions to emit (one byte each).
+    // Per brick, which of the six face directions to emit (one byte each:
+    // the direction bits in the low six, the LOD level in the top two).
     dir_masks: array<u32, 16>,
 }
 
 // Bevy's mesh-view bind groups are at 0 and 1; the voxel world is group 2.
 @group(2) @binding(0) var<uniform> voxel_view: VoxelView;
-// Chunk slots; `chunks[s]` and `voxels[s * PADDED_WORDS..]` describe slot s.
+// Chunk slots; `chunks[s]` and `voxels[s * SLOT_WORDS..]` describe slot s.
 @group(2) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
 @group(2) @binding(2) var<storage, read> voxels: array<u32>;
 @group(2) @binding(3) var<storage, read> palette: array<vec4<f32>>;
@@ -114,11 +121,37 @@ fn visible_directions(brick_min: vec3<f32>, brick_max: vec3<f32>) -> u32 {
     return mask;
 }
 
-// Total faces of a brick in the given directions.
-fn masked_faces(chunk_index: u32, brick: u32, mask: u32) -> u32 {
+// LOD level of a brick from its projected size: level 0 while one voxel
+// covers `lod_pixels` pixels or more, level 1 (2³ voxels merged) down to half
+// that, level 2 (4³) below. The nearest point of the brick along the view
+// direction sets the size, so a brick is never coarser than its closest
+// voxel calls for.
+fn brick_level(brick_min: vec3<f32>, brick_max: vec3<f32>) -> u32 {
+    let lod_pixels = voxel_view.lod_pixels;
+    if lod_pixels <= 0.0 {
+        return 0u;
+    }
+    let voxel_size = voxel_view.voxel_size;
+    var voxel_px = voxel_size * voxel_view.lod_scale;
+    if voxel_view.orthographic == 0u {
+        let nearest = clamp(voxel_view.camera_position, brick_min, brick_max);
+        let depth = dot(nearest - voxel_view.camera_position, voxel_view.view_forward);
+        voxel_px /= max(depth, voxel_size);
+    }
+    if voxel_px >= lod_pixels {
+        return 0u;
+    }
+    if voxel_px >= 0.5 * lod_pixels {
+        return 1u;
+    }
+    return 2u;
+}
+
+// Total faces of a brick in the given directions at `level`.
+fn masked_faces(chunk_index: u32, brick: u32, level: u32, mask: u32) -> u32 {
     var faces = 0u;
     for (var pair = 0u; pair < 3u; pair++) {
-        let word = chunks[chunk_index].brick_faces[3u * brick + pair];
+        let word = chunks[chunk_index].brick_faces[192u * level + 3u * brick + pair];
         faces += select(0u, word & 0xffffu, (mask & (1u << (2u * pair))) != 0u);
         faces += select(0u, word >> 16u, (mask & (1u << (2u * pair + 1u))) != 0u);
     }
@@ -205,8 +238,9 @@ fn task(
     let brick_max = brick_min + vec3(f32(BRICK_SIZE) * voxel_size);
 
     let mask = visible_directions(brick_min, brick_max);
-    dir_masks[brick] = mask;
-    let faces = masked_faces(chunk_index, brick, mask);
+    let level = brick_level(brick_min, brick_max);
+    dir_masks[brick] = mask | (level << 6u);
+    let faces = masked_faces(chunk_index, brick, level, mask);
     var slices = (faces + FACES_PER_SLICE - 1u) / FACES_PER_SLICE;
     let in_view = slices > 0u && box_visible(brick_min, brick_max);
 

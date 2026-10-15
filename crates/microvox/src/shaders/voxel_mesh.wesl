@@ -22,8 +22,11 @@ struct VoxelView {
     flags: u32,
     // Pixels per shadow mask texel along each axis.
     shadow_scale: u32,
-    _pad0: u32,
-    _pad1: u32,
+    // Pixels one world unit covers at distance one (perspective) or anywhere
+    // (orthographic), for picking a brick's LOD level.
+    lod_scale: f32,
+    // Pixels a voxel must cover to be drawn at level 0; 0 disables LOD.
+    lod_pixels: f32,
 }
 
 struct ChunkMeta {
@@ -37,12 +40,15 @@ struct ChunkMeta {
     palette_offset: u32,
     // Bricks with any solid voxel, one bit per brick.
     brick_occupancy: vec2<u32>,
-    _pad0: u32,
+    // Offset into `voxels` of the level-1 mip volume (18³ padded, 2³ voxels
+    // per entry), in words; the level-2 volume (10³ padded) follows it.
+    lod_offset: u32,
     _pad1: u32,
     // Visible faces per 8³ brick (bx + 4 * (by + 4 * bz)) and direction:
     // three words per brick holding 16-bit counts for directions
-    // (-X,+X), (-Y,+Y), (-Z,+Z).
-    brick_faces: array<u32, 192>,
+    // (-X,+X), (-Y,+Y), (-Z,+Z); 192 words for level 0, then the same for
+    // mip levels 1 and 2 (counted over their coarser voxels).
+    brick_faces: array<u32, 576>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as
@@ -50,13 +56,14 @@ struct ChunkMeta {
 struct TaskPayload {
     chunk_index: u32,
     slices_before: array<u32, 32>,
-    // Per brick, which of the six face directions to emit (one byte each).
+    // Per brick, which of the six face directions to emit (one byte each:
+    // the direction bits in the low six, the LOD level in the top two).
     dir_masks: array<u32, 16>,
 }
 
 // Bevy's mesh-view bind groups are at 0 and 1; the voxel world is group 2.
 @group(2) @binding(0) var<uniform> voxel_view: VoxelView;
-// Chunk slots; `chunks[s]` and `voxels[s * PADDED_WORDS..]` describe slot s.
+// Chunk slots; `chunks[s]` and `voxels[s * SLOT_WORDS..]` describe slot s.
 @group(2) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
 @group(2) @binding(2) var<storage, read> voxels: array<u32>;
 @group(2) @binding(3) var<storage, read> palette: array<vec4<f32>>;
@@ -81,6 +88,8 @@ const CHUNK_SIZE: u32 = 32u;
 const PADDED_SIZE: u32 = 34u;
 const BRICK_SIZE: u32 = 8u;
 const FACES_PER_SLICE: u32 = 64u;
+// Words of the level-1 mip volume (18³ bytes); level 2 follows it.
+const MIP1_WORDS: u32 = 1458u;
 
 // Outputs are kept small on purpose: Metal caps mesh shader output at 16 KB
 // per workgroup and smaller outputs let more workgroups run at once. World
@@ -113,10 +122,11 @@ fn slice_start(brick: u32) -> u32 {
     return (payload.slices_before[brick >> 1u] >> (16u * (brick & 1u))) & 0xffffu;
 }
 var<workgroup> face_counts: array<u32, 64>;
-// The brick's 8³ voxels plus a one-voxel border, loaded once so neighbor
-// tests hit workgroup memory instead of the chunk. Stored as 100 rows
-// (y, z) of 12 bytes (three words) holding the 10 voxels along x.
-const CACHE_SIZE: u32 = 10u;
+// The brick's voxels (8³ at level 0, 4³ or 2³ at the mip levels) plus a
+// one-voxel border, loaded once so neighbor tests hit workgroup memory
+// instead of the chunk. Stored as up to 100 rows (y, z) of 12 bytes (three
+// words) holding up to 10 voxels along x; `cache_size` is the edge actually
+// used at the brick's level.
 const CACHE_ROW_WORDS: u32 = 3u;
 var<workgroup> brick_cache: array<u32, 300>;
 var<workgroup> group_sums: array<u32, 8>;
@@ -127,30 +137,24 @@ const FACE_NORMALS = array<vec3<i32>, 6>(
     vec3<i32>(0, 0, -1), vec3<i32>(0, 0, 1),
 );
 
-// Reads a voxel from the padded 34³ chunk grid.
-fn voxel_at(data_offset: u32, p: vec3<i32>) -> u32 {
-    let i = u32(p.x) + PADDED_SIZE * (u32(p.y) + PADDED_SIZE * u32(p.z));
-    let word = voxels[data_offset + (i >> 2u)];
-    return (word >> (8u * (i & 3u))) & 0xffu;
-}
-
-// Reads a voxel from the cached 10³ brick neighborhood (0..10 per axis;
-// 1..9 is the brick itself).
-fn cached_voxel(p: vec3<i32>) -> u32 {
-    let row = u32(p.y) + CACHE_SIZE * u32(p.z);
+// Reads a voxel from the cached brick neighborhood (0..cache_size per
+// axis; 1..cache_size - 1 is the brick itself).
+fn cached_voxel(p: vec3<i32>, cache_size: u32) -> u32 {
+    let row = u32(p.y) + cache_size * u32(p.z);
     let word = brick_cache[CACHE_ROW_WORDS * row + (u32(p.x) >> 2u)];
     return (word >> (8u * (u32(p.x) & 3u))) & 0xffu;
 }
 
-// Fills `brick_cache` cooperatively, one row of 10 voxels per thread pass:
-// four contiguous chunk words cover the row at any byte alignment.
-// `cache_origin` is the padded-chunk coordinate of the cache's corner.
-fn load_brick_cache(data_offset: u32, cache_origin: vec3<i32>, t: u32) {
-    for (var row = t; row < CACHE_SIZE * CACHE_SIZE; row += 64u) {
-        let y = cache_origin.y + i32(row % CACHE_SIZE);
-        let z = cache_origin.z + i32(row / CACHE_SIZE);
-        let first = u32(cache_origin.x) + PADDED_SIZE * (u32(y) + PADDED_SIZE * u32(z));
-        let base = data_offset + (first >> 2u);
+// Fills `brick_cache` cooperatively, one row of `cache_size` voxels per
+// thread pass: four contiguous words cover the row at any byte alignment.
+// `cache_origin` is the coordinate of the cache's corner in the level's
+// padded volume (edge `padded_size`) that starts at word `volume_offset`.
+fn load_brick_cache(volume_offset: u32, padded_size: u32, cache_size: u32, cache_origin: vec3<i32>, t: u32) {
+    for (var row = t; row < cache_size * cache_size; row += 64u) {
+        let y = cache_origin.y + i32(row % cache_size);
+        let z = cache_origin.z + i32(row / cache_size);
+        let first = u32(cache_origin.x) + padded_size * (u32(y) + padded_size * u32(z));
+        let base = volume_offset + (first >> 2u);
         let shift = 8u * (first & 3u);
         let w0 = voxels[base];
         let w1 = voxels[base + 1u];
@@ -214,9 +218,9 @@ fn emission_level(strength: f32) -> u32 {
 }
 
 // Emits one quad covering `run` voxels along x (only valid for faces whose
-// normal is not along x), starting at the voxel at `voxel_min` (in voxels
-// from the chunk origin). The primitive's `face` carries the emission level
-// in its upper bits.
+// normal is not along x), starting at the voxel at `voxel_min` (in voxels of
+// edge `size` from the chunk origin; at a mip level both are the level's).
+// The primitive's `face` carries the emission level in its upper bits.
 fn emit_face(slot: u32, origin: vec3<f32>, size: f32, voxel_min: vec3<i32>, run: u32, face: u32, color: u32, level: u32) {
     let axis = face >> 1u;
     let positive = (face & 1u) == 1u;
@@ -266,8 +270,9 @@ fn emit_face(slot: u32, origin: vec3<f32>, size: f32, voxel_min: vec3<i32>, run:
     mesh_output.primitives[pi + 1u].face = face_code;
 }
 
-// One workgroup per 64-face slice of a brick; thread t owns the 8 voxels
-// of the brick's row (y = t & 7, z = t >> 3).
+// One workgroup per 64-face slice of a brick; thread t owns the voxels of
+// the brick's row (y = t % edge, z = t / edge) at the brick's LOD level,
+// where the edge is 8, 4 or 2 voxels.
 @mesh(mesh_output)
 @payload(payload)
 @workgroup_size(64)
@@ -289,17 +294,30 @@ fn mesh(
     let face_end = face_begin + FACES_PER_SLICE;
 
     let chunk_index = payload.chunk_index;
-    let dir_mask = (payload.dir_masks[brick >> 2u] >> (8u * (brick & 3u))) & 0x3fu;
-    let data_offset = chunks[chunk_index].data_offset;
+    let brick_byte = (payload.dir_masks[brick >> 2u] >> (8u * (brick & 3u))) & 0xffu;
+    let dir_mask = brick_byte & 0x3fu;
+    let level = brick_byte >> 6u;
+    // The level's volume, voxel edge and brick edge; all uniform across the
+    // workgroup.
+    var volume_offset = chunks[chunk_index].data_offset;
+    if level == 1u {
+        volume_offset = chunks[chunk_index].lod_offset;
+    } else if level == 2u {
+        volume_offset = chunks[chunk_index].lod_offset + MIP1_WORDS;
+    }
+    let padded_size = (CHUNK_SIZE >> level) + 2u;
+    let edge = BRICK_SIZE >> level;
+    let cache_size = edge + 2u;
     let palette_offset = chunks[chunk_index].palette_offset;
     let origin = chunks[chunk_index].origin;
-    let voxel_size = voxel_view.voxel_size;
-    let brick_origin = vec3<i32>(i32(brick & 3u), i32((brick >> 2u) & 3u), i32(brick >> 4u)) * i32(BRICK_SIZE);
+    let voxel_size = voxel_view.voxel_size * f32(1u << level);
+    let brick_origin = vec3<i32>(i32(brick & 3u), i32((brick >> 2u) & 3u), i32(brick >> 4u)) * i32(edge);
     // Brick voxel (0,0,0) sits at padded coordinate brick_origin + 1, so the
     // cache (which starts one voxel earlier) begins at brick_origin.
-    load_brick_cache(data_offset, brick_origin, t);
+    load_brick_cache(volume_offset, padded_size, cache_size, brick_origin, t);
     workgroupBarrier();
-    let row = vec3<i32>(0, i32(t & 7u), i32(t >> 3u));
+    let owns_row = t < edge * edge;
+    let row = vec3<i32>(0, i32(t % edge), i32(t / edge));
 
     // Pass 1: count this thread's quads. Consecutive visible faces along x
     // with the same direction and color merge into one quad, except faces
@@ -308,15 +326,15 @@ fn mesh(
     // shader sliced by remain valid upper bounds.
     var my_count = 0u;
     for (var f = 0u; f < 6u; f++) {
-        if (dir_mask & (1u << f)) == 0u {
+        if (dir_mask & (1u << f)) == 0u || !owns_row {
             continue;
         }
         let mergeable = f >= 2u;
         var run_color = 0u;
-        for (var k = 0; k < 8; k++) {
+        for (var k = 0; k < i32(edge); k++) {
             let p = row + vec3<i32>(k, 0, 0) + vec3<i32>(1);
-            let v = cached_voxel(p);
-            let visible = v != 0u && cached_voxel(p + FACE_NORMALS[f]) == 0u;
+            let v = cached_voxel(p, cache_size);
+            let visible = v != 0u && cached_voxel(p + FACE_NORMALS[f], cache_size) == 0u;
             let key = select(0u, v, visible);
             if visible && !(mergeable && key == run_color) {
                 my_count += 1u;
@@ -339,7 +357,7 @@ fn mesh(
     // Pass 2: emit the quads that fall into this slice, enumerated exactly
     // as they were counted.
     var g = my_start;
-    if g >= face_end || g + my_count <= face_begin {
+    if !owns_row || g >= face_end || g + my_count <= face_begin {
         return;
     }
     for (var f = 0u; f < 6u; f++) {
@@ -351,14 +369,14 @@ fn mesh(
         var run_start = 0;
         var run_len = 0u;
         var run_voxel = 0u;
-        for (var k = 0; k <= 8; k++) {
+        for (var k = 0; k <= i32(edge); k++) {
             var visible = false;
             var v = 0u;
             var key = 0u;
-            if k < 8 {
+            if k < i32(edge) {
                 let p = row + vec3<i32>(k, 0, 0) + vec3<i32>(1);
-                v = cached_voxel(p);
-                visible = v != 0u && cached_voxel(p + FACE_NORMALS[f]) == 0u;
+                v = cached_voxel(p, cache_size);
+                visible = v != 0u && cached_voxel(p + FACE_NORMALS[f], cache_size) == 0u;
                 key = select(0u, v, visible);
             }
             let continues = visible && mergeable && key == run_color && run_len > 0u;

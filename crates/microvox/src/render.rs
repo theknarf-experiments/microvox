@@ -75,7 +75,8 @@ use bevy::shader::ShaderDefVal;
 use bytemuck::{Pod, Zeroable};
 
 use crate::chunk::{
-    BRICKS_PER_CHUNK, CHUNK_SIZE, ChunkData, FACES_PER_MESH_WORKGROUP, PADDED_WORDS, chunk_model_at,
+    BRICKS_PER_CHUNK, CHUNK_SIZE, ChunkData, FACES_PER_MESH_WORKGROUP, MIP_LEVELS, PADDED_WORDS,
+    SLOT_WORDS, chunk_model_at,
 };
 use crate::vox::VoxModel;
 
@@ -157,6 +158,13 @@ pub struct VoxelLighting {
     /// when the sun has turned since the cell last saw it. Off samples every
     /// cell every frame.
     pub settled_skip: bool,
+    /// Distance LOD of the voxel geometry: a brick is drawn at full detail
+    /// while one of its voxels covers at least this many pixels, at half
+    /// resolution (2³ voxels merged) down to half that, and at quarter
+    /// resolution below. Coarse levels are conservative (solid wherever any
+    /// child is), so nothing opens up at the seams. 0 draws everything at
+    /// full detail.
+    pub lod_pixels: f32,
 }
 
 impl Default for VoxelLighting {
@@ -169,6 +177,7 @@ impl Default for VoxelLighting {
             light_cache_entries: 1 << 20,
             reference_point_lights: false,
             settled_skip: true,
+            lod_pixels: 2.0,
         }
     }
 }
@@ -402,7 +411,7 @@ fn extract_volumes(
 
 // --- GPU data --------------------------------------------------------------
 
-/// Matches `ChunkMeta` in the shaders (816 bytes, 16-byte aligned).
+/// Matches `ChunkMeta` in the shaders (2352 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ChunkMetaGpu {
@@ -411,10 +420,13 @@ struct ChunkMetaGpu {
     coord: [i32; 3],
     palette_offset: u32,
     brick_occupancy: [u32; 2],
-    _pad: [u32; 2],
+    /// Offset of the level-1 mip volume into `voxels`, in words; level 2
+    /// follows it.
+    lod_offset: u32,
+    _pad: u32,
     /// Three words per brick: face counts for directions (0,1), (2,3), (4,5)
-    /// packed as 16-bit pairs.
-    brick_faces: [u32; 3 * BRICKS_PER_CHUNK],
+    /// packed as 16-bit pairs; level 0 first, then each mip level.
+    brick_faces: [u32; 3 * BRICKS_PER_CHUNK * (1 + MIP_LEVELS)],
 }
 
 /// Words of voxel occupancy bits per chunk slot (16 per brick).
@@ -437,7 +449,11 @@ struct VoxelViewUniform {
     orthographic: u32,
     flags: u32,
     shadow_scale: u32,
-    _pad: [u32; 2],
+    /// Pixels one world unit covers at distance one (perspective) or
+    /// anywhere (orthographic), for picking a brick's LOD level.
+    lod_scale: f32,
+    /// Pixels a voxel must cover to be drawn at level 0; 0 disables LOD.
+    lod_pixels: f32,
 }
 
 /// Page table entries without a chunk.
@@ -565,7 +581,7 @@ fn prepare_voxel_scene(
         }));
         scene.voxels = Some(render_device.create_buffer(&BufferDescriptor {
             label: Some("microvox_voxels"),
-            size: capacity as u64 * (PADDED_WORDS * 4) as u64,
+            size: capacity as u64 * (SLOT_WORDS * 4) as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
@@ -619,22 +635,25 @@ fn prepare_voxel_scene(
         }
         let run = &uploads[run_start..run_end];
         let mut metas: Vec<u8> = Vec::with_capacity(run.len() * size_of::<ChunkMetaGpu>());
-        let mut words: Vec<u32> = Vec::with_capacity(run.len() * PADDED_WORDS);
+        let mut words: Vec<u32> = Vec::with_capacity(run.len() * SLOT_WORDS);
         let mut bits: Vec<u32> = Vec::with_capacity(run.len() * BITS_WORDS);
         for (slot, coord) in run {
             let (_, slot_key) = scene.resident[coord];
             let (_, chunk) = desired[coord];
+            let data_offset = slot * SLOT_WORDS as u32;
             let meta = ChunkMetaGpu {
                 origin: (coord.as_vec3() * chunk_world).to_array(),
-                data_offset: slot * PADDED_WORDS as u32,
+                data_offset,
                 coord: coord.to_array(),
                 palette_offset: slot_key.palette_offset,
                 brick_occupancy: chunk.brick_occupancy,
-                _pad: [0; 2],
-                brick_faces: pack_brick_faces(&chunk.brick_faces),
+                lod_offset: data_offset + PADDED_WORDS as u32,
+                _pad: 0,
+                brick_faces: pack_brick_faces(chunk),
             };
             metas.extend_from_slice(bytemuck::bytes_of(&meta));
             words.extend_from_slice(&chunk.words);
+            words.extend_from_slice(&chunk.mip_words);
             bits.extend(chunk.voxel_bits.iter().flatten());
         }
         render_queue.write_buffer(
@@ -644,7 +663,7 @@ fn prepare_voxel_scene(
         );
         render_queue.write_buffer(
             voxels_buffer,
-            first_slot as u64 * (PADDED_WORDS * 4) as u64,
+            first_slot as u64 * (SLOT_WORDS * 4) as u64,
             bytemuck::cast_slice(&words),
         );
         render_queue.write_buffer(
@@ -720,11 +739,15 @@ fn prepare_voxel_scene(
     );
 }
 
-fn pack_brick_faces(faces: &[[u16; 6]; BRICKS_PER_CHUNK]) -> [u32; 3 * BRICKS_PER_CHUNK] {
-    let mut packed = [0u32; 3 * BRICKS_PER_CHUNK];
-    for (b, dirs) in faces.iter().enumerate() {
-        for pair in 0..3 {
-            packed[3 * b + pair] = dirs[2 * pair] as u32 | ((dirs[2 * pair + 1] as u32) << 16);
+fn pack_brick_faces(chunk: &ChunkData) -> [u32; 3 * BRICKS_PER_CHUNK * (1 + MIP_LEVELS)] {
+    let mut packed = [0u32; 3 * BRICKS_PER_CHUNK * (1 + MIP_LEVELS)];
+    let levels = std::iter::once(&chunk.brick_faces).chain(chunk.mip_faces.iter());
+    for (level, faces) in levels.enumerate() {
+        for (b, dirs) in faces.iter().enumerate() {
+            for pair in 0..3 {
+                packed[3 * (BRICKS_PER_CHUNK * level + b) + pair] =
+                    dirs[2 * pair] as u32 | ((dirs[2 * pair + 1] as u32) << 16);
+            }
         }
     }
     packed
@@ -1624,7 +1647,11 @@ fn prepare_voxel_view_bind_groups(
                 0
             },
             shadow_scale: lighting.shadow_scale.max(1),
-            _pad: [0; 2],
+            // `clip_from_view[1][1]` is 1 / tan(fov / 2) (or 2 / height for
+            // orthographic views): NDC per world unit at distance 1, which
+            // half the viewport height turns into pixels.
+            lod_scale: view.clip_from_view.y_axis.y * view.viewport.w as f32 * 0.5,
+            lod_pixels: lighting.lod_pixels.max(0.0),
         };
         let uniform_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("microvox_view_uniform"),

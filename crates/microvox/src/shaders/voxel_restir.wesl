@@ -31,8 +31,11 @@ struct VoxelView {
     flags: u32,
     // Pixels per shadow mask texel along each axis.
     shadow_scale: u32,
-    _pad0: u32,
-    _pad1: u32,
+    // Pixels one world unit covers at distance one (perspective) or anywhere
+    // (orthographic), for picking a brick's LOD level.
+    lod_scale: f32,
+    // Pixels a voxel must cover to be drawn at level 0; 0 disables LOD.
+    lod_pixels: f32,
 }
 
 struct ChunkMeta {
@@ -46,12 +49,15 @@ struct ChunkMeta {
     palette_offset: u32,
     // Bricks with any solid voxel, one bit per brick.
     brick_occupancy: vec2<u32>,
-    _pad0: u32,
+    // Offset into `voxels` of the level-1 mip volume (18³ padded, 2³ voxels
+    // per entry), in words; the level-2 volume (10³ padded) follows it.
+    lod_offset: u32,
     _pad1: u32,
     // Visible faces per 8³ brick (bx + 4 * (by + 4 * bz)) and direction:
     // three words per brick holding 16-bit counts for directions
-    // (-X,+X), (-Y,+Y), (-Z,+Z).
-    brick_faces: array<u32, 192>,
+    // (-X,+X), (-Y,+Y), (-Z,+Z); 192 words for level 0, then the same for
+    // mip levels 1 and 2 (counted over their coarser voxels).
+    brick_faces: array<u32, 576>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as
@@ -59,13 +65,14 @@ struct ChunkMeta {
 struct TaskPayload {
     chunk_index: u32,
     slices_before: array<u32, 32>,
-    // Per brick, which of the six face directions to emit (one byte each).
+    // Per brick, which of the six face directions to emit (one byte each:
+    // the direction bits in the low six, the LOD level in the top two).
     dir_masks: array<u32, 16>,
 }
 
 // Bevy's mesh-view bind groups are at 0 and 1; the voxel world is group 2.
 @group(2) @binding(0) var<uniform> voxel_view: VoxelView;
-// Chunk slots; `chunks[s]` and `voxels[s * PADDED_WORDS..]` describe slot s.
+// Chunk slots; `chunks[s]` and `voxels[s * SLOT_WORDS..]` describe slot s.
 @group(2) @binding(1) var<storage, read> chunks: array<ChunkMeta>;
 @group(2) @binding(2) var<storage, read> voxels: array<u32>;
 @group(2) @binding(3) var<storage, read> palette: array<vec4<f32>>;
