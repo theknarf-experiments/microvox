@@ -30,7 +30,8 @@
 //! voxelizer from the glTF's lights),
 //! `--no-atmosphere` drops the sky and its environment lighting,
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
-//! `--no-bloom` drops bloom, `--resolution WxH` sets the offscreen size
+//! `--no-bloom` drops bloom, `--tonemapping aces|agx|tony|filmic|reinhard|none`
+//! picks the tonemapping curve (default ACES), `--resolution WxH` sets the offscreen size
 //! (default 1920x1080) or the window's logical size (default: Bevy's), and
 //! `--no-vsync` lets a windowed run exceed the display refresh rate, all for
 //! benchmarking. The overlay shows the physical render resolution.
@@ -98,6 +99,8 @@ struct Options {
     time: f32,
     /// Spawn the point lights that come with the scene.
     scene_lights: bool,
+    /// Tonemapping curve applied to the HDR frame.
+    tonemapping: Tonemapping,
 }
 
 /// What the example shows.
@@ -150,6 +153,17 @@ fn parse_args() -> (bool, Scene, Options) {
             },
         ),
         scene_lights: !args.iter().any(|a| a == "--no-scene-lights"),
+        tonemapping: match value_of("--tonemapping").as_deref() {
+            Some("aces") | None => Tonemapping::AcesFitted,
+            Some("agx") => Tonemapping::AgX,
+            Some("tony") => Tonemapping::TonyMcMapface,
+            Some("filmic") => Tonemapping::BlenderFilmic,
+            Some("reinhard") => Tonemapping::ReinhardLuminance,
+            Some("none") => Tonemapping::None,
+            Some(other) => panic!(
+                "unknown --tonemapping {other}; use aces, agx, tony, filmic, reinhard or none"
+            ),
+        },
     };
     let value = |flag: &str| {
         args.iter()
@@ -358,7 +372,7 @@ fn setup(
         // range, and open up at night so the lamps show.
         Exposure { ev100: 13.0 },
         SunExposure::default(),
-        Tonemapping::AcesFitted,
+        options.tonemapping,
         Transform::from_xyz(-6.0, 7.0, 22.0).looking_at(Vec3::new(20.0, 3.0, 2.0), Vec3::Y),
     ));
     if options.bloom {
