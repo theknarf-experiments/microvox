@@ -115,12 +115,16 @@ struct LightCacheEntry {
     weight_sum: f32,
     m: f32,
     w: f32,
-    // Accumulated point light as packed halves: (r, g) and (b, frames).
+    // Accumulated point light as packed halves: (r, g) and (b, frames),
+    // with the sample variance of its luminance (half) and a count of
+    // consecutive outlying samples (u16) in `radiance_stats`.
     radiance_rg: u32,
     radiance_bn: u32,
+    radiance_stats: u32,
     // Accumulated bounced light, likewise.
     indirect_rg: u32,
     indirect_bn: u32,
+    indirect_stats: u32,
 }
 
 // What the sampling pass leaves per sample for the resolve pass.
@@ -197,8 +201,14 @@ const CANDIDATES: u32 = 8u;
 // a terrace strung with coloured lamps turns every voxel a different colour.
 // A little reuse keeps bright picks from being forgotten between frames.
 const HISTORY_CAP: f32 = 0.5;
-// Longest exponential average of the resolved radiance, in frames.
-const ACCUMULATION: f32 = 32.0;
+// Longest running average of the resolved light, in frames, the window it
+// drops back to when the samples disagree with it, and how many outlying
+// samples in a row that takes.
+const ACCUMULATION: f32 = 256.0;
+const RESET_FRAMES: f32 = 8.0;
+const OUTLIER_RUN: u32 = 4u;
+// Frames before the spread estimate is trusted enough to call outliers.
+const SETTLED_FRAMES: f32 = 32.0;
 // Light cache probing: slots tried after the home slot. Free slots and
 // entries unsampled for STALE_FRAMES are taken first; when none is found
 // the oldest probed entry is recycled, so a full cache replaces what was
@@ -453,31 +463,89 @@ fn cache_find(key: vec2<u32>) -> u32 {
     return NO_ENTRY;
 }
 
-// Folds a sample into an entry's running average and returns the average.
+// A running average with its bookkeeping: mean, frames averaged, the
+// sample variance of the luminance and how many samples in a row fell
+// outside the expected spread.
+struct Average {
+    mean: vec3<f32>,
+    frames: f32,
+    variance: f32,
+    outliers: u32,
+}
+
+fn unpack_average(rg: u32, bn: u32, stats: u32) -> Average {
+    let a = unpack2x16float(rg);
+    let b = unpack2x16float(bn);
+    return Average(vec3(a, b.x), b.y, unpack2x16float(stats).x, stats >> 16u);
+}
+
+fn pack_rg(avg: Average) -> u32 {
+    return pack2x16float(avg.mean.rg);
+}
+
+fn pack_bn(avg: Average) -> u32 {
+    return pack2x16float(vec2(avg.mean.b, avg.frames));
+}
+
+fn pack_stats(avg: Average) -> u32 {
+    return (pack2x16float(vec2(avg.variance, 0.0)) & 0xffffu) | (min(avg.outliers, 0xffffu) << 16u);
+}
+
+fn luminance(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// Folds a sample into a running average. The window grows up to
+// ACCUMULATION frames, so a settled value barely moves per sample, but
+// samples that keep landing outside the spread seen so far (a light that
+// went on or off) shrink the window again so the change shows quickly.
+fn average_update(avg: Average, sample: vec3<f32>) -> Average {
+    var a = avg;
+    let lum = luminance(sample);
+    let mean_lum = luminance(a.mean);
+    let deviation = (lum - mean_lum) * (lum - mean_lum);
+    let floor = 0.0025 * mean_lum * mean_lum + 1e-6;
+    if a.frames >= SETTLED_FRAMES && deviation > 9.0 * (a.variance + floor) {
+        a.outliers += 1u;
+        if a.outliers >= OUTLIER_RUN {
+            a.frames = RESET_FRAMES;
+            a.outliers = 0u;
+        }
+    } else {
+        a.outliers = 0u;
+    }
+    a.frames = min(a.frames + 1.0, ACCUMULATION);
+    a.mean = mix(a.mean, sample, 1.0 / a.frames);
+    a.variance = mix(a.variance, deviation, 1.0 / a.frames);
+    return a;
+}
+
+// Folds a sample into an entry's point light average and returns the mean.
 // With no lights in reach the average is cleared outright.
 fn cache_accumulate(idx: u32, sample: vec3<f32>, any_lights: bool) -> vec3<f32> {
-    let rg = unpack2x16float(light_cache[idx].radiance_rg);
-    let bn = unpack2x16float(light_cache[idx].radiance_bn);
-    var frames = 0.0;
-    var value = vec3<f32>(0.0);
+    var avg = Average(vec3<f32>(0.0), 0.0, 0.0, 0u);
     if any_lights {
-        frames = min(bn.y + 1.0, ACCUMULATION);
-        value = mix(vec3(rg, bn.x), sample, 1.0 / frames);
+        avg = average_update(
+            unpack_average(light_cache[idx].radiance_rg, light_cache[idx].radiance_bn, light_cache[idx].radiance_stats),
+            sample,
+        );
     }
-    light_cache[idx].radiance_rg = pack2x16float(value.rg);
-    light_cache[idx].radiance_bn = pack2x16float(vec2(value.b, frames));
+    light_cache[idx].radiance_rg = pack_rg(avg);
+    light_cache[idx].radiance_bn = pack_bn(avg);
+    light_cache[idx].radiance_stats = pack_stats(avg);
     light_cache[idx].frame = params.frame;
-    return value;
+    return avg.mean;
 }
 
 // Folds a bounce sample into an entry's indirect average.
 fn cache_accumulate_indirect(idx: u32, sample: vec3<f32>) {
-    let rg = unpack2x16float(light_cache[idx].indirect_rg);
-    let bn = unpack2x16float(light_cache[idx].indirect_bn);
-    let frames = min(bn.y + 1.0, ACCUMULATION);
-    let value = mix(vec3(rg, bn.x), sample, 1.0 / frames);
-    light_cache[idx].indirect_rg = pack2x16float(value.rg);
-    light_cache[idx].indirect_bn = pack2x16float(vec2(value.b, frames));
+    let avg = average_update(
+        unpack_average(light_cache[idx].indirect_rg, light_cache[idx].indirect_bn, light_cache[idx].indirect_stats),
+        sample,
+    );
+    light_cache[idx].indirect_rg = pack_rg(avg);
+    light_cache[idx].indirect_bn = pack_bn(avg);
+    light_cache[idx].indirect_stats = pack_stats(avg);
 }
 
 // Cached light (point plus bounced) arriving at a face, shaded for a white

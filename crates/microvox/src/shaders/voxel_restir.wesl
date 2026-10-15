@@ -157,12 +157,16 @@ struct LightCacheEntry {
     weight_sum: f32,
     m: f32,
     w: f32,
-    // Accumulated point light as packed halves: (r, g) and (b, frames).
+    // Accumulated point light as packed halves: (r, g) and (b, frames),
+    // with the sample variance of its luminance (half) and a count of
+    // consecutive outlying samples (u16) in `radiance_stats`.
     radiance_rg: u32,
     radiance_bn: u32,
+    radiance_stats: u32,
     // Accumulated bounced light, likewise.
     indirect_rg: u32,
     indirect_bn: u32,
+    indirect_stats: u32,
 }
 
 // What the sampling pass leaves per sample for the resolve pass.
@@ -241,8 +245,9 @@ const CANDIDATES: u32 = 8u;
 // a terrace strung with coloured lamps turns every voxel a different colour.
 // A little reuse keeps bright picks from being forgotten between frames.
 const HISTORY_CAP: f32 = 0.5;
-// Longest exponential average of the resolved radiance, in frames.
-const ACCUMULATION: f32 = 32.0;
+// Longest running average of the resolved light, in frames (the trace
+// shader does the averaging).
+const ACCUMULATION: f32 = 256.0;
 // Light cache probing: slots tried after the home slot. Free slots and
 // entries unsampled for STALE_FRAMES are taken first; when none is found
 // the oldest probed entry is recycled, so a full cache replaces what was
@@ -531,8 +536,10 @@ fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
         light_cache[idx].w = 0.0;
         light_cache[idx].radiance_rg = 0u;
         light_cache[idx].radiance_bn = 0u;
+        light_cache[idx].radiance_stats = 0u;
         light_cache[idx].indirect_rg = 0u;
         light_cache[idx].indirect_bn = 0u;
+        light_cache[idx].indirect_stats = 0u;
         return true;
     }
     // Someone else claimed it meanwhile; it may even have been for us.

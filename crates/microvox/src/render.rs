@@ -137,7 +137,7 @@ pub struct VoxelLighting {
     /// reads, so this only sets how many faces are refreshed per frame.
     pub restir_scale: u32,
     /// Voxel faces the light cache can hold at once; rounded up to a power
-    /// of two, 44 bytes each. Faces not seen for a while are recycled.
+    /// of two, 52 bytes each. Faces not seen for a while are recycled.
     pub light_cache_entries: u32,
     /// Shade every point light in reach with its own visibility ray instead
     /// of resampling: far slower, the reference ReSTIR is compared against.
@@ -985,7 +985,7 @@ struct RestirParams {
 }
 
 /// Matches `LightCacheEntry` in the shaders.
-const LIGHT_CACHE_ENTRY_BYTES: u64 = 44;
+const LIGHT_CACHE_ENTRY_BYTES: u64 = 52;
 
 /// The world-space light cache: a hash grid of voxel faces with their ReSTIR
 /// reservoir and accumulated point light radiance, shared by all views.

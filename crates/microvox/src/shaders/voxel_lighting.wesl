@@ -43,8 +43,10 @@ struct LightCacheEntry {
     w: f32,
     radiance_rg: u32,
     radiance_bn: u32,
+    radiance_stats: u32,
     indirect_rg: u32,
     indirect_bn: u32,
+    indirect_stats: u32,
 }
 
 const PROBES: u32 = 16u;
