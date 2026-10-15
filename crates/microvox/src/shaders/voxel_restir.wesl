@@ -124,11 +124,23 @@ const FACES_PER_SLICE: u32 = 64u;
 // handled here; the sun has its own mask and spot lights are shaded
 // directly.
 //
-// Each sample also traces one cosine-weighted bounce ray. Where it lands on
-// a voxel it reads that face's cached light (point and bounced, so bounces
-// chain across frames), colours it with the voxel's palette entry and adds
-// its emission; that goes into a second, indirect, average per entry. Rays
-// that miss contribute nothing yet: the sun and sky are not in the cache.
+// Each sample also traces one cosine-weighted bounce ray (a burst of them
+// the first time a cell is sampled). Where it lands on a voxel it reads
+// that face's cached light (point, bounced, sun and sky, so bounces chain
+// across frames) and colours it with the voxel's palette entry; that goes
+// into a second, indirect, average per entry. Rays that miss count towards
+// the cell's sky visibility, which scales the analytic sky light in the
+// lighting pass: the sky itself is never sampled into the cache, so a
+// freshly revealed face is lit by the full sky at once instead of by a
+// few lit-or-dark rays.
+//
+// What a pixel reads is a display value per entry, blended up the levels
+// by the samples pooled behind each and staged against the cell's
+// stand-in (every light in reach, unshadowed): the stand-in alone, then
+// the stand-in shaded by the cached luminance, then the cached colour.
+// A moving player therefore sees smooth, unshadowed lamps on new faces
+// that gain their shadows over the next second, never the first noisy
+// samples.
 
 struct Reservoir {
     // Light index into `clustered_lights`, or NO_LIGHT.
@@ -156,7 +168,8 @@ struct RestirParams {
     sun_up: u32,
     // Non-zero: settled cache cells are sampled only every fourth frame.
     settled_skip: u32,
-    _pad0: u32,
+    // Capacity of the ray buffers; rays past it are dropped.
+    max_rays: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -214,6 +227,18 @@ struct LightCacheEntry {
     sacc_b: atomic<u32>,
     sacc_n: atomic<u32>,
     sun_vis: u32,
+    // Share of the cell's bounce rays that reached the sky (cosine
+    // weighted) as a running average (visibility, frames), and this
+    // frame's misses in ACC_SCALE units.
+    sky_vn: u32,
+    vacc_miss: atomic<u32>,
+    // Samples folded into the entry so far, counting what the levels below
+    // pooled into it: the confidence behind its averages.
+    pooled: u32,
+    // Every point light in reach of the cell, unshadowed, on a white
+    // surface: what the cell shows until its samples are trusted.
+    standin_rg: u32,
+    standin_bn: u32,
 }
 
 // Sun visibility tags: a light index in the low 16 bits, a hash of the
@@ -250,10 +275,8 @@ struct SampleState {
     // already final.
     point_ray: u32,
     bounce_ray: u32,
-    // Sky radiance along the bounce ray, used if it misses everything.
-    sky_r: f32,
-    sky_g: f32,
-    sky_b: f32,
+    // Bounce rays queued back to back from `bounce_ray`.
+    bounce_count: u32,
     // Sun ray index (NO_RAY, RAY_RESOLVED or a ray), the sun's unshadowed
     // light on a white surface, and the visibility tag to record.
     sun_ray: u32,
@@ -288,6 +311,9 @@ struct RayQueue {
     bin_count: array<atomic<u32>, BINS>,
     bin_offset: array<u32, BINS>,
     bin_fill: array<atomic<u32>, BINS>,
+    // Sky irradiance on a white surface per face normal, written by the
+    // sampling pass each frame, for bounce rays that land on a face.
+    sky: array<vec4<f32>, 6>,
 }
 
 const NO_RAY: u32 = 0xffffffffu;
@@ -332,6 +358,8 @@ const HISTORY_CAP: f32 = 0.5;
 // a cell traces bounce rays only every other frame.
 const ACCUMULATION: f32 = 256.0;
 const BOUNCE_SETTLED_FRAMES: f32 = 32.0;
+// Bounce rays a cell traces the first time it is sampled.
+const FRESH_BOUNCE_RAYS: u32 = 8u;
 // Frames of point light a cell needs before it counts as settled. A settled
 // cell (this many frames averaged, its bounce settled, the sun where the
 // cell last saw it) is sampled only every SETTLED_PERIOD frames, in turns
@@ -649,6 +677,11 @@ fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
         atomicStore(&light_cache[idx].sacc_b, 0u);
         atomicStore(&light_cache[idx].sacc_n, 0u);
         light_cache[idx].sun_vis = 0u;
+        light_cache[idx].sky_vn = 0u;
+        atomicStore(&light_cache[idx].vacc_miss, 0u);
+        light_cache[idx].pooled = 0u;
+        light_cache[idx].standin_rg = 0u;
+        light_cache[idx].standin_bn = 0u;
         light_keys[idx].display_rg = 0u;
         light_keys[idx].display_bn = 0u;
         atomicStore(&light_cache[idx].acc_r, 0u);
@@ -675,6 +708,13 @@ fn average_step(rg: u32, bn: u32, frame_mean: vec3<f32>) -> vec2<u32> {
     return vec2(pack2x16float(mean.rg), pack2x16float(vec2(mean.b, frames)));
 }
 
+// The same for a single value.
+fn average_step1(vn: u32, value: f32) -> u32 {
+    let a = unpack2x16float(vn);
+    let frames = min(a.y + 1.0, ACCUMULATION);
+    return pack2x16float(vec2(mix(a.x, value, 1.0 / frames), frames));
+}
+
 // Folds the samples the resolve pass summed into an entry last frame into
 // its averages, once per frame: the first sample to touch the entry this
 // frame takes the sums.
@@ -697,6 +737,7 @@ fn cache_merge(idx: u32, parent: u32) -> bool {
         light_cache[idx].radiance_bn = packed.y;
         // Frames sampled so far: the index into the cell's sample sequence.
         light_cache[idx].radiance_stats += 1u;
+        light_cache[idx].pooled = min(light_cache[idx].pooled + n, 0xffffu);
         if parent != NO_ENTRY {
             let s = vec3<u32>(min(sum, vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
             atomicAdd(&light_cache[parent].acc_r, s.r);
@@ -733,44 +774,139 @@ fn cache_merge(idx: u32, parent: u32) -> bool {
         let packed = average_step(light_cache[idx].indirect_rg, light_cache[idx].indirect_bn, sum);
         light_cache[idx].indirect_rg = packed.x;
         light_cache[idx].indirect_bn = packed.y;
+        let misses = f32(atomicExchange(&light_cache[idx].vacc_miss, 0u)) / (ACC_SCALE * f32(m));
+        light_cache[idx].sky_vn = average_step1(light_cache[idx].sky_vn, misses);
         if parent != NO_ENTRY {
             let s = vec3<u32>(min(sum, vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
             atomicAdd(&light_cache[parent].iacc_r, s.r);
             atomicAdd(&light_cache[parent].iacc_g, s.g);
             atomicAdd(&light_cache[parent].iacc_b, s.b);
             atomicAdd(&light_cache[parent].iacc_n, 1u);
+            atomicAdd(&light_cache[parent].vacc_miss, u32(misses * ACC_SCALE));
         }
     }
     return true;
 }
 
-// An entry's point and bounced light and the smaller of their sample
-// counts, or zero for NO_ENTRY.
-fn entry_light(idx: u32) -> vec4<f32> {
+// The display word's high half: a valid bit, the entry's confidence (7 bits)
+// and its sky visibility (8 bits); the low half is the blue channel.
+fn pack_display_bn(b: f32, sky: f32, confidence: f32) -> u32 {
+    let hi = 1u | (u32(clamp(confidence, 0.0, 1.0) * 127.0 + 0.5) << 1u) | (u32(clamp(sky, 0.0, 1.0) * 255.0 + 0.5) << 8u);
+    return (pack2x16float(vec2(b, 0.0)) & 0xffffu) | (hi << 16u);
+}
+fn display_valid(w: u32) -> bool {
+    return (w >> 16u) != 0u;
+}
+fn display_sky(w: u32) -> f32 {
+    return f32((w >> 24u) & 0xffu) / 255.0;
+}
+fn display_confidence(w: u32) -> f32 {
+    return f32((w >> 17u) & 0x7fu) / 127.0;
+}
+fn display_b(w: u32) -> f32 {
+    return unpack2x16float(w & 0xffffu).x;
+}
+
+// An entry's point light and the samples pooled behind it, or zero for
+// NO_ENTRY; an entry without bounced light yet is not trusted at all.
+fn entry_point(idx: u32) -> vec4<f32> {
     if idx == NO_ENTRY {
         return vec4<f32>(0.0);
     }
     let rg = unpack2x16float(light_cache[idx].radiance_rg);
     let bn = unpack2x16float(light_cache[idx].radiance_bn);
-    let irg = unpack2x16float(light_cache[idx].indirect_rg);
     let ibn = unpack2x16float(light_cache[idx].indirect_bn);
-    return vec4(vec3(rg, bn.x) + vec3(irg, ibn.x), min(bn.y, ibn.y));
+    return vec4(vec3(rg, bn.x), select(0.0, f32(light_cache[idx].pooled), ibn.y > 0.0));
 }
 
-// Writes what pixels on `idx` should see: its own light blended with the
-// parent's by confidence, the parent always keeping PARENT_SHARE.
-fn cache_display(idx: u32, parent: u32) {
-    let own = entry_light(idx);
-    let up = entry_light(parent);
-    var own_w = min(min(own.a / CONFIDENCE, 1.0), 1.0 - PARENT_SHARE);
-    var up_w = (1.0 - own_w) * min(up.a / CONFIDENCE, 1.0);
-    let total = own_w + up_w;
-    var value = own.rgb;
+// The same for its bounced light.
+fn entry_indirect(idx: u32) -> vec4<f32> {
+    if idx == NO_ENTRY {
+        return vec4<f32>(0.0);
+    }
+    let irg = unpack2x16float(light_cache[idx].indirect_rg);
+    let ibn = unpack2x16float(light_cache[idx].indirect_bn);
+    return vec4(vec3(irg, ibn.x), select(0.0, f32(light_cache[idx].pooled), ibn.y > 0.0));
+}
+
+// An entry's sky visibility and the samples pooled behind it, or
+// unoccluded with no samples for NO_ENTRY.
+fn entry_sky(idx: u32) -> vec2<f32> {
+    if idx == NO_ENTRY {
+        return vec2(1.0, 0.0);
+    }
+    let sky = unpack2x16float(light_cache[idx].sky_vn);
+    return vec2(sky.x, select(0.0, f32(light_cache[idx].pooled), sky.y > 0.0));
+}
+
+// Entries of a cell and the levels above it, bottom up.
+const CHAIN: i32 = 5;
+// Pooled samples a level needs before it is trusted on its own in the
+// display blend; with fewer, the levels above it fill in.
+const CONFIDENCE_SAMPLES: f32 = 128.0;
+// Pooled samples behind a cell's blend before its luminance is trusted as
+// the shade on the stand-in, and before its colour is trusted outright.
+const RATIO_SAMPLES: f32 = 32.0;
+const FULL_SAMPLES: f32 = 512.0;
+
+// Blends a quantity up the chain by confidence: each level takes what the
+// ones below could not vouch for, the cell itself leaving at least
+// PARENT_SHARE to them. Returns the blend and the weight behind it.
+fn chain_blend(values: array<vec4<f32>, CHAIN>) -> vec4<f32> {
+    var left = 1.0;
+    var sum = vec3<f32>(0.0);
+    var total = 0.0;
+    for (var j = 0; j < CHAIN; j++) {
+        var w = left * min(values[j].a / CONFIDENCE_SAMPLES, 1.0);
+        if j == 0 {
+            w = min(w, 1.0 - PARENT_SHARE);
+        }
+        sum += w * values[j].rgb;
+        total += w;
+        left -= w;
+    }
     if total > 0.0 {
-        value = (own.rgb * own_w + up.rgb * up_w) / total;
+        return vec4(sum / total, total);
+    }
+    return vec4<f32>(0.0);
+}
+
+// Writes what pixels on the cell at the bottom of `chain` should see.
+// Point light goes through three stages as samples pool up: the stand-in
+// (every light unshadowed), then the stand-in shaded by the cached
+// luminance ratio (the colour and falloff stay analytic, so a few noisy
+// samples only darken), then the cached colour itself, never brighter
+// than the stand-in.
+fn cache_display(chain: array<u32, CHAIN>) {
+    let idx = chain[0];
+    var points: array<vec4<f32>, CHAIN>;
+    var indirects: array<vec4<f32>, CHAIN>;
+    var skies: array<vec4<f32>, CHAIN>;
+    for (var j = 0; j < CHAIN; j++) {
+        points[j] = entry_point(chain[j]);
+        indirects[j] = entry_indirect(chain[j]);
+        let sky = entry_sky(chain[j]);
+        skies[j] = vec4(sky.x, 0.0, 0.0, sky.y);
+    }
+    let point = chain_blend(points);
+    let indirect = chain_blend(indirects);
+    let sky = chain_blend(skies);
+    let standin = vec3(unpack2x16float(light_cache[idx].standin_rg), unpack2x16float(light_cache[idx].standin_bn).x);
+    // Weight behind the blends, in pooled samples: the chain's weights are
+    // fractions of CONFIDENCE_SAMPLES.
+    let point_samples = point.a * CONFIDENCE_SAMPLES;
+    let ratio = clamp(luminance(point.rgb) / max(luminance(standin), 1e-4), 0.0, 1.0);
+    let shaded = standin * mix(1.0, ratio, min(point_samples / RATIO_SAMPLES, 1.0));
+    let full = min(point_samples / FULL_SAMPLES, 1.0);
+    let point_value = mix(shaded, min(point.rgb, standin), full);
+    let indirect_value = indirect.rgb * min(indirect.a * CONFIDENCE_SAMPLES / RATIO_SAMPLES, 1.0);
+    let value = point_value + indirect_value;
+    var sky_value = 1.0;
+    if sky.a > 0.0 {
+        sky_value = sky.x;
     }
     light_keys[idx].display_rg = pack2x16float(value.rg);
-    light_keys[idx].display_bn = pack2x16float(vec2(value.b, 1.0));
+    light_keys[idx].display_bn = pack_display_bn(value.b, sky_value, full);
 }
 
 // The cache entry of a face, claiming a free or stale slot (and emptying
@@ -887,29 +1023,31 @@ fn cell_shift(cell: vec3<i32>) -> f32 {
 // Longest sun ray, in voxels.
 const MAX_SHADOW_T: f32 = 4096.0;
 
-// Radiance of the view's environment map (the frozen sky) in a direction;
-// black for views without one.
+// Irradiance of the view's environment map (the frozen sky) on a white
+// diffuse surface with the given normal; black for views without one.
 @if(!ENVIRONMENT_MAP)
-fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
+fn sky_irradiance(n: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.0);
 }
 @if(ENVIRONMENT_MAP && MULTIPLE_LIGHT_PROBES_IN_ARRAY)
-fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
+fn sky_irradiance(n: vec3<f32>) -> vec3<f32> {
     let i = view_bindings::light_probes.view_cubemap_index;
     if i < 0 {
         return vec3<f32>(0.0);
     }
-    let d = quat_rotate(view_bindings::light_probes.view_rotation, dir);
-    return textureSampleLevel(view_bindings::specular_environment_maps[i], view_bindings::environment_map_sampler, d, 1.0).rgb
+    var d = quat_rotate(view_bindings::light_probes.view_rotation, n);
+    d.z = -d.z;
+    return textureSampleLevel(view_bindings::diffuse_environment_maps[i], view_bindings::environment_map_sampler, d, 0.0).rgb
         * view_bindings::light_probes.intensity_for_view;
 }
 @if(ENVIRONMENT_MAP && !MULTIPLE_LIGHT_PROBES_IN_ARRAY)
-fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
+fn sky_irradiance(n: vec3<f32>) -> vec3<f32> {
     if view_bindings::light_probes.view_cubemap_index < 0 {
         return vec3<f32>(0.0);
     }
-    let d = quat_rotate(view_bindings::light_probes.view_rotation, dir);
-    return textureSampleLevel(view_bindings::specular_environment_map, view_bindings::environment_map_sampler, d, 1.0).rgb
+    var d = quat_rotate(view_bindings::light_probes.view_rotation, n);
+    d.z = -d.z;
+    return textureSampleLevel(view_bindings::diffuse_environment_map, view_bindings::environment_map_sampler, d, 0.0).rgb
         * view_bindings::light_probes.intensity_for_view;
 }
 
@@ -946,6 +1084,10 @@ fn origin_bucket(origin: vec3<f32>) -> u32 {
 // Appends a ray for the trace shader and returns its index.
 fn queue_ray(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> u32 {
     let index = atomicAdd(&queue.count, 1u);
+    // Past the buffers: the sample keeps its unshadowed value this frame.
+    if index >= params.max_rays {
+        return RAY_RESOLVED;
+    }
     let bin = ray_bin(dir) * ORIGIN_BUCKETS + origin_bucket(origin);
     atomicAdd(&queue.bin_count[bin], 1u);
     rays[index] = Ray(origin, max_t, dir, bin);
@@ -959,6 +1101,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // shows gets its turn to be sampled.
     let rpx = vec2<i32>(in.position.xy);
     let sample_index = u32(rpx.y) * params.width + u32(rpx.x);
+    // Six fragments a frame refresh the sky table bounce rays read.
+    if rpx.y == 0 && rpx.x < 6 {
+        queue.sky[rpx.x] = vec4(sky_irradiance(FACE_NORMALS[rpx.x]), 0.0);
+    }
     let scale = i32(params.scale);
     let dims = vec2<i32>(textureDimensions(gbuffer));
     let jitter = lowbias32((u32(rpx.x) * 0x9E3779B1u) ^ lowbias32((u32(rpx.y) * 0x85EBCA77u) ^ params.frame));
@@ -967,7 +1113,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let g = textureLoad(gbuffer, px, 0);
     let depth = textureLoad(depth_texture, px, 0);
     if g.a == 0.0 {
-        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
+        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0u, NO_RAY, 0.0, 0.0, 0.0, 0u);
         return vec4<f32>(0.0);
     }
 
@@ -1008,24 +1154,48 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
     let first = ranges.first_point_light_index_offset;
     let count = ranges.first_spot_light_index_offset - first;
+    // Every light in reach, unshadowed: the cell's stand-in while its
+    // samples are few, refreshed each sample so moving lights follow.
+    var standin = vec3<f32>(0.0);
+    for (var i = first; i < first + count; i++) {
+        standin += lighting::point_light(clustering::get_clusterable_object_id(i), &input, true, true);
+    }
 
     // The entry for this pixel's level, and its state so far.
     let level = cache_level(view_z, is_orthographic);
     let cell = surface_cell(P, N, level);
     let key = face_key(cell, face, level);
     let idx = cache_acquire(key);
-    var parent = NO_ENTRY;
-    if level < MAX_LEVEL {
-        parent = cache_acquire(face_key(surface_cell(P, N, level + 1), face, level + 1));
+    // The chain of coarser entries above the cell, up to MAX_LEVEL: each
+    // level pools the frame means of the level below, so the top of the
+    // chain converges within a few frames of a face being revealed and
+    // stands in for the cell until its own samples arrive.
+    var chain = array<u32, CHAIN>(idx, NO_ENTRY, NO_ENTRY, NO_ENTRY, NO_ENTRY);
+    for (var j = 1; j < CHAIN; j++) {
+        if level + j > MAX_LEVEL || chain[j - 1] == NO_ENTRY {
+            break;
+        }
+        chain[j] = cache_acquire(face_key(surface_cell(P, N, level + j), face, level + j));
+    }
+    let parent = chain[1];
+    if idx != NO_ENTRY {
+        light_cache[idx].standin_rg = pack2x16float(standin.rg);
+        light_cache[idx].standin_bn = pack2x16float(vec2(standin.b, 1.0));
     }
     // Fold last frame's samples in, once per entry per frame, and refresh
     // what pixels on the cell see.
-    if parent != NO_ENTRY {
-        let _merged = cache_merge(parent, NO_ENTRY);
+    for (var j = CHAIN - 1; j >= 0; j--) {
+        if chain[j] == NO_ENTRY {
+            continue;
+        }
+        var up = NO_ENTRY;
+        if j + 1 < CHAIN {
+            up = chain[j + 1];
+        }
+        let _merged = cache_merge(chain[j], up);
     }
     if idx != NO_ENTRY {
-        let _merged = cache_merge(idx, parent);
-        cache_display(idx, parent);
+        cache_display(chain);
     }
     var history = Reservoir(NO_LIGHT, 0.0, 0.0, 0.0);
     if idx != NO_ENTRY {
@@ -1036,7 +1206,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             light_cache[idx].w,
         );
     }
-    var state = SampleState(0.0, 0.0, 0.0, idx, parent, u32(count > 0u), NO_RAY, NO_RAY, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
+    var state = SampleState(0.0, 0.0, 0.0, idx, parent, u32(count > 0u), NO_RAY, NO_RAY, 0u, NO_RAY, 0.0, 0.0, 0.0, 0u);
     let origin = P / voxel_view.voxel_size + N * SURFACE_OFFSET;
 
     // Reference: every light in reach, each traced here and now.
@@ -1174,7 +1344,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             && sun_tag == 0u;
     }
     if settled && ((params.frame + key.y) % SETTLED_PERIOD) != 0u {
-        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
+        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0u, NO_RAY, 0.0, 0.0, 0.0, 0u);
         return vec4(unshadowed, 1.0);
     }
 
@@ -1203,20 +1373,38 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         samples[sample_index] = state;
         return vec4(unshadowed, 1.0);
     }
-    let u1 = u_bounce.x;
-    let u2 = u_bounce.y;
-    let rad = sqrt(u1);
-    let phi = 6.2831853 * u2;
+    // A fresh cell traces a burst of bounce rays so its sky visibility and
+    // bounced light start from several samples rather than one lit-or-dark
+    // ray; after that, one ray a frame. The rays are allocated back to back.
+    var burst = 1u;
+    if idx != NO_ENTRY && unpack2x16float(light_cache[idx].indirect_bn).y == 0.0 {
+        burst = FRESH_BOUNCE_RAYS;
+    }
+    let ray_first = atomicAdd(&queue.count, burst);
+    var queued = 0u;
     // Face normals are axis aligned, so any other axis is a tangent.
     let tangent = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(N.x) > 0.5);
     let bitangent = cross(N, tangent);
-    let bounce_dir = tangent * (rad * cos(phi)) + bitangent * (rad * sin(phi)) + N * sqrt(max(1.0 - u1, 0.0));
-    state.bounce_ray = queue_ray(origin, bounce_dir, MAX_BOUNCE_T);
-    // What the ray would see if it left the world: the sky.
-    let sky = sky_radiance(bounce_dir);
-    state.sky_r = sky.r;
-    state.sky_g = sky.g;
-    state.sky_b = sky.b;
+    for (var k = 0u; k < burst; k++) {
+        if ray_first + k >= params.max_rays {
+            break;
+        }
+        var u = u_bounce;
+        if k > 0u {
+            u = fract(vec2(sobol_owen(sequence + k, 0u, seed), sobol_owen(sequence + k, 1u, seed)) + shift);
+        }
+        let rad = sqrt(u.x);
+        let phi = 6.2831853 * u.y;
+        let bounce_dir = tangent * (rad * cos(phi)) + bitangent * (rad * sin(phi)) + N * sqrt(max(1.0 - u.x, 0.0));
+        let bin = ray_bin(bounce_dir) * ORIGIN_BUCKETS + origin_bucket(origin);
+        atomicAdd(&queue.bin_count[bin], 1u);
+        rays[ray_first + k] = Ray(origin, MAX_BOUNCE_T, bounce_dir, bin);
+        queued += 1u;
+    }
+    if queued > 0u {
+        state.bounce_ray = ray_first;
+        state.bounce_count = queued;
+    }
 
     samples[sample_index] = state;
     return vec4(unshadowed, 1.0);

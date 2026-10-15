@@ -111,7 +111,8 @@ struct RestirParams {
     reference: u32,
     sun_up: u32,
     settled_skip: u32,
-    _pad0: u32,
+    // Capacity of the ray buffers; rays past it are dropped.
+    max_rays: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -169,6 +170,18 @@ struct LightCacheEntry {
     sacc_b: atomic<u32>,
     sacc_n: atomic<u32>,
     sun_vis: u32,
+    // Share of the cell's bounce rays that reached the sky (cosine
+    // weighted) as a running average (visibility, frames), and this
+    // frame's misses in ACC_SCALE units.
+    sky_vn: u32,
+    vacc_miss: atomic<u32>,
+    // Samples folded into the entry so far, counting what the levels below
+    // pooled into it: the confidence behind its averages.
+    pooled: u32,
+    // Every point light in reach of the cell, unshadowed, on a white
+    // surface: what the cell shows until its samples are trusted.
+    standin_rg: u32,
+    standin_bn: u32,
 }
 
 // Sun visibility tags: a light index in the low 16 bits, a hash of the
@@ -205,10 +218,8 @@ struct SampleState {
     // already final.
     point_ray: u32,
     bounce_ray: u32,
-    // Sky radiance along the bounce ray, used if it misses everything.
-    sky_r: f32,
-    sky_g: f32,
-    sky_b: f32,
+    // Bounce rays queued back to back from `bounce_ray`.
+    bounce_count: u32,
     // Sun ray index (NO_RAY, RAY_RESOLVED or a ray), the sun's unshadowed
     // light on a white surface, and the visibility tag to record.
     sun_ray: u32,
@@ -243,6 +254,9 @@ struct RayQueue {
     bin_count: array<atomic<u32>, BINS>,
     bin_offset: array<u32, BINS>,
     bin_fill: array<atomic<u32>, BINS>,
+    // Sky irradiance on a white surface per face normal, written by the
+    // sampling pass each frame, for bounce rays that land on a face.
+    sky: array<vec4<f32>, 6>,
 }
 
 const NO_RAY: u32 = 0xffffffffu;
@@ -540,6 +554,26 @@ fn cache_find(key: vec2<u32>) -> u32 {
     return NO_ENTRY;
 }
 
+
+// The display word's high half: a valid bit, the entry's confidence (7 bits)
+// and its sky visibility (8 bits); the low half is the blue channel.
+fn pack_display_bn(b: f32, sky: f32, confidence: f32) -> u32 {
+    let hi = 1u | (u32(clamp(confidence, 0.0, 1.0) * 127.0 + 0.5) << 1u) | (u32(clamp(sky, 0.0, 1.0) * 255.0 + 0.5) << 8u);
+    return (pack2x16float(vec2(b, 0.0)) & 0xffffu) | (hi << 16u);
+}
+fn display_valid(w: u32) -> bool {
+    return (w >> 16u) != 0u;
+}
+fn display_sky(w: u32) -> f32 {
+    return f32((w >> 24u) & 0xffu) / 255.0;
+}
+fn display_confidence(w: u32) -> f32 {
+    return f32((w >> 17u) & 0x7fu) / 127.0;
+}
+fn display_b(w: u32) -> f32 {
+    return unpack2x16float(w & 0xffffu).x;
+}
+
 // Adds a sample to an entry's per-frame sums; the sampling pass folds the
 // frame's mean into the running average next frame. An entry's very first
 // sample is also written straight into its average, so a freshly revealed
@@ -548,9 +582,9 @@ fn cache_add(idx: u32, sample: vec3<f32>) {
     if unpack2x16float(light_cache[idx].radiance_bn).y == 0.0 {
         light_cache[idx].radiance_rg = pack2x16float(sample.rg);
         light_cache[idx].radiance_bn = pack2x16float(vec2(sample.b, 1.0));
-        if unpack2x16float(light_keys[idx].display_bn).y == 0.0 {
+        if !display_valid(light_keys[idx].display_bn) {
             light_keys[idx].display_rg = pack2x16float(sample.rg);
-            light_keys[idx].display_bn = pack2x16float(vec2(sample.b, 1.0));
+            light_keys[idx].display_bn = pack_display_bn(sample.b, 1.0, 0.0);
         }
     }
     let s = vec3<u32>(clamp(sample, vec3<f32>(0.0), vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
@@ -572,16 +606,20 @@ fn cache_add_sun(idx: u32, sample: vec3<f32>) {
     atomicAdd(&light_cache[idx].sacc_n, 1u);
 }
 
-fn cache_add_indirect(idx: u32, sample: vec3<f32>) {
+// `sample` is the mean of `count` bounce rays, `misses` of which reached
+// the sky.
+fn cache_add_indirect(idx: u32, sample: vec3<f32>, count: u32, misses: u32) {
     if unpack2x16float(light_cache[idx].indirect_bn).y == 0.0 {
         light_cache[idx].indirect_rg = pack2x16float(sample.rg);
         light_cache[idx].indirect_bn = pack2x16float(vec2(sample.b, 1.0));
+        light_cache[idx].sky_vn = pack2x16float(vec2(f32(misses) / f32(max(count, 1u)), 1.0));
     }
-    let s = vec3<u32>(clamp(sample, vec3<f32>(0.0), vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
+    let s = vec3<u32>(clamp(sample, vec3<f32>(0.0), vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE) * count;
     atomicAdd(&light_cache[idx].iacc_r, s.r);
     atomicAdd(&light_cache[idx].iacc_g, s.g);
     atomicAdd(&light_cache[idx].iacc_b, s.b);
-    atomicAdd(&light_cache[idx].iacc_n, 1u);
+    atomicAdd(&light_cache[idx].iacc_n, count);
+    atomicAdd(&light_cache[idx].vacc_miss, misses * u32(ACC_SCALE));
 }
 
 // Cached light (point plus bounced) arriving at a face, shaded for a white
@@ -592,17 +630,20 @@ fn cached_incoming(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f3
     // lighting pass uses: one probe.
     let direct = cache_find(face_key(surface_cell(P, N, level), face, level));
     if direct != NO_ENTRY {
-        let bn = unpack2x16float(light_keys[direct].display_bn);
-        if bn.y > 0.0 {
+        let bn = light_keys[direct].display_bn;
+        if display_valid(bn) {
             let srg = unpack2x16float(light_cache[direct].sun_rg);
             let sbn = unpack2x16float(light_cache[direct].sun_bn);
-            return vec3(unpack2x16float(light_keys[direct].display_rg), bn.x) + vec3(srg, sbn.x);
+            return vec3(unpack2x16float(light_keys[direct].display_rg), display_b(bn)) + vec3(srg, sbn.x)
+                + queue.sky[face].rgb * display_sky(bn);
         }
     }
     var point_sum = vec3<f32>(0.0);
     var point_left = 1.0;
     var indirect_sum = vec3<f32>(0.0);
     var indirect_left = 1.0;
+    var sky_sum = 0.0;
+    var sky_left = 1.0;
     for (var k = level; k <= MAX_LEVEL && (point_left > 0.001 || indirect_left > 0.001); k++) {
         let idx = cache_find(face_key(surface_cell(P, N, k), face, k));
         if idx == NO_ENTRY {
@@ -618,8 +659,13 @@ fn cached_incoming(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f3
         let iw = indirect_left * min(ibn.y / CONFIDENCE, 1.0);
         indirect_sum += iw * vec3(irg, ibn.x);
         indirect_left -= iw;
+        let sv = unpack2x16float(light_cache[idx].sky_vn);
+        let sw = sky_left * min(sv.y / CONFIDENCE, 1.0);
+        sky_sum += sw * sv.x;
+        sky_left -= sw;
     }
-    var result = vec3<f32>(0.0);
+    // Sky on the face: unoccluded until any entry has sampled it.
+    var result = queue.sky[face].rgb * select(1.0, sky_sum / (1.0 - sky_left), sky_left < 0.999);
     if point_left < 0.999 {
         result += point_sum / (1.0 - point_left);
     }
@@ -693,7 +739,7 @@ fn scan(@builtin(local_invocation_index) t: u32) {
 @compute @workgroup_size(64)
 fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
-    if i >= atomicLoad(&queue.count) {
+    if i >= min(atomicLoad(&queue.count), params.max_rays) {
         return;
     }
     let bin = rays[i].bin;
@@ -705,7 +751,7 @@ fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
 @compute @workgroup_size(64)
 fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
-    if i >= atomicLoad(&queue.count) {
+    if i >= min(atomicLoad(&queue.count), params.max_rays) {
         return;
     }
     let ray_index = sorted[i];
@@ -725,10 +771,11 @@ fn entered_face(dir: vec3<f32>, axis: u32) -> u32 {
 }
 
 // Light leaving the voxel face a bounce ray stopped in, from the cache,
-// coloured by that voxel; or the sky, if it stopped nowhere.
-fn bounce_light(ray: Ray, result: RayResult, sky: vec3<f32>) -> vec3<f32> {
+// coloured by that voxel; nothing if it stopped nowhere (the caller counts
+// the miss as sky visibility).
+fn bounce_light(ray: Ray, result: RayResult) -> vec3<f32> {
     if (result.axis_hit & HIT) == 0u {
-        return sky;
+        return vec3<f32>(0.0);
     }
     let entry = voxel_palette_entry(result.cell);
     let face = entered_face(ray.dir, result.axis_hit & 0xffu);
@@ -763,10 +810,19 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
         point = vec3<f32>(0.0);
     }
     var bounce = vec3<f32>(0.0);
-    var bounced = false;
+    var bounces = 0u;
+    var misses = 0u;
     if state.bounce_ray != NO_RAY {
-        bounce = bounce_light(rays[state.bounce_ray], results[state.bounce_ray], vec3(state.sky_r, state.sky_g, state.sky_b));
-        bounced = true;
+        for (var k = 0u; k < state.bounce_count; k++) {
+            let ray = state.bounce_ray + k;
+            if (results[ray].axis_hit & HIT) == 0u {
+                misses += 1u;
+            } else {
+                bounce += bounce_light(rays[ray], results[ray]);
+            }
+        }
+        bounces = state.bounce_count;
+        bounce /= f32(max(bounces, 1u));
     }
     var sun = vec3(state.sun_r, state.sun_g, state.sun_b);
     var sun_sampled = state.sun_ray != NO_RAY;
@@ -779,8 +835,8 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if state.entry != NO_ENTRY {
         cache_add(state.entry, point);
-        if bounced {
-            cache_add_indirect(state.entry, bounce);
+        if bounces > 0u {
+            cache_add_indirect(state.entry, bounce, bounces, misses);
         }
         if sun_sampled {
             cache_add_sun(state.entry, sun);

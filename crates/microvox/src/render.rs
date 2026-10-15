@@ -1026,13 +1026,14 @@ struct RestirParams {
     reference: u32,
     sun_up: u32,
     settled_skip: u32,
-    _pad: [u32; 3],
+    max_rays: u32,
+    _pad: [u32; 2],
 }
 
 /// Match `LightKey` and `LightCacheEntry` in the shaders: the hot half every
 /// probe touches, and the rest.
 const LIGHT_KEY_BYTES: u64 = 16;
-const LIGHT_CACHE_ENTRY_BYTES: u64 = 100;
+const LIGHT_CACHE_ENTRY_BYTES: u64 = 120;
 
 /// The world-space light cache: a hash grid of voxel faces with their ReSTIR
 /// reservoir and accumulated point light radiance, shared by all views.
@@ -1702,12 +1703,14 @@ struct VoxelViewInputs {
 struct VoxelRestirFrame(u32);
 
 /// Matches the trace shader's structs and bin count.
-const SAMPLE_STATE_BYTES: u64 = 68;
+const SAMPLE_STATE_BYTES: u64 = 56;
 const RAY_BYTES: u64 = 32;
 const RAY_RESULT_BYTES: u64 = 16;
-const RAYS_PER_SAMPLE: u64 = 3;
+// Point and sun rays plus the average bounce burst; the shaders drop rays
+// past the buffers (a fresh cell asks for eight).
+const RAYS_PER_SAMPLE: u64 = 6;
 const RAY_BINS: u64 = 6144;
-const RAY_QUEUE_BYTES: u64 = 16 + RAY_BINS * 4 * 3;
+const RAY_QUEUE_BYTES: u64 = 16 + RAY_BINS * 4 * 3 + 6 * 16;
 
 /// Buffers handing rays from the ReSTIR sampling pass to the trace compute
 /// passes, sized for a view's sampling grid.
@@ -1805,7 +1808,8 @@ fn prepare_voxel_view_inputs(
                 reference: lighting.reference_point_lights as u32,
                 sun_up: sun_up as u32,
                 settled_skip: (lighting.settled_skip && !light_cache.lights_moving) as u32,
-                _pad: [0; 3],
+                max_rays: restir_size.x * restir_size.y * RAYS_PER_SAMPLE as u32,
+                _pad: [0; 2],
             }),
             usage: BufferUsages::UNIFORM,
         });

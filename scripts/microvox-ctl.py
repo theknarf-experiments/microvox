@@ -6,6 +6,8 @@ Usage:
   microvox-ctl.py [--port N] wait [--timeout S]          wait until all volumes are ready
   microvox-ctl.py [--port N] camera X Y Z [--look-at X Y Z]
   microvox-ctl.py [--port N] screenshot PATH [--timeout S]
+  microvox-ctl.py [--port N] fly X Y Z --to X Y Z --look-at X Y Z [--seconds S] [--steps N] [--shot PATH]
+                                                         move the camera like a player and screenshot on arrival
   microvox-ctl.py [--port N] exit
   microvox-ctl.py [--port N] rpc METHOD [JSON_PARAMS]     raw request, e.g. world.query
 """
@@ -67,6 +69,14 @@ def main():
     p = sub.add_parser("camera")
     p.add_argument("position", type=float, nargs=3)
     p.add_argument("--look-at", type=float, nargs=3)
+    p = sub.add_parser("fly")
+    p.add_argument("start", type=float, nargs=3)
+    p.add_argument("--to", type=float, nargs=3, required=True)
+    p.add_argument("--look-at", type=float, nargs=3, required=True)
+    p.add_argument("--seconds", type=float, default=3.0, help="flight time")
+    p.add_argument("--steps", type=int, default=60)
+    p.add_argument("--shot", help="screenshot taken the frame the camera arrives, no settling")
+    p.add_argument("--timeout", type=float, default=30)
     p = sub.add_parser("screenshot")
     p.add_argument("path")
     p.add_argument("--timeout", type=float, default=30)
@@ -85,6 +95,22 @@ def main():
         if args.look_at:
             params["look_at"] = args.look_at
         result = rpc(args.port, "microvox/camera", params)
+    elif args.command == "fly":
+        # What a moving player sees: the camera steps along a straight path
+        # and the screenshot is requested the moment it arrives.
+        for i in range(args.steps + 1):
+            t = i / args.steps
+            position = [a + (b - a) * t for a, b in zip(args.start, args.to)]
+            rpc(args.port, "microvox/camera", {"position": position, "look_at": args.look_at})
+            if i < args.steps:
+                time.sleep(args.seconds / args.steps)
+        result = {"position": args.to}
+        if args.shot:
+            path = os.path.abspath(args.shot)
+            if os.path.exists(path):
+                os.remove(path)
+            result = rpc(args.port, "microvox/screenshot", {"path": path})
+            wait_file(path, args.timeout)
     elif args.command == "screenshot":
         path = os.path.abspath(args.path)
         if os.path.exists(path):

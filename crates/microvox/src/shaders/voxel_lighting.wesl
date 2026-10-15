@@ -32,7 +32,8 @@ struct RestirParams {
     reference: u32,
     sun_up: u32,
     settled_skip: u32,
-    _pad0: u32,
+    // Capacity of the ray buffers; rays past it are dropped.
+    max_rays: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -42,6 +43,26 @@ struct LightKey {
     key1: u32,
     display_rg: u32,
     display_bn: u32,
+}
+
+
+// The display word's high half: a valid bit, the entry's confidence (7 bits)
+// and its sky visibility (8 bits); the low half is the blue channel.
+fn pack_display_bn(b: f32, sky: f32, confidence: f32) -> u32 {
+    let hi = 1u | (u32(clamp(confidence, 0.0, 1.0) * 127.0 + 0.5) << 1u) | (u32(clamp(sky, 0.0, 1.0) * 255.0 + 0.5) << 8u);
+    return (pack2x16float(vec2(b, 0.0)) & 0xffffu) | (hi << 16u);
+}
+fn display_valid(w: u32) -> bool {
+    return (w >> 16u) != 0u;
+}
+fn display_sky(w: u32) -> f32 {
+    return f32((w >> 24u) & 0xffu) / 255.0;
+}
+fn display_confidence(w: u32) -> f32 {
+    return f32((w >> 17u) & 0x7fu) / 127.0;
+}
+fn display_b(w: u32) -> f32 {
+    return unpack2x16float(w & 0xffffu).x;
 }
 
 const PROBES: u32 = 16u;
@@ -127,7 +148,7 @@ fn emission_strength(level: u32) -> f32 {
     return select(0.0, exp2(f32(level) / 2.0), level > 0u);
 }
 
-fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>, emission: vec3<f32>, use_environment: bool) -> vec4<f32> {
+fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>, emission: vec3<f32>, sky_visibility: f32) -> vec4<f32> {
     let base_color = in.material.base_color;
     let metallic = in.material.metallic;
     let perceptual_roughness = in.material.perceptual_roughness;
@@ -175,13 +196,12 @@ fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>, emis
     }
 
     var indirect = vec3<f32>(0.0);
-    // The light cache carries sky and bounced light with visibility; the
-    // unoccluded environment map only stands in for faces it has not seen.
+    // Sky light is the environment map scaled by the face's cached sky
+    // visibility (unoccluded until the cache has sampled it); the cache
+    // itself carries point and bounced light.
     @if(ENVIRONMENT_MAP) {
-        if use_environment {
-            let env = environment_map::environment_map_light(&lighting_input, &ranges, false);
-            indirect += env.diffuse + env.specular;
-        }
+        let env = environment_map::environment_map_light(&lighting_input, &ranges, false);
+        indirect += (env.diffuse + env.specular) * sky_visibility;
     }
     indirect += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, vec3<f32>(1.0));
 
@@ -227,9 +247,9 @@ fn upsample(tex: texture_2d<f32>, px: vec2<i32>, depth: f32, face: f32) -> vec4<
     return select(nearest, sum / weight_sum, weight_sum > 0.0);
 }
 
-// The brightest few point lights in reach of a pixel, without visibility,
-// for a white surface. A stand-in for faces the light cache has not seen.
-const FALLBACK_LIGHTS: u32 = 4u;
+// Every point light in reach of a pixel, without visibility, for a white
+// surface: a stand-in for faces the light cache has not seen at all (the
+// cache carries its own stand-in once a face has an entry).
 
 fn unshadowed_point_lights(in: PbrInput) -> vec3<f32> {
     var input: lighting::LightingInput;
@@ -254,7 +274,7 @@ fn unshadowed_point_lights(in: PbrInput) -> vec3<f32> {
     let cluster_index = clustering::view_fragment_cluster_index(in.frag_coord.xy, view_z, in.is_orthographic);
     var ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
     var sum = vec3<f32>(0.0);
-    let end = min(ranges.first_spot_light_index_offset, ranges.first_point_light_index_offset + FALLBACK_LIGHTS);
+    let end = ranges.first_spot_light_index_offset;
     for (var i = ranges.first_point_light_index_offset; i < end; i++) {
         let light = clustering::get_clusterable_object_id(i);
         sum += lighting::point_light(light, &input, true, true);
@@ -310,23 +330,24 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // revealed) falls back to the parent levels, then to unshadowed lights.
     var found = false;
     var point_radiance = vec3<f32>(0.0);
+    var sky_visibility = 1.0;
     for (var k = level; k <= MAX_LEVEL && !found; k++) {
         let idx = cache_find(face_key(surface_cell(world_position, normal, k), face, k));
         if idx == NO_ENTRY {
             continue;
         }
-        let bn = unpack2x16float(light_keys[idx].display_bn);
-        if bn.y > 0.0 {
-            point_radiance = vec3(unpack2x16float(light_keys[idx].display_rg), bn.x) * g.rgb;
+        let bn = light_keys[idx].display_bn;
+        if display_valid(bn) {
+            point_radiance = vec3(unpack2x16float(light_keys[idx].display_rg), display_b(bn)) * g.rgb;
+            sky_visibility = display_sky(bn);
             found = true;
         }
     }
     if !found {
-        // Nothing cached for this face yet (it was just revealed): shade the
-        // nearest point lights unshadowed rather than show black until the
-        // sampling pass gets to it.
+        // No entry for this face yet (revealed this frame): every point
+        // light in reach, unshadowed, until the sampling pass gets to it.
         point_radiance = unshadowed_point_lights(pbr_input) * g.rgb;
     }
-    let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission, !found);
+    let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission, sky_visibility);
     return main_pass_post_lighting_processing(pbr_input, lit);
 }
