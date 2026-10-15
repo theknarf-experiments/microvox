@@ -25,6 +25,7 @@
 //! `--restir-scale <n>` samples point lights once per n² pixels (default 2),
 //! `--reference-lights` shades every point light in reach with its own
 //! visibility ray instead of resampling (slow; a reference to compare against),
+//! `--light-cache-entries <n>` sizes the world-space light cache (default 1M),
 //! `--point-lights <n>` scatters n moving coloured point lights over the
 //! loaded voxels, `--time <hour>` starts the day cycle at that hour (default
 //! 15, `--night` is midnight), `--no-scene-lights` leaves out the point
@@ -104,6 +105,8 @@ struct Options {
     scene_lights: bool,
     /// Tonemapping curve applied to the HDR frame.
     tonemapping: Tonemapping,
+    /// Voxel faces the light cache holds.
+    light_cache_entries: u32,
 }
 
 /// What the example shows.
@@ -156,6 +159,9 @@ fn parse_args() -> (bool, Scene, Options) {
             },
         ),
         scene_lights: !args.iter().any(|a| a == "--no-scene-lights"),
+        light_cache_entries: value_of("--light-cache-entries")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1 << 20),
         tonemapping: match value_of("--tonemapping").as_deref() {
             Some("tony") | None => Tonemapping::TonyMcMapface,
             Some("aces") => Tonemapping::AcesFitted,
@@ -283,7 +289,7 @@ fn main() {
         shadow_scale: options.shadow_scale,
         restir_scale: options.restir_scale,
         reference_point_lights: std::env::args().any(|a| a == "--reference-lights"),
-        ..default()
+        light_cache_entries: options.light_cache_entries,
     })
     .insert_resource(options)
     .add_systems(Startup, setup)
