@@ -201,17 +201,12 @@ const CANDIDATES: u32 = 8u;
 // a terrace strung with coloured lamps turns every voxel a different colour.
 // A little reuse keeps bright picks from being forgotten between frames.
 const HISTORY_CAP: f32 = 0.5;
-// Longest running average of the resolved light, in frames, and the window
-// it drops back to when the recent samples disagree with it.
+// Longest running average of the resolved light, in frames. A lighting
+// change fades in over this many frames; change detectors that shrink the
+// window were tried and rejected, since a cell that is lit on some samples
+// and shadowed on others (and a parent entry fed by many cells) trips them
+// and jumps.
 const ACCUMULATION: f32 = 256.0;
-const RESET_FRAMES: f32 = 8.0;
-// A short average of recent samples runs alongside; once the long one has
-// settled, the two differing by more than this many standard deviations of
-// a sample marks a real change rather than noise.
-const SHORT_WINDOW: f32 = 32.0;
-const SETTLED_FRAMES: f32 = 64.0;
-// ...in standard errors of the difference between the two averages.
-const CHANGE_SIGMA: f32 = 8.0;
 // Light cache probing: slots tried after the home slot. Free slots and
 // entries unsampled for STALE_FRAMES are taken first; when none is found
 // the oldest probed entry is recycled, so a full cache replaces what was
@@ -466,21 +461,19 @@ fn cache_find(key: vec2<u32>) -> u32 {
     return NO_ENTRY;
 }
 
-// A running average with its bookkeeping: mean, frames averaged, the
-// sample variance of the luminance and a short average of recent
-// luminance.
+// A running average: mean and frames averaged. The stats word is kept for
+// the luminance variance, which nothing reads yet.
 struct Average {
     mean: vec3<f32>,
     frames: f32,
     variance: f32,
-    short: f32,
 }
 
 fn unpack_average(rg: u32, bn: u32, stats: u32) -> Average {
     let a = unpack2x16float(rg);
     let b = unpack2x16float(bn);
     let c = unpack2x16float(stats);
-    return Average(vec3(a, b.x), b.y, c.x, c.y);
+    return Average(vec3(a, b.x), b.y, c.x);
 }
 
 fn pack_rg(avg: Average) -> u32 {
@@ -492,7 +485,7 @@ fn pack_bn(avg: Average) -> u32 {
 }
 
 fn pack_stats(avg: Average) -> u32 {
-    return pack2x16float(vec2(avg.variance, avg.short));
+    return pack2x16float(vec2(avg.variance, 0.0));
 }
 
 fn luminance(c: vec3<f32>) -> f32 {
@@ -500,25 +493,12 @@ fn luminance(c: vec3<f32>) -> f32 {
 }
 
 // Folds a sample into a running average. The window grows up to
-// ACCUMULATION frames, so a settled value barely moves per sample. A short
-// average of the recent samples runs alongside; when it drifts away from
-// the long one by more than the sample spread allows (a light that went on
-// or off), the window shrinks again so the change shows quickly. Single
-// odd samples, normal on a cell that is sometimes lit and sometimes not,
-// do not trigger it.
+// ACCUMULATION frames, so a settled value barely moves per sample.
 fn average_update(avg: Average, sample: vec3<f32>) -> Average {
     var a = avg;
     let lum = luminance(sample);
     let mean_lum = luminance(a.mean);
     let deviation = (lum - mean_lum) * (lum - mean_lum);
-    a.short = mix(a.short, lum, 1.0 / min(a.frames + 1.0, SHORT_WINDOW));
-    if a.frames >= SETTLED_FRAMES {
-        let sigma = sqrt(a.variance) + 0.05 * mean_lum + 1e-4;
-        let standard_error = sigma * sqrt(1.0 / SHORT_WINDOW + 1.0 / a.frames);
-        if abs(a.short - mean_lum) > CHANGE_SIGMA * standard_error {
-            a.frames = RESET_FRAMES;
-        }
-    }
     a.frames = min(a.frames + 1.0, ACCUMULATION);
     a.mean = mix(a.mean, sample, 1.0 / a.frames);
     a.variance = mix(a.variance, deviation, 1.0 / a.frames);
@@ -528,7 +508,7 @@ fn average_update(avg: Average, sample: vec3<f32>) -> Average {
 // Folds a sample into an entry's point light average and returns the mean.
 // With no lights in reach the average is cleared outright.
 fn cache_accumulate(idx: u32, sample: vec3<f32>, any_lights: bool) -> vec3<f32> {
-    var avg = Average(vec3<f32>(0.0), 0.0, 0.0, 0.0);
+    var avg = Average(vec3<f32>(0.0), 0.0, 0.0);
     if any_lights {
         avg = average_update(
             unpack_average(light_cache[idx].radiance_rg, light_cache[idx].radiance_bn, light_cache[idx].radiance_stats),

@@ -59,7 +59,7 @@ const SUBDIVIDE_PIXELS: f32 = 16.0;
 const CONFIDENCE: f32 = 8.0;
 // Share of a pixel's lighting that always comes from the coarser levels,
 // so neighbouring voxels share part of their value and flicker less.
-const PARENT_SHARE: f32 = 0.3;
+const PARENT_SHARE: f32 = 0.5;
 
 fn lowbias32(x0: u32) -> u32 {
     var x = x0;
