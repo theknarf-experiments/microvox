@@ -8,6 +8,10 @@ Usage:
   microvox-ctl.py [--port N] screenshot PATH [--timeout S]
   microvox-ctl.py [--port N] fly X Y Z --to X Y Z --look-at X Y Z [--seconds S] [--steps N] [--shot PATH]
                                                          move the camera like a player and screenshot on arrival
+  microvox-ctl.py [--port N] record start [--dir DIR] | record stop
+                                                         record frames + camera path (see recording-report.py)
+  microvox-ctl.py [--port N] replay RECORDING --out DIR   drive the camera along a recording's meta.json,
+                                                         capturing the same frames headlessly
   microvox-ctl.py [--port N] exit
   microvox-ctl.py [--port N] rpc METHOD [JSON_PARAMS]     raw request, e.g. world.query
 """
@@ -80,6 +84,13 @@ def main():
     p = sub.add_parser("screenshot")
     p.add_argument("path")
     p.add_argument("--timeout", type=float, default=30)
+    p = sub.add_parser("record")
+    p.add_argument("action", choices=["start", "stop"])
+    p.add_argument("--dir")
+    p = sub.add_parser("replay")
+    p.add_argument("recording", help="directory holding meta.json")
+    p.add_argument("--out", required=True)
+    p.add_argument("--timeout", type=float, default=120)
     sub.add_parser("exit")
     p = sub.add_parser("rpc")
     p.add_argument("method")
@@ -117,6 +128,38 @@ def main():
             os.remove(path)
         result = rpc(args.port, "microvox/screenshot", {"path": path})
         wait_file(path, args.timeout)
+    elif args.command == "record":
+        params = {"action": args.action}
+        if args.dir:
+            params["dir"] = os.path.abspath(args.dir)
+        result = rpc(args.port, "microvox/record", params)
+    elif args.command == "replay":
+        with open(os.path.join(args.recording, "meta.json")) as f:
+            meta = json.load(f)
+        out = os.path.abspath(args.out)
+        os.makedirs(out, exist_ok=True)
+        if meta["frames"] and "hour" in meta["frames"][0]:
+            try:
+                rpc(args.port, "microvox/time", {"hour": meta["frames"][0]["hour"]})
+            except SystemExit:
+                pass
+        paths = []
+        started = time.time()
+        for frame in meta["frames"]:
+            delay = started + frame["time"] - time.time()
+            if delay > 0:
+                time.sleep(delay)
+            rpc(args.port, "microvox/camera", {"position": frame["position"], "look_at": frame["look_at"]})
+            path = os.path.join(out, f"f{frame['index']:04d}.png")
+            if os.path.exists(path):
+                os.remove(path)
+            rpc(args.port, "microvox/screenshot", {"path": path})
+            paths.append(path)
+        for path in paths:
+            wait_file(path, args.timeout)
+        with open(os.path.join(out, "meta.json"), "w") as f:
+            json.dump(meta, f, indent=2)
+        result = {"frames": len(paths), "out": out}
     elif args.command == "exit":
         result = rpc(args.port, "microvox/exit")
     else:

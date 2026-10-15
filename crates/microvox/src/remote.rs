@@ -10,6 +10,7 @@
 //! | `microvox/camera`     | `{"position": [x,y,z], "look_at": [x,y,z]}` | cameras moved |
 //! | `microvox/time`       | `{"hour": 0..24}`                           | the hour set (needs `DayCyclePlugin`) |
 //! | `microvox/screenshot` | `{"path": "shot.png"}`                      | the path, written a frame later |
+//! | `microvox/record`     | `{"action": "start"|"stop", "dir": "..."}`   | the recording directory (needs `RecordingPlugin`; `dir` optional) |
 //! | `microvox/exit`       | none                                        | `true` |
 
 use bevy::diagnostic::{DiagnosticPath, DiagnosticsStore, FrameTimeDiagnosticsPlugin};
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::day::TimeOfDay;
 use crate::offscreen::request_screenshot;
+use crate::recording::{start_recording, stop_recording};
 use crate::render::VolumeStats;
 
 /// Adds the remote protocol server with microvox methods.
@@ -44,6 +46,7 @@ impl Plugin for RemoteControlPlugin {
                 .with_method_main("microvox/camera", set_camera)
                 .with_method_main("microvox/time", set_time)
                 .with_method_main("microvox/screenshot", screenshot)
+                .with_method_main("microvox/record", record)
                 .with_method_main("microvox/exit", exit),
             RemoteHttpPlugin::default().with_port(self.port),
         ));
@@ -152,6 +155,26 @@ fn screenshot(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
     let params: ScreenshotParams = parse(params)?;
     request_screenshot(world, params.path.clone());
     Ok(json!({ "path": params.path }))
+}
+
+#[derive(Deserialize)]
+struct RecordParams {
+    action: String,
+    #[serde(default)]
+    dir: Option<String>,
+}
+
+fn record(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
+    let params: RecordParams = parse(params)?;
+    match params.action.as_str() {
+        "start" => start_recording(world, params.dir.map(std::path::PathBuf::from))
+            .map(|dir| json!({ "dir": dir }))
+            .map_err(|e| invalid_params(e.to_string())),
+        "stop" => Ok(json!({ "dir": stop_recording(world) })),
+        other => Err(invalid_params(format!(
+            "unknown action {other:?}; use start or stop"
+        ))),
+    }
 }
 
 fn exit(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {

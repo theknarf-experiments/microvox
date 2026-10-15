@@ -19,6 +19,7 @@ mod chunk;
 pub mod day;
 pub mod lights;
 pub mod offscreen;
+pub mod recording;
 #[cfg(feature = "remote")]
 pub mod remote;
 mod render;
@@ -32,7 +33,10 @@ use bevy::render::settings::{RenderCreation, WgpuFeatures, WgpuSettings};
 pub use chunk::{BRICK_SIZE, CHUNK_SIZE, ChunkData, chunk_model, chunk_model_at};
 pub use day::{DayCyclePlugin, SunCycle, SunExposure, TimeOfDay};
 pub use lights::{VoxLights, VoxLightsLoader, VoxPointLight, VoxelVolumeLights};
-pub use offscreen::{OffscreenPlugin, OffscreenTarget, request_screenshot};
+pub use offscreen::{
+    OffscreenPlugin, OffscreenTarget, request_screenshot, request_screenshot_background,
+};
+pub use recording::{Recorder, RecordingPlugin, start_recording, stop_recording};
 #[cfg(feature = "remote")]
 pub use remote::RemoteControlPlugin;
 pub use render::{VolumeStats, VoxelLighting, VoxelVolume, VoxelWorld};

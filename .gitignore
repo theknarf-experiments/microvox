@@ -11,3 +11,6 @@
 # Downloaded and voxelized test scenes (run `mise run scenes:download` / `mise run scenes:voxelize`)
 /assets/scenes/*
 !/assets/scenes/.gitkeep
+
+# In-game recordings (F9 in the example)
+/recordings/

@@ -7,7 +7,10 @@
 //! parts of the frame to see what they cost: `1` shadow maps, `2` the
 //! atmosphere's environment-map lighting, `3` bloom. The slider under the
 //! overlay sets the time of day, which moves the sun and fades the exposure
-//! between day and night.
+//! between day and night. `F9` starts and stops a recording: frames and the
+//! camera path go to `recordings/rec-<time>/` (`--record-fps <n>` frames per
+//! second, default 10), for `scripts/recording-report.py` to summarise and
+//! `scripts/microvox-ctl.py replay` to reproduce headlessly.
 //!
 //! Headless (`--headless`): no window is opened; the scene renders to an
 //! offscreen image. Either mode starts the Bevy Remote Protocol on
@@ -77,9 +80,10 @@ use bevy::ui_widgets::{
 use bevy::window::{ExitCondition, PresentMode, WindowResolution};
 use bevy::winit::WinitPlugin;
 use microvox::{
-    DayCyclePlugin, MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, RemoteControlPlugin,
-    StaticSkyLight, StaticSkyLightPlugin, SunCycle, SunExposure, TimeOfDay, VoxModel,
-    VoxelLighting, VoxelVolume, VoxelVolumeLights, VoxelWorld,
+    DayCyclePlugin, MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, Recorder, RecordingPlugin,
+    RemoteControlPlugin, StaticSkyLight, StaticSkyLightPlugin, SunCycle, SunExposure, TimeOfDay,
+    VoxModel, VoxelLighting, VoxelVolume, VoxelVolumeLights, VoxelWorld, start_recording,
+    stop_recording,
 };
 
 /// The workspace `assets/` directory, resolved at compile time so the binary
@@ -123,6 +127,8 @@ struct Options {
     /// Render the window at its logical size instead of the display's
     /// physical pixels.
     low_dpi: bool,
+    /// Frames per second a recording captures.
+    record_fps: f32,
 }
 
 /// What the example shows.
@@ -187,6 +193,9 @@ fn parse_args() -> (bool, Scene, Options) {
                 .unwrap_or(2.0)
         },
         low_dpi: args.iter().any(|a| a == "--low-dpi"),
+        record_fps: value_of("--record-fps")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10.0),
         tonemapping: match value_of("--tonemapping").as_deref() {
             Some("tony") | None => Tonemapping::TonyMcMapface,
             Some("aces") => Tonemapping::AcesFitted,
@@ -293,7 +302,13 @@ fn main() {
         .add_systems(Startup, (spawn_toggle_text, spawn_time_slider))
         .add_systems(
             Update,
-            (handle_toggles, update_toggle_text, sync_time_slider).chain(),
+            (
+                toggle_recording,
+                handle_toggles,
+                update_toggle_text,
+                sync_time_slider,
+            )
+                .chain(),
         );
     }
     // The FPS overlay registers FrameTimeDiagnosticsPlugin itself; headless
@@ -310,7 +325,9 @@ fn main() {
         RemoteControlPlugin::default(),
         StaticSkyLightPlugin,
         DayCyclePlugin,
+        RecordingPlugin,
     ))
+    .insert_resource(Recorder::with_fps(options.record_fps))
     // The atmosphere's environment map provides ambient light instead.
     .insert_resource(GlobalAmbientLight::NONE)
     .insert_resource(TimeOfDay::new(options.time))
@@ -574,6 +591,21 @@ fn sync_time_slider(
     }
 }
 
+/// F9 starts and stops recording frames and the camera path.
+fn toggle_recording(world: &mut World) {
+    if !world
+        .resource::<ButtonInput<KeyCode>>()
+        .just_pressed(KeyCode::F9)
+    {
+        return;
+    }
+    if world.resource::<Recorder>().is_active() {
+        stop_recording(world);
+    } else if let Err(e) = start_recording(world, None) {
+        error!("could not start recording: {e}");
+    }
+}
+
 /// Number keys flip the expensive parts of the frame on and off.
 fn handle_toggles(
     mut commands: Commands,
@@ -613,6 +645,7 @@ fn handle_toggles(
 
 fn update_toggle_text(
     lighting: Res<VoxelLighting>,
+    recorder: Res<Recorder>,
     cameras: Query<(Has<StaticSkyLight>, Has<Bloom>), With<Camera3d>>,
     windows: Query<&Window>,
     mut text: Query<&mut Text, With<ToggleText>>,
@@ -632,8 +665,12 @@ fn update_toggle_text(
             )
         })
         .unwrap_or_default();
+    let recording = match recorder.dir() {
+        Some(dir) => format!("REC {} frames -> {}", recorder.frame_count(), dir.display()),
+        None => "off".to_string(),
+    };
     let line = format!(
-        "[1] shadows: {}   [2] sky light: {}   [3] bloom: {}{size}",
+        "[1] shadows: {}   [2] sky light: {}   [3] bloom: {}   [F9] recording: {recording}{size}",
         on_off(shadows),
         on_off(env_map),
         on_off(bloom)

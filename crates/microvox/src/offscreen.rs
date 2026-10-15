@@ -79,6 +79,27 @@ pub fn request_screenshot(world: &mut World, path: impl Into<PathBuf>) {
     world.spawn(screenshot).observe(save_png(path));
 }
 
+/// Like [`request_screenshot`], but encodes and writes the PNG on a
+/// background thread, so capturing every few frames keeps the frame rate.
+pub fn request_screenshot_background(world: &mut World, path: impl Into<PathBuf>) {
+    let path = path.into();
+    let screenshot = match world.get_resource::<OffscreenTarget>() {
+        Some(target) => Screenshot::image(target.image.clone()),
+        None => Screenshot::primary_window(),
+    };
+    world
+        .spawn(screenshot)
+        .observe(move |captured: On<ScreenshotCaptured>| {
+            let image = captured.image.clone();
+            let path = path.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = save_png_atomically(&image, &path) {
+                    error!("could not save screenshot to {}: {e}", path.display());
+                }
+            });
+        });
+}
+
 fn save_png(path: PathBuf) -> impl FnMut(On<ScreenshotCaptured>) {
     move |captured| match save_png_atomically(&captured.image, &path) {
         Ok(()) => info!("screenshot saved to {}", path.display()),
