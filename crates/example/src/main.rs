@@ -26,6 +26,9 @@
 //! `--reference-lights` shades every point light in reach with its own
 //! visibility ray instead of resampling (slow; a reference to compare against),
 //! `--light-cache-entries <n>` sizes the world-space light cache (default 1M),
+//! `--no-settled-skip` samples every light cache cell every frame instead of
+//! leaving settled cells (64 frames averaged) to one sample in four while
+//! the lights stand still (for A/B comparisons),
 //! `--low-dpi` renders the window at its logical size (a quarter of the
 //! pixels on a 2x display, scaled up by the OS),
 //! `--point-lights <n>` scatters n moving coloured point lights over the
@@ -109,6 +112,8 @@ struct Options {
     tonemapping: Tonemapping,
     /// Voxel faces the light cache holds.
     light_cache_entries: u32,
+    /// Sample settled light cache cells only every fourth frame.
+    settled_skip: bool,
     /// Render the window at its logical size instead of the display's
     /// physical pixels.
     low_dpi: bool,
@@ -167,6 +172,7 @@ fn parse_args() -> (bool, Scene, Options) {
         light_cache_entries: value_of("--light-cache-entries")
             .and_then(|v| v.parse().ok())
             .unwrap_or(1 << 20),
+        settled_skip: !args.iter().any(|a| a == "--no-settled-skip"),
         low_dpi: args.iter().any(|a| a == "--low-dpi"),
         tonemapping: match value_of("--tonemapping").as_deref() {
             Some("tony") | None => Tonemapping::TonyMcMapface,
@@ -305,6 +311,7 @@ fn main() {
         restir_scale: options.restir_scale,
         reference_point_lights: std::env::args().any(|a| a == "--reference-lights"),
         light_cache_entries: options.light_cache_entries,
+        settled_skip: options.settled_skip,
         ..default()
     })
     .insert_resource(options)

@@ -103,6 +103,10 @@ struct RestirParams {
     // Non-zero: shade every light in reach instead of resampling.
     reference: u32,
     sun_up: u32,
+    settled_skip: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 // The hot half of a light cache entry: the key every probe compares and

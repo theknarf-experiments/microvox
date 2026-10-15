@@ -151,6 +151,12 @@ pub struct VoxelLighting {
     /// Shade every point light in reach with its own visibility ray instead
     /// of resampling: far slower, the reference ReSTIR is compared against.
     pub reference_point_lights: bool,
+    /// Sample light cache cells that have settled (enough frames averaged)
+    /// only every fourth frame, so a static scene traces fewer rays. Cells
+    /// sample every frame again while a point light moves or changes, or
+    /// when the sun has turned since the cell last saw it. Off samples every
+    /// cell every frame.
+    pub settled_skip: bool,
 }
 
 impl Default for VoxelLighting {
@@ -162,6 +168,7 @@ impl Default for VoxelLighting {
             light_samples_per_frame: 1 << 18,
             light_cache_entries: 1 << 20,
             reference_point_lights: false,
+            settled_skip: true,
         }
     }
 }
@@ -982,7 +989,8 @@ const SHADOW_MASK_FORMAT: TextureFormat = TextureFormat::R8Unorm;
 /// debugging view of the sampling grid.
 const RESTIR_RADIANCE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
-/// Matches `RestirParams` in the ReSTIR and lighting shaders (32 bytes).
+/// Matches `RestirParams` in the ReSTIR, trace and lighting shaders (48
+/// bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RestirParams {
@@ -994,6 +1002,8 @@ struct RestirParams {
     voxel_size: f32,
     reference: u32,
     sun_up: u32,
+    settled_skip: u32,
+    _pad: [u32; 3],
 }
 
 /// Match `LightKey` and `LightCacheEntry` in the shaders: the hot half every
@@ -1018,6 +1028,10 @@ struct VoxelLightCache {
     /// frames however short the averaging window; starting over is the only
     /// clean cut. Small moves are left to the averages.
     lights: LightSnapshot,
+    /// Whether any point light in view moved or changed since last frame.
+    /// While lights move, settled cells keep sampling every frame so the
+    /// averages follow them; see `VoxelLighting::settled_skip`.
+    lights_moving: bool,
 }
 
 /// What matters about the lights for the cache's validity.
@@ -1066,6 +1080,31 @@ impl LightSnapshot {
             _ => false,
         }
     }
+
+    /// Whether any point light present in both snapshots moved or changed
+    /// its output at all (beyond float noise). The sun is left out: the
+    /// cache tags its visibility by direction and notices on its own.
+    fn moving(&self, other: &Self) -> bool {
+        const EPSILON: f32 = 1e-4;
+        let mut i = 0;
+        for (entity, position, output) in &other.points {
+            while i < self.points.len() && self.points[i].0 < *entity {
+                i += 1;
+            }
+            let Some((_, own_position, own_output)) =
+                self.points.get(i).filter(|(own, _, _)| own == entity)
+            else {
+                continue;
+            };
+            if own_position.distance_squared(*position) > EPSILON * EPSILON
+                || (*own_output - *output).abs().max_element()
+                    > EPSILON * own_output.max_element().max(1e-3)
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Creates the light cache, and recreates it (empty) when its size or the
@@ -1073,7 +1112,7 @@ impl LightSnapshot {
 #[allow(clippy::too_many_arguments)]
 fn prepare_light_cache(
     mut commands: Commands,
-    cache: Option<Res<VoxelLightCache>>,
+    mut cache: Option<ResMut<VoxelLightCache>>,
     lighting: Res<VoxelLighting>,
     scene: Res<VoxelGpuScene>,
     point_lights: Query<(Entity, &ExtractedPointLight)>,
@@ -1107,20 +1146,15 @@ fn prepare_light_cache(
         points,
         sun: suns.iter().next().map(|sun| sun.transform.back().as_vec3()),
     };
-    if let Some(cache) = &cache
+    if let Some(cache) = &mut cache
         && cache.entries == entries
         && cache.generation == scene.generation
         && !cache.lights.differs(&lights)
     {
+        cache.lights_moving = cache.lights.moving(&lights);
         // Keep the snapshot current for the lights now in view.
         if cache.lights != lights {
-            commands.insert_resource(VoxelLightCache {
-                keys: cache.keys.clone(),
-                buffer: cache.buffer.clone(),
-                entries,
-                generation: scene.generation,
-                lights,
-            });
+            cache.lights = lights;
         }
         return;
     }
@@ -1149,6 +1183,7 @@ fn prepare_light_cache(
         entries,
         generation: scene.generation,
         lights,
+        lights_moving: false,
     });
 }
 
@@ -1742,6 +1777,8 @@ fn prepare_voxel_view_inputs(
                 voxel_size: voxel_world.voxel_size,
                 reference: lighting.reference_point_lights as u32,
                 sun_up: sun_up as u32,
+                settled_skip: (lighting.settled_skip && !light_cache.lights_moving) as u32,
+                _pad: [0; 3],
             }),
             usage: BufferUsages::UNIFORM,
         });

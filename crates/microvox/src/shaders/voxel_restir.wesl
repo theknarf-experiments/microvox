@@ -147,6 +147,11 @@ struct RestirParams {
     reference: u32,
     // Non-zero while the sun is above the horizon.
     sun_up: u32,
+    // Non-zero: settled cache cells are sampled only every fourth frame.
+    settled_skip: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 // The hot half of a light cache entry: the key every probe compares and
@@ -327,6 +332,15 @@ const HISTORY_CAP: f32 = 0.5;
 // a cell traces bounce rays only every other frame.
 const ACCUMULATION: f32 = 256.0;
 const BOUNCE_SETTLED_FRAMES: f32 = 32.0;
+// Frames of point light a cell needs before it counts as settled. A settled
+// cell (this many frames averaged, its bounce settled, the sun where the
+// cell last saw it) is sampled only every SETTLED_PERIOD frames, in turns
+// spread over cells, so a static scene stops retracing what it knows. While
+// a point light moves `params.settled_skip` is cleared and every cell
+// samples every frame; a turned sun misses the cell's sun tag and makes it
+// sample at once.
+const SETTLED_FRAMES: u32 = 64u;
+const SETTLED_PERIOD: u32 = 4u;
 // Light cache probing: slots tried after the home slot. Free slots and
 // entries unsampled for STALE_FRAMES are taken first; when none is found
 // the oldest probed entry is recycled, so a full cache replaces what was
@@ -1001,7 +1015,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // The entry for this pixel's level, and its state so far.
     let level = cache_level(view_z, is_orthographic);
     let cell = surface_cell(P, N, level);
-    let idx = cache_acquire(face_key(cell, face, level));
+    let key = face_key(cell, face, level);
+    let idx = cache_acquire(key);
     var parent = NO_ENTRY;
     if level < MAX_LEVEL {
         parent = cache_acquire(face_key(surface_cell(P, N, level + 1), face, level + 1));
@@ -1086,7 +1101,12 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // visibility is applied by the resolve pass, never folded into the
     // stored weight: reusing occluded picks with zero weight would darken
     // everything they are merged into.
+    // Rays are decided here but queued only once the cell is known to
+    // sample this frame, so a skipped cell leaves nothing to trace.
     var unshadowed = vec3<f32>(0.0);
+    var point_dir = vec3<f32>(0.0);
+    var point_t = 0.0;
+    var point_tag = 0u;
     if r.light != NO_LIGHT {
         let p = target_pdf(r.light, &input);
         let max_weight = MAX_WEIGHT_PER_LIGHT * f32(max(count, 1u));
@@ -1117,23 +1137,17 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
                     unshadowed = vec3<f32>(0.0);
                 }
             } else {
-                state.point_ray = queue_ray(origin, to_light / dist, dist / voxel_view.voxel_size - skip);
-                state.vis_tag = tag;
+                point_dir = to_light / dist;
+                point_t = dist / voxel_view.voxel_size - skip;
+                point_tag = tag;
             }
         }
-    }
-    state.unshadowed_r = unshadowed.r;
-    state.unshadowed_g = unshadowed.g;
-    state.unshadowed_b = unshadowed.b;
-    if idx != NO_ENTRY {
-        light_cache[idx].light = r.light;
-        light_cache[idx].weight_sum = r.weight_sum;
-        light_cache[idx].m = r.m;
-        light_cache[idx].w = r.w;
     }
 
     // The sun: its unshadowed light on a white surface, with the cell's
     // cached visibility if the sun has not moved since, else a ray.
+    var sun_dir = vec3<f32>(0.0);
+    var sun_tag = 0u;
     if params.sun_up != 0u && view_bindings::lights.n_directional_lights > 0u {
         let to_sun = view_bindings::lights.directional_lights[0].direction_to_light;
         let sun_light = lighting::directional_light(0u, &input, true);
@@ -1154,8 +1168,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
                     state.sun_b = 0.0;
                 }
             } else {
-                state.sun_ray = queue_ray(origin, to_sun, MAX_SHADOW_T);
-                state.sun_tag = tag;
+                sun_dir = to_sun;
+                sun_tag = tag;
             }
         } else {
             state.sun_ray = RAY_RESOLVED;
@@ -1165,14 +1179,49 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         }
     }
 
-    // One cosine-weighted bounce ray, resolved from the cache where it
-    // lands. Once the cell's bounced light has settled, only every other
-    // frame traces one.
+    // A settled cell takes its turn every SETTLED_PERIOD frames and is left
+    // alone otherwise: nothing is traced or folded in, its averages, display
+    // value and frame stamp (merged above) carry over. A sun tag miss means
+    // the sun turned, so the cell samples now whatever its turn. (A point
+    // light tag miss is usually just another pick from the cell's lights,
+    // which are known to be still; the ray is traced on the cell's turn.)
+    var bounce_settled = false;
     var settled = false;
     if idx != NO_ENTRY {
-        settled = unpack2x16float(light_cache[idx].indirect_bn).y >= BOUNCE_SETTLED_FRAMES;
+        bounce_settled = unpack2x16float(light_cache[idx].indirect_bn).y >= BOUNCE_SETTLED_FRAMES;
+        settled = params.settled_skip != 0u
+            && bounce_settled
+            && light_cache[idx].radiance_stats >= SETTLED_FRAMES
+            && sun_tag == 0u;
     }
-    if settled && ((params.frame + u32(cell.x) + u32(cell.z)) & 1u) == 1u {
+    if settled && ((params.frame + key.y) % SETTLED_PERIOD) != 0u {
+        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0u, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
+        return vec4(unshadowed, 1.0);
+    }
+
+    if point_tag != 0u {
+        state.point_ray = queue_ray(origin, point_dir, point_t);
+        state.vis_tag = point_tag;
+    }
+    state.unshadowed_r = unshadowed.r;
+    state.unshadowed_g = unshadowed.g;
+    state.unshadowed_b = unshadowed.b;
+    if idx != NO_ENTRY {
+        light_cache[idx].light = r.light;
+        light_cache[idx].weight_sum = r.weight_sum;
+        light_cache[idx].m = r.m;
+        light_cache[idx].w = r.w;
+    }
+    if sun_tag != 0u {
+        state.sun_ray = queue_ray(origin, sun_dir, MAX_SHADOW_T);
+        state.sun_tag = sun_tag;
+    }
+
+    // One cosine-weighted bounce ray, resolved from the cache where it
+    // lands. Once the cell's bounced light has settled, only every other
+    // frame traces one; a settled cell on its turn traces every time, as
+    // its turns are already rare.
+    if bounce_settled && !settled && ((params.frame + u32(cell.x) + u32(cell.z)) & 1u) == 1u {
         samples[sample_index] = state;
         return vec4(unshadowed, 1.0);
     }

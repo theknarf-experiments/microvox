@@ -31,6 +31,10 @@ struct RestirParams {
     voxel_size: f32,
     reference: u32,
     sun_up: u32,
+    settled_skip: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 struct LightKey {
