@@ -105,12 +105,13 @@ const FACES_PER_SLICE: u32 = 64u;
 // camera, leaves a face's lighting where it was.
 //
 // The cache is hierarchical: level k covers 2^k voxels along each axis of a
-// face's plane (and depth), keyed by the voxel shifted down k bits. A sample
-// is folded into its own level and into the parent level above it, so
-// coarse entries pool the samples of everything beneath them and converge
-// first. Pixels pick their level from how many pixels a voxel covers, so
-// distant faces read pooled values, and blend towards the parent while an
-// entry has few samples. `--reference-lights` in the example shades every
+// face's plane (and depth); negative levels split a face into 2x2 and 4x4
+// lighting cells for voxels that fill many pixels. A sample is folded into
+// its own level and into the parent level above it, so coarse entries pool
+// the samples of everything beneath them and converge first. Pixels pick
+// their level from how many pixels a voxel covers, so distant faces read
+// pooled values, and blend towards the parent while an entry has few
+// samples. `--reference-lights` in the example shades every
 // light instead, to check the estimate against. Only point lights are
 // handled here; the sun has its own mask and spot lights are shaded
 // directly.
@@ -182,8 +183,10 @@ const ACCUMULATION: f32 = 32.0;
 const PROBES: u32 = 16u;
 const STALE_FRAMES: u32 = 300u;
 const NO_ENTRY: u32 = 0xffffffffu;
-// Coarsest cache level: 2^MAX_LEVEL voxels per entry along each axis.
-const MAX_LEVEL: u32 = 3u;
+// Cache levels: 2^level voxels per entry along each axis, so the finest
+// splits a face into 4x4 cells and the coarsest pools 8x8 voxels.
+const MIN_LEVEL: i32 = -2;
+const MAX_LEVEL: i32 = 3;
 // Pixels per voxel edge below which the next coarser level is used.
 const LEVEL_PIXELS: f32 = 4.0;
 // Cap on a reservoir's contribution weight, per light in reach. Moving
@@ -401,11 +404,11 @@ fn lowbias32(x0: u32) -> u32 {
     return x;
 }
 
-// Two independent hashes of a voxel face at a cache level; the first is
-// never zero.
-fn face_key(voxel: vec3<i32>, face: u32, level: u32) -> vec2<u32> {
-    let v = vec3<u32>(voxel >> vec3<u32>(level));
-    let tag = face + 8u * level;
+// Two independent hashes of a cache cell (see `surface_cell`) at a level;
+// the first is never zero.
+fn face_key(cell: vec3<i32>, face: u32, level: i32) -> vec2<u32> {
+    let v = vec3<u32>(cell);
+    let tag = face + 8u * u32(level - MIN_LEVEL);
     let a = lowbias32((v.x * 0x9E3779B1u) ^ lowbias32((v.y * 0x85EBCA77u) ^ lowbias32((v.z * 0xC2B2AE3Du) ^ tag)));
     let b = lowbias32((v.z * 0x27D4EB2Fu) ^ lowbias32((v.x * 0x165667B1u) ^ lowbias32((v.y * 0x9E3779B1u) ^ (tag + 0x5bd1e995u))));
     return vec2<u32>(max(a, 1u), b);
@@ -413,19 +416,21 @@ fn face_key(voxel: vec3<i32>, face: u32, level: u32) -> vec2<u32> {
 
 // The cache level for a surface at `view_z`: coarser as voxels shrink on
 // screen. Matches the lighting shader.
-fn cache_level(view_z: f32, is_orthographic: bool) -> u32 {
+fn cache_level(view_z: f32, is_orthographic: bool) -> i32 {
     let height = f32(textureDimensions(gbuffer).y);
     var pixels_per_voxel = params.voxel_size * view.clip_from_view[1][1] * height * 0.5;
     if !is_orthographic {
         pixels_per_voxel = pixels_per_voxel / max(abs(view_z), 1e-3);
     }
     let level = ceil(log2(LEVEL_PIXELS / max(pixels_per_voxel, 1e-4)));
-    return u32(clamp(level, 0.0, f32(MAX_LEVEL)));
+    return i32(clamp(level, f32(MIN_LEVEL), f32(MAX_LEVEL)));
 }
 
-// The solid voxel behind a surface point, from the point and its face normal.
-fn surface_voxel(P: vec3<f32>, N: vec3<f32>) -> vec3<i32> {
-    return vec3<i32>(floor(P / params.voxel_size - N * 0.5));
+// The cache cell of a surface point at a level: the solid voxel behind the
+// point (half a voxel in along its face normal), scaled to the level's cell
+// size. At level 0 this is the voxel itself.
+fn surface_cell(P: vec3<f32>, N: vec3<f32>, level: i32) -> vec3<i32> {
+    return vec3<i32>(floor((P / params.voxel_size - N * 0.5) * exp2(f32(-level))));
 }
 
 // The cache entry of a face, claiming a free or stale slot (and emptying
@@ -536,8 +541,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 
     // The entry for this pixel's level, and its state so far.
     let level = cache_level(view_z, is_orthographic);
-    let voxel = surface_voxel(P, N);
-    let idx = cache_acquire(face_key(voxel, face, level));
+    let cell = surface_cell(P, N, level);
+    let idx = cache_acquire(face_key(cell, face, level));
     var history = Reservoir(NO_LIGHT, 0.0, 0.0, 0.0);
     if idx != NO_ENTRY {
         history = Reservoir(
@@ -567,7 +572,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             value = cache_accumulate(idx, sum, count > 0u);
         }
         if level < MAX_LEVEL {
-            let parent = cache_acquire(face_key(voxel, face, level + 1u));
+            let parent = cache_acquire(face_key(surface_cell(P, N, level + 1), face, level + 1));
             if parent != NO_ENTRY {
                 cache_accumulate(parent, sum, count > 0u);
             }
@@ -575,7 +580,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         return vec4(value, 1.0);
     }
 
-    var rng = (u32(voxel.x) * 1973u + u32(voxel.y) * 9277u + u32(voxel.z) * 1531u + face * 7919u + params.frame * 26699u) | 1u;
+    var rng = (u32(cell.x) * 1973u + u32(cell.y) * 9277u + u32(cell.z) * 1531u + face * 7919u + params.frame * 26699u) | 1u;
     var r = Reservoir(NO_LIGHT, 0.0, 0.0, 0.0);
 
     // Fresh candidates, drawn uniformly from the cluster's lights.
@@ -629,7 +634,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         value = cache_accumulate(idx, sample, count > 0u);
     }
     if level < MAX_LEVEL {
-        let parent = cache_acquire(face_key(voxel, face, level + 1u));
+        let parent = cache_acquire(face_key(surface_cell(P, N, level + 1), face, level + 1));
         if parent != NO_ENTRY {
             cache_accumulate(parent, sample, count > 0u);
         }

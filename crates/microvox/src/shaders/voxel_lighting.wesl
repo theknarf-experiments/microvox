@@ -46,7 +46,8 @@ struct LightCacheEntry {
 }
 
 const PROBES: u32 = 16u;
-const MAX_LEVEL: u32 = 3u;
+const MIN_LEVEL: i32 = -2;
+const MAX_LEVEL: i32 = 3;
 const LEVEL_PIXELS: f32 = 4.0;
 // Samples an entry needs before it is trusted on its own rather than
 // blended towards its parent.
@@ -65,26 +66,26 @@ fn lowbias32(x0: u32) -> u32 {
     return x;
 }
 
-fn face_key(voxel: vec3<i32>, face: u32, level: u32) -> vec2<u32> {
-    let v = vec3<u32>(voxel >> vec3<u32>(level));
-    let tag = face + 8u * level;
+fn face_key(cell: vec3<i32>, face: u32, level: i32) -> vec2<u32> {
+    let v = vec3<u32>(cell);
+    let tag = face + 8u * u32(level - MIN_LEVEL);
     let a = lowbias32((v.x * 0x9E3779B1u) ^ lowbias32((v.y * 0x85EBCA77u) ^ lowbias32((v.z * 0xC2B2AE3Du) ^ tag)));
     let b = lowbias32((v.z * 0x27D4EB2Fu) ^ lowbias32((v.x * 0x165667B1u) ^ lowbias32((v.y * 0x9E3779B1u) ^ (tag + 0x5bd1e995u))));
     return vec2<u32>(max(a, 1u), b);
 }
 
-fn cache_level(view_z: f32, is_orthographic: bool) -> u32 {
+fn cache_level(view_z: f32, is_orthographic: bool) -> i32 {
     let height = f32(textureDimensions(gbuffer).y);
     var pixels_per_voxel = params.voxel_size * view.clip_from_view[1][1] * height * 0.5;
     if !is_orthographic {
         pixels_per_voxel = pixels_per_voxel / max(abs(view_z), 1e-3);
     }
     let level = ceil(log2(LEVEL_PIXELS / max(pixels_per_voxel, 1e-4)));
-    return u32(clamp(level, 0.0, f32(MAX_LEVEL)));
+    return i32(clamp(level, f32(MIN_LEVEL), f32(MAX_LEVEL)));
 }
 
-fn surface_voxel(P: vec3<f32>, N: vec3<f32>) -> vec3<i32> {
-    return vec3<i32>(floor(P / params.voxel_size - N * 0.5));
+fn surface_cell(P: vec3<f32>, N: vec3<f32>, level: i32) -> vec3<i32> {
+    return vec3<i32>(floor((P / params.voxel_size - N * 0.5) * exp2(f32(-level))));
 }
 
 // One cache entry's value (rgb) and sample count (a), or zero.
@@ -108,12 +109,11 @@ fn cache_lookup(key: vec2<u32>) -> vec4<f32> {
 // surface, from the pixel's level blended with the coarser levels: always
 // a little, and more while the entry has few samples. Black where nothing
 // has been sampled yet.
-fn cached_point_light(P: vec3<f32>, N: vec3<f32>, face: u32, level: u32) -> vec3<f32> {
-    let voxel = surface_voxel(P, N);
+fn cached_point_light(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     var remaining = 1.0;
     for (var k = level; k <= MAX_LEVEL && remaining > 0.001; k++) {
-        let entry = cache_lookup(face_key(voxel, face, k));
+        let entry = cache_lookup(face_key(surface_cell(P, N, k), face, k));
         if entry.a <= 0.0 {
             continue;
         }
