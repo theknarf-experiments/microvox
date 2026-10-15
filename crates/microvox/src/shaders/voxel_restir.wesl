@@ -167,7 +167,22 @@ struct LightCacheEntry {
     indirect_rg: u32,
     indirect_bn: u32,
     indirect_stats: u32,
+    // This frame's samples, summed as fixed point (ACC_SCALE per unit) with
+    // their count, folded into the averages when the entry is next touched.
+    acc_r: atomic<u32>,
+    acc_g: atomic<u32>,
+    acc_b: atomic<u32>,
+    acc_n: atomic<u32>,
+    iacc_r: atomic<u32>,
+    iacc_g: atomic<u32>,
+    iacc_b: atomic<u32>,
+    iacc_n: atomic<u32>,
 }
+
+// Fixed-point scale of the per-frame sums, and the largest sample folded
+// in, so a sum of a frame's samples cannot overflow.
+const ACC_SCALE: f32 = 4096.0;
+const ACC_MAX_SAMPLE: f32 = 4096.0;
 
 // What the sampling pass leaves per sample for the resolve pass.
 struct SampleState {
@@ -540,16 +555,74 @@ fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
         light_cache[idx].indirect_rg = 0u;
         light_cache[idx].indirect_bn = 0u;
         light_cache[idx].indirect_stats = 0u;
+        atomicStore(&light_cache[idx].acc_r, 0u);
+        atomicStore(&light_cache[idx].acc_g, 0u);
+        atomicStore(&light_cache[idx].acc_b, 0u);
+        atomicStore(&light_cache[idx].acc_n, 0u);
+        atomicStore(&light_cache[idx].iacc_r, 0u);
+        atomicStore(&light_cache[idx].iacc_g, 0u);
+        atomicStore(&light_cache[idx].iacc_b, 0u);
+        atomicStore(&light_cache[idx].iacc_n, 0u);
         return true;
     }
     // Someone else claimed it meanwhile; it may even have been for us.
     return r.old_value == key.x && light_cache[idx].key1 == key.y;
 }
 
+// One running average step: the mean of a frame's samples moves the
+// average by 1 / frames, up to ACCUMULATION frames.
+fn average_step(rg: u32, bn: u32, frame_mean: vec3<f32>) -> vec2<u32> {
+    let a = unpack2x16float(rg);
+    let b = unpack2x16float(bn);
+    let frames = min(b.y + 1.0, ACCUMULATION);
+    let mean = mix(vec3(a, b.x), frame_mean, 1.0 / frames);
+    return vec2(pack2x16float(mean.rg), pack2x16float(vec2(mean.b, frames)));
+}
+
+// Folds the samples the resolve pass summed into an entry last frame into
+// its averages, once per frame: the first sample to touch the entry this
+// frame takes the sums.
+fn cache_merge(idx: u32) {
+    if light_cache[idx].frame == params.frame {
+        return;
+    }
+    light_cache[idx].frame = params.frame;
+    let n = atomicExchange(&light_cache[idx].acc_n, 0u);
+    if n > 0u {
+        let sum = vec3<f32>(
+            f32(atomicExchange(&light_cache[idx].acc_r, 0u)),
+            f32(atomicExchange(&light_cache[idx].acc_g, 0u)),
+            f32(atomicExchange(&light_cache[idx].acc_b, 0u)),
+        ) / (ACC_SCALE * f32(n));
+        let packed = average_step(light_cache[idx].radiance_rg, light_cache[idx].radiance_bn, sum);
+        light_cache[idx].radiance_rg = packed.x;
+        light_cache[idx].radiance_bn = packed.y;
+    }
+    let m = atomicExchange(&light_cache[idx].iacc_n, 0u);
+    if m > 0u {
+        let sum = vec3<f32>(
+            f32(atomicExchange(&light_cache[idx].iacc_r, 0u)),
+            f32(atomicExchange(&light_cache[idx].iacc_g, 0u)),
+            f32(atomicExchange(&light_cache[idx].iacc_b, 0u)),
+        ) / (ACC_SCALE * f32(m));
+        let packed = average_step(light_cache[idx].indirect_rg, light_cache[idx].indirect_bn, sum);
+        light_cache[idx].indirect_rg = packed.x;
+        light_cache[idx].indirect_bn = packed.y;
+    }
+}
+
 // The cache entry of a face, claiming a free or stale slot (and emptying
 // it) when it has none, or recycling the oldest probed entry when the
-// cache is full there.
+// cache is full there. Last frame's samples are folded in on the way.
 fn cache_acquire(key: vec2<u32>) -> u32 {
+    let idx = cache_acquire_slot(key);
+    if idx != NO_ENTRY {
+        cache_merge(idx);
+    }
+    return idx;
+}
+
+fn cache_acquire_slot(key: vec2<u32>) -> u32 {
     var oldest = NO_ENTRY;
     var oldest_key = 0u;
     var oldest_age = 1u;

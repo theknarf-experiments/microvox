@@ -47,6 +47,14 @@ struct LightCacheEntry {
     indirect_rg: u32,
     indirect_bn: u32,
     indirect_stats: u32,
+    acc_r: u32,
+    acc_g: u32,
+    acc_b: u32,
+    acc_n: u32,
+    iacc_r: u32,
+    iacc_g: u32,
+    iacc_b: u32,
+    iacc_n: u32,
 }
 
 const PROBES: u32 = 16u;

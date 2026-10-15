@@ -125,7 +125,22 @@ struct LightCacheEntry {
     indirect_rg: u32,
     indirect_bn: u32,
     indirect_stats: u32,
+    // This frame's samples, summed as fixed point (ACC_SCALE per unit) with
+    // their count, folded into the averages when the entry is next touched.
+    acc_r: atomic<u32>,
+    acc_g: atomic<u32>,
+    acc_b: atomic<u32>,
+    acc_n: atomic<u32>,
+    iacc_r: atomic<u32>,
+    iacc_g: atomic<u32>,
+    iacc_b: atomic<u32>,
+    iacc_n: atomic<u32>,
 }
+
+// Fixed-point scale of the per-frame sums, and the largest sample folded
+// in, so a sum of a frame's samples cannot overflow.
+const ACC_SCALE: f32 = 4096.0;
+const ACC_MAX_SAMPLE: f32 = 4096.0;
 
 // What the sampling pass leaves per sample for the resolve pass.
 struct SampleState {
@@ -461,76 +476,22 @@ fn cache_find(key: vec2<u32>) -> u32 {
     return NO_ENTRY;
 }
 
-// A running average: mean and frames averaged. The stats word is kept for
-// the luminance variance, which nothing reads yet.
-struct Average {
-    mean: vec3<f32>,
-    frames: f32,
-    variance: f32,
+// Adds a sample to an entry's per-frame sums; the sampling pass folds the
+// frame's mean into the running average next frame.
+fn cache_add(idx: u32, sample: vec3<f32>) {
+    let s = vec3<u32>(clamp(sample, vec3<f32>(0.0), vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
+    atomicAdd(&light_cache[idx].acc_r, s.r);
+    atomicAdd(&light_cache[idx].acc_g, s.g);
+    atomicAdd(&light_cache[idx].acc_b, s.b);
+    atomicAdd(&light_cache[idx].acc_n, 1u);
 }
 
-fn unpack_average(rg: u32, bn: u32, stats: u32) -> Average {
-    let a = unpack2x16float(rg);
-    let b = unpack2x16float(bn);
-    let c = unpack2x16float(stats);
-    return Average(vec3(a, b.x), b.y, c.x);
-}
-
-fn pack_rg(avg: Average) -> u32 {
-    return pack2x16float(avg.mean.rg);
-}
-
-fn pack_bn(avg: Average) -> u32 {
-    return pack2x16float(vec2(avg.mean.b, avg.frames));
-}
-
-fn pack_stats(avg: Average) -> u32 {
-    return pack2x16float(vec2(avg.variance, 0.0));
-}
-
-fn luminance(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-// Folds a sample into a running average. The window grows up to
-// ACCUMULATION frames, so a settled value barely moves per sample.
-fn average_update(avg: Average, sample: vec3<f32>) -> Average {
-    var a = avg;
-    let lum = luminance(sample);
-    let mean_lum = luminance(a.mean);
-    let deviation = (lum - mean_lum) * (lum - mean_lum);
-    a.frames = min(a.frames + 1.0, ACCUMULATION);
-    a.mean = mix(a.mean, sample, 1.0 / a.frames);
-    a.variance = mix(a.variance, deviation, 1.0 / a.frames);
-    return a;
-}
-
-// Folds a sample into an entry's point light average and returns the mean.
-// With no lights in reach the average is cleared outright.
-fn cache_accumulate(idx: u32, sample: vec3<f32>, any_lights: bool) -> vec3<f32> {
-    var avg = Average(vec3<f32>(0.0), 0.0, 0.0);
-    if any_lights {
-        avg = average_update(
-            unpack_average(light_cache[idx].radiance_rg, light_cache[idx].radiance_bn, light_cache[idx].radiance_stats),
-            sample,
-        );
-    }
-    light_cache[idx].radiance_rg = pack_rg(avg);
-    light_cache[idx].radiance_bn = pack_bn(avg);
-    light_cache[idx].radiance_stats = pack_stats(avg);
-    light_cache[idx].frame = params.frame;
-    return avg.mean;
-}
-
-// Folds a bounce sample into an entry's indirect average.
-fn cache_accumulate_indirect(idx: u32, sample: vec3<f32>) {
-    let avg = average_update(
-        unpack_average(light_cache[idx].indirect_rg, light_cache[idx].indirect_bn, light_cache[idx].indirect_stats),
-        sample,
-    );
-    light_cache[idx].indirect_rg = pack_rg(avg);
-    light_cache[idx].indirect_bn = pack_bn(avg);
-    light_cache[idx].indirect_stats = pack_stats(avg);
+fn cache_add_indirect(idx: u32, sample: vec3<f32>) {
+    let s = vec3<u32>(clamp(sample, vec3<f32>(0.0), vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
+    atomicAdd(&light_cache[idx].iacc_r, s.r);
+    atomicAdd(&light_cache[idx].iacc_g, s.g);
+    atomicAdd(&light_cache[idx].iacc_b, s.b);
+    atomicAdd(&light_cache[idx].iacc_n, 1u);
 }
 
 // Cached light (point plus bounced) arriving at a face, shaded for a white
@@ -691,17 +652,16 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
         bounce = bounce_light(rays[state.bounce_ray], results[state.bounce_ray]);
         bounced = true;
     }
-    let any_lights = state.any_lights != 0u;
     if state.entry != NO_ENTRY {
-        cache_accumulate(state.entry, point, any_lights);
+        cache_add(state.entry, point);
         if bounced {
-            cache_accumulate_indirect(state.entry, bounce);
+            cache_add_indirect(state.entry, bounce);
         }
     }
     if state.parent != NO_ENTRY {
-        cache_accumulate(state.parent, point, any_lights);
+        cache_add(state.parent, point);
         if bounced {
-            cache_accumulate_indirect(state.parent, bounce);
+            cache_add_indirect(state.parent, bounce);
         }
     }
 }
