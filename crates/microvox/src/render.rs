@@ -54,8 +54,9 @@ use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::render_resource::{
     BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
-    BufferDescriptor, BufferInitDescriptor, BufferUsages, CachedRenderPipelineId, ColorTargetState,
-    ColorWrites, CompareFunction, DepthBiasState, DepthStencilState, Extent3d, Face, FragmentState,
+    BufferDescriptor, BufferInitDescriptor, BufferUsages, CachedComputePipelineId,
+    CachedRenderPipelineId, ColorTargetState, ColorWrites, CompareFunction, ComputePassDescriptor,
+    ComputePipelineDescriptor, DepthBiasState, DepthStencilState, Extent3d, Face, FragmentState,
     LoadOp, MultisampleState, Operations, PipelineCache, PrimitiveState, RenderPassColorAttachment,
     RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages, StencilState, StoreOp,
     TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
@@ -238,6 +239,7 @@ impl Plugin for VoxelRenderPlugin {
         embedded_asset!(app, "shaders/voxel_gbuffer.wesl");
         embedded_asset!(app, "shaders/voxel_shadow.wesl");
         embedded_asset!(app, "shaders/voxel_restir.wesl");
+        embedded_asset!(app, "shaders/voxel_trace.wesl");
         embedded_asset!(app, "shaders/voxel_lighting.wesl");
 
         app.init_resource::<ChunkedModels>()
@@ -756,15 +758,24 @@ struct VoxelPipelines {
     /// G-buffer, depth, shadow mask and ReSTIR radiance, read by the lighting
     /// pass (group 2).
     lighting_inputs_layout: BindGroupLayoutDescriptor,
-    /// G-buffer, depth, last frame's copies, reservoirs and parameters, read
-    /// and written by the ReSTIR pass (group 3).
+    /// G-buffer, depth, the light cache, parameters and the ray hand-off
+    /// buffers, read and written by the ReSTIR sampling pass (group 3).
     restir_inputs_layout: BindGroupLayoutDescriptor,
+    /// Parameters, the light cache and the ray buffers, for the trace
+    /// compute passes (group 1; the voxel world is group 0).
+    trace_layout: BindGroupLayoutDescriptor,
     task: Handle<Shader>,
     mesh: Handle<Shader>,
     gbuffer: Handle<Shader>,
     shadow: Handle<Shader>,
     restir: Handle<Shader>,
     lighting: Handle<Shader>,
+    /// Compute passes over the queued rays: bin scan, scatter into bins,
+    /// trace in bin order, resolve samples into the cache.
+    scan: CachedComputePipelineId,
+    scatter: CachedComputePipelineId,
+    trace: CachedComputePipelineId,
+    resolve: CachedComputePipelineId,
     /// Camera pipelines, specialized on the same key Bevy uses for meshes.
     by_key: HashMap<(MeshPipelineKey, CameraPipeline), CachedRenderPipelineId>,
     /// 1×1 zero depth pyramid for views without one: it never occludes.
@@ -777,11 +788,15 @@ fn init_voxel_pipelines(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     render_device: Res<RenderDevice>,
+    pipeline_cache: Res<PipelineCache>,
 ) {
     let layout = BindGroupLayoutDescriptor::new(
         "microvox_bind_group_layout",
         &BindGroupLayoutEntries::sequential(
-            ShaderStages::TASK | ShaderStages::MESH | ShaderStages::FRAGMENT,
+            ShaderStages::TASK
+                | ShaderStages::MESH
+                | ShaderStages::FRAGMENT
+                | ShaderStages::COMPUTE,
             (
                 uniform_buffer_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
@@ -828,6 +843,24 @@ fn init_voxel_pipelines(
                 texture_depth_2d(),
                 storage_buffer_sized(false, None),
                 uniform_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+            ),
+        ),
+    );
+    let trace_layout = BindGroupLayoutDescriptor::new(
+        "microvox_trace_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                uniform_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
             ),
         ),
     );
@@ -865,18 +898,38 @@ fn init_voxel_pipelines(
         load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_restir.wesl");
     let lighting: Handle<Shader> =
         load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_lighting.wesl");
+    let trace_shader: Handle<Shader> =
+        load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_trace.wesl");
+    let compute = |label: &'static str, entry_point: &'static str| {
+        pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some(label.into()),
+            layout: vec![layout.clone(), trace_layout.clone()],
+            shader: trace_shader.clone(),
+            entry_point: Some(entry_point.into()),
+            ..default()
+        })
+    };
+    let scan = compute("microvox_trace_scan", "scan");
+    let scatter = compute("microvox_trace_scatter", "scatter");
+    let trace = compute("microvox_trace", "trace");
+    let resolve = compute("microvox_trace_resolve", "resolve");
 
     commands.insert_resource(VoxelPipelines {
         layout,
         shadow_inputs_layout,
         lighting_inputs_layout,
         restir_inputs_layout,
+        trace_layout,
         task,
         mesh,
         gbuffer,
         shadow,
         restir,
         lighting,
+        scan,
+        scatter,
+        trace,
+        resolve,
         by_key: HashMap::default(),
         dummy_pyramid,
         dummy_visibility,
@@ -1459,24 +1512,73 @@ struct VoxelViewInputs {
     shadow_inputs: BindGroup,
     lighting_inputs: BindGroup,
     restir_inputs: BindGroup,
+    trace_inputs: BindGroup,
+    /// Samples in the ReSTIR grid and the most rays they can queue.
+    sample_count: u32,
+    max_rays: u32,
 }
 
 /// Frames a view has sampled the light cache for; seeds the sampling.
 #[derive(Component, Default)]
 struct VoxelRestirFrame(u32);
 
+/// Matches the trace shader's structs and bin count.
+const SAMPLE_STATE_BYTES: u64 = 32;
+const RAY_BYTES: u64 = 32;
+const RAY_RESULT_BYTES: u64 = 16;
+const RAYS_PER_SAMPLE: u64 = 2;
+const RAY_BINS: u64 = 96;
+const RAY_QUEUE_BYTES: u64 = 16 + RAY_BINS * 4 * 3;
+
+/// Buffers handing rays from the ReSTIR sampling pass to the trace compute
+/// passes, sized for a view's sampling grid.
+#[derive(Component)]
+struct VoxelTraceBuffers {
+    size: UVec2,
+    samples: Buffer,
+    rays: Buffer,
+    /// Ray counter and per-bin counts, offsets and fill; cleared each frame.
+    queue: Buffer,
+    sorted: Buffer,
+    results: Buffer,
+}
+
+impl VoxelTraceBuffers {
+    fn new(render_device: &RenderDevice, size: UVec2) -> Self {
+        let samples = (size.x * size.y).max(1) as u64;
+        let rays = samples * RAYS_PER_SAMPLE;
+        let storage = |label, bytes| {
+            render_device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size: bytes,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        Self {
+            size,
+            samples: storage("microvox_trace_samples", samples * SAMPLE_STATE_BYTES),
+            rays: storage("microvox_trace_rays", rays * RAY_BYTES),
+            queue: storage("microvox_trace_queue", RAY_QUEUE_BYTES),
+            sorted: storage("microvox_trace_sorted", rays * 4),
+            results: storage("microvox_trace_results", rays * RAY_RESULT_BYTES),
+        }
+    }
+}
+
+/// What a camera view needs to build its per-frame inputs.
+type ViewInputsQuery = (
+    Entity,
+    &'static ExtractedCamera,
+    &'static ViewDepthStencilTexture,
+    Option<&'static mut VoxelRestirFrame>,
+    Option<&'static VoxelTraceBuffers>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_voxel_view_inputs(
     mut commands: Commands,
-    mut views: Query<
-        (
-            Entity,
-            &ExtractedCamera,
-            &ViewDepthStencilTexture,
-            Option<&mut VoxelRestirFrame>,
-        ),
-        CameraViewFilter,
-    >,
+    mut views: Query<ViewInputsQuery, CameraViewFilter>,
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<VoxelPipelines>,
@@ -1485,13 +1587,18 @@ fn prepare_voxel_view_inputs(
     voxel_world: Res<VoxelWorld>,
     mut texture_cache: ResMut<TextureCache>,
 ) {
-    for (entity, camera, depth, frame) in &mut views {
+    for (entity, camera, depth, frame, trace_buffers) in &mut views {
         let Some(size) = camera.physical_target_size else {
             continue;
         };
         let scale = lighting.shadow_scale.max(1);
         let restir_scale = lighting.restir_scale.max(1);
         let restir_size = (size + restir_scale - 1) / restir_scale;
+        let mut fresh_buffers = None;
+        let trace_buffers: &VoxelTraceBuffers = match trace_buffers {
+            Some(buffers) if buffers.size == restir_size => buffers,
+            _ => fresh_buffers.insert(VoxelTraceBuffers::new(&render_device, restir_size)),
+        };
         let mut fresh_frame = None;
         let frame: &mut VoxelRestirFrame = match frame {
             Some(frame) => frame.into_inner(),
@@ -1552,6 +1659,22 @@ fn prepare_voxel_view_inputs(
                 depth_view,
                 light_cache.buffer.as_entire_binding(),
                 params.as_entire_binding(),
+                trace_buffers.samples.as_entire_binding(),
+                trace_buffers.rays.as_entire_binding(),
+                trace_buffers.queue.as_entire_binding(),
+            )),
+        );
+        let trace_inputs = render_device.create_bind_group(
+            "microvox_trace_inputs",
+            &pipeline_cache.get_bind_group_layout(&pipelines.trace_layout),
+            &BindGroupEntries::sequential((
+                params.as_entire_binding(),
+                light_cache.buffer.as_entire_binding(),
+                trace_buffers.samples.as_entire_binding(),
+                trace_buffers.rays.as_entire_binding(),
+                trace_buffers.queue.as_entire_binding(),
+                trace_buffers.sorted.as_entire_binding(),
+                trace_buffers.results.as_entire_binding(),
             )),
         );
         let shadow_inputs = render_device.create_bind_group(
@@ -1578,9 +1701,15 @@ fn prepare_voxel_view_inputs(
             shadow_inputs,
             lighting_inputs,
             restir_inputs,
+            trace_inputs,
+            sample_count: restir_size.x * restir_size.y,
+            max_rays: restir_size.x * restir_size.y * RAYS_PER_SAMPLE as u32,
         });
         if let Some(frame) = fresh_frame {
             entity_commands.insert(frame);
+        }
+        if let Some(buffers) = fresh_buffers {
+            entity_commands.insert(buffers);
         }
     }
 }
@@ -1742,13 +1871,22 @@ fn draw_voxel_shadow_mask(
 /// Resolves point lights per pixel with ReSTIR and keeps this frame's depth
 /// and G-buffer for next frame's reprojection.
 fn draw_voxel_restir(
-    view: ViewQuery<VoxelViewQuery>,
+    view: ViewQuery<(VoxelViewQuery, &VoxelTraceBuffers)>,
     point_lights: Query<(), With<ExtractedPointLight>>,
     mut render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
+    voxel_pipelines: Res<VoxelPipelines>,
 ) {
-    let (_, _, _, mesh_view, voxel_view, pipelines, inputs, _) = view.into_inner();
+    let ((_, _, _, mesh_view, voxel_view, pipelines, inputs, _), buffers) = view.into_inner();
     let Some(pipeline) = pipeline_cache.get_render_pipeline(pipelines.restir) else {
+        return;
+    };
+    let (Some(scan), Some(scatter), Some(trace), Some(resolve)) = (
+        pipeline_cache.get_compute_pipeline(voxel_pipelines.scan),
+        pipeline_cache.get_compute_pipeline(voxel_pipelines.scatter),
+        pipeline_cache.get_compute_pipeline(voxel_pipelines.trace),
+        pipeline_cache.get_compute_pipeline(voxel_pipelines.resolve),
+    ) else {
         return;
     };
     // Without point lights there is nothing to sample; the cache was emptied
@@ -1758,6 +1896,10 @@ fn draw_voxel_restir(
     }
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
+    // The sampling pass appends to the ray queue, so it starts empty.
+    render_context
+        .command_encoder()
+        .clear_buffer(&buffers.queue, 0, None);
     let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("microvox_restir_pass"),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -1782,6 +1924,27 @@ fn draw_voxel_restir(
     pass.set_bind_group(3, &inputs.restir_inputs, &[]);
     pass.draw(0..3, 0..1);
     span.end(&mut pass);
+    drop(pass);
+
+    // Sort the queued rays by direction, trace them in that order and fold
+    // the results into the cache.
+    let mut compute = render_context
+        .command_encoder()
+        .begin_compute_pass(&ComputePassDescriptor {
+            label: Some("microvox_trace_pass"),
+            timestamp_writes: None,
+        });
+    compute.set_bind_group(0, &voxel_view.0, &[]);
+    compute.set_bind_group(1, &inputs.trace_inputs, &[]);
+    compute.set_pipeline(scan);
+    compute.dispatch_workgroups(1, 1, 1);
+    compute.set_pipeline(scatter);
+    compute.dispatch_workgroups(inputs.max_rays.div_ceil(64), 1, 1);
+    // Every workgroup past the queued rays exits at once.
+    compute.set_pipeline(trace);
+    compute.dispatch_workgroups(inputs.max_rays.div_ceil(64), 1, 1);
+    compute.set_pipeline(resolve);
+    compute.dispatch_workgroups(inputs.sample_count.div_ceil(64), 1, 1);
 }
 
 /// Shades every pixel the G-buffer passes wrote into the view's colour target.
