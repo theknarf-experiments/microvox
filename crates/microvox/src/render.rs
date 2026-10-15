@@ -43,8 +43,9 @@ use bevy::core_pipeline::{Core3d, FullscreenShader};
 use bevy::ecs::message::MessageReader;
 use bevy::material::descriptor::{MeshPipelineDescriptor, MeshState, TaskState};
 use bevy::pbr::{
-    ExtractedPointLight, MeshPipeline, MeshPipelineKey, MeshViewBindGroup,
-    TONEMAPPING_LUT_SAMPLER_BINDING_INDEX, TONEMAPPING_LUT_TEXTURE_BINDING_INDEX, ViewKeyCache,
+    ExtractedDirectionalLight, ExtractedPointLight, MeshPipeline, MeshPipelineKey,
+    MeshViewBindGroup, TONEMAPPING_LUT_SAMPLER_BINDING_INDEX,
+    TONEMAPPING_LUT_TEXTURE_BINDING_INDEX, ViewKeyCache,
 };
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
@@ -995,30 +996,94 @@ struct VoxelLightCache {
     entries: u32,
     /// Scene generation the cache was created for; a new scene starts empty.
     generation: u32,
-    /// Whether any point light existed when the cache was last touched. The
-    /// sampling pass is skipped without lights, so their disappearance has
-    /// to empty the cache instead.
-    had_lights: bool,
+    /// The lights the cache's contents were gathered under. The cache is
+    /// a feedback loop (bounces read cached values), so after a real
+    /// lighting change the old light would keep circulating for hundreds of
+    /// frames however short the averaging window; starting over is the only
+    /// clean cut. Small moves are left to the averages.
+    lights: LightSnapshot,
+}
+
+/// What matters about the lights for the cache's validity.
+#[derive(Default, PartialEq)]
+struct LightSnapshot {
+    /// Point lights by entity: position and colour times intensity.
+    points: Vec<(Entity, Vec3, Vec3)>,
+    /// Direction of the first directional light.
+    sun: Option<Vec3>,
+}
+
+impl LightSnapshot {
+    /// Distance a point light may move, and the relative change in its
+    /// output, before the cache is flushed. Lights that travel are left to
+    /// the averages; only a jump counts.
+    const MOVE: f32 = 10.0;
+    const OUTPUT: f32 = 0.1;
+    /// Angle the sun may turn before the cache is flushed, in radians.
+    const SUN_ANGLE: f32 = 0.05;
+
+    fn differs(&self, other: &Self) -> bool {
+        if self.points.len() != other.points.len() {
+            return true;
+        }
+        for ((entity, position, output), (other_entity, other_position, other_output)) in
+            self.points.iter().zip(&other.points)
+        {
+            if entity != other_entity
+                || position.distance(*other_position) > Self::MOVE
+                || (*output - *other_output).abs().max_element()
+                    > Self::OUTPUT * output.max_element().max(1e-3)
+            {
+                return true;
+            }
+        }
+        match (self.sun, other.sun) {
+            (Some(a), Some(b)) => a.angle_between(b) > Self::SUN_ANGLE,
+            (None, None) => false,
+            _ => true,
+        }
+    }
 }
 
 /// Creates the light cache, and recreates it (empty) when its size or the
-/// voxel scene changes or the last point light goes away.
+/// voxel scene changes or the lights change substantially.
 fn prepare_light_cache(
     mut commands: Commands,
     cache: Option<Res<VoxelLightCache>>,
     lighting: Res<VoxelLighting>,
     scene: Res<VoxelGpuScene>,
-    point_lights: Query<(), With<ExtractedPointLight>>,
+    point_lights: Query<(Entity, &ExtractedPointLight)>,
+    suns: Query<&ExtractedDirectionalLight>,
     render_device: Res<RenderDevice>,
 ) {
     let entries = lighting.light_cache_entries.max(1024).next_power_of_two();
-    let has_lights = !point_lights.is_empty();
+    let mut points: Vec<(Entity, Vec3, Vec3)> = point_lights
+        .iter()
+        .map(|(entity, light)| {
+            (
+                entity,
+                light.transform.translation(),
+                light.color.to_vec3() * light.intensity,
+            )
+        })
+        .collect();
+    points.sort_by_key(|(entity, _, _)| *entity);
+    let lights = LightSnapshot {
+        points,
+        sun: suns.iter().next().map(|sun| sun.transform.back().as_vec3()),
+    };
     if let Some(cache) = &cache
         && cache.entries == entries
         && cache.generation == scene.generation
-        && (has_lights || !cache.had_lights)
+        && !cache.lights.differs(&lights)
     {
         return;
+    }
+    if let Some(cache) = &cache
+        && cache.entries == entries
+        && cache.generation == scene.generation
+    {
+        debug!("light cache flushed: the lights changed");
     }
     // Fresh buffers are zero-filled, which marks every entry free.
     let buffer = render_device.create_buffer(&BufferDescriptor {
@@ -1031,7 +1096,7 @@ fn prepare_light_cache(
         buffer,
         entries,
         generation: scene.generation,
-        had_lights: has_lights,
+        lights,
     });
 }
 

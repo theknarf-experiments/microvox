@@ -597,6 +597,8 @@ fn cache_merge(idx: u32) {
         let packed = average_step(light_cache[idx].radiance_rg, light_cache[idx].radiance_bn, sum);
         light_cache[idx].radiance_rg = packed.x;
         light_cache[idx].radiance_bn = packed.y;
+        // Frames sampled so far: the index into the cell's sample sequence.
+        light_cache[idx].radiance_stats += 1u;
     }
     let m = atomicExchange(&light_cache[idx].iacc_n, 0u);
     if m > 0u {
@@ -652,6 +654,83 @@ fn cache_acquire_slot(key: vec2<u32>) -> u32 {
 }
 
 
+
+
+// --- Sample sequences ------------------------------------------------------
+//
+// Each cache cell draws its samples from an Owen-scrambled Sobol sequence
+// (Burley, "Practical Hash-based Owen Scrambling", JCGT 2020) indexed by
+// the cell's own sample count, so a cell's average converges along a fixed,
+// well-stratified path instead of a random walk. Neighbouring cells shift
+// the sequence by a low-discrepancy (R3) offset of their coordinates, so
+// their errors differ as evenly as possible rather than at random, and
+// samples of the same cell within one frame are shifted by where in the
+// cell they land.
+
+// Sobol point `index` in dimension `dim` (0..3), with the direction
+// numbers (Joe and Kuo's) generated on the fly rather than from a table, so
+// nothing is copied to private memory per sample.
+fn sobol(index: u32, dim: u32) -> u32 {
+    var x = 0u;
+    var v1 = 0u;
+    var v2 = 0u;
+    var v3 = 0u;
+    for (var i = 0u; i < 32u && (index >> i) != 0u; i++) {
+        var v = 0x80000000u >> i;
+        if dim == 1u && i > 0u {
+            v = v1 ^ (v1 >> 1u);
+        } else if dim == 2u {
+            if i == 1u {
+                v = 0xc0000000u;
+            } else if i > 1u {
+                v = v2 ^ (v2 >> 2u) ^ v1;
+            }
+        } else if dim == 3u {
+            if i == 1u {
+                v = 0xc0000000u;
+            } else if i == 2u {
+                v = 0x20000000u;
+            } else if i > 2u {
+                v = v3 ^ (v3 >> 3u) ^ v2;
+            }
+        }
+        if ((index >> i) & 1u) != 0u {
+            x ^= v;
+        }
+        v3 = v2;
+        v2 = v1;
+        v1 = v;
+    }
+    return x;
+}
+
+fn laine_karras(x0: u32, seed: u32) -> u32 {
+    var x = x0 + seed;
+    x ^= x * 0x6c50b47cu;
+    x ^= x * 0xb82f1e52u;
+    x ^= x * 0xc7afe638u;
+    x ^= x * 0x8d22f6e6u;
+    return x;
+}
+
+fn nested_uniform_scramble(x: u32, seed: u32) -> u32 {
+    return reverseBits(laine_karras(reverseBits(x), seed));
+}
+
+// Sample `index` of dimension `dim` of the sequence for `seed`, in [0, 1).
+// The index is used as is (Burley also shuffles it, which decorrelates
+// sequences that share a seed; here cells are told apart by their shift),
+// so the generator only walks the index's set bits.
+fn sobol_owen(index: u32, dim: u32, seed: u32) -> f32 {
+    let x = nested_uniform_scramble(sobol(index, dim), lowbias32(seed ^ ((dim + 1u) * 0x9E3779B9u)));
+    return f32(x) * 2.3283064e-10;
+}
+
+// Low-discrepancy offset for a cell (Roberts' R3 sequence over its
+// coordinates), applied as a shift of every dimension.
+fn cell_shift(cell: vec3<i32>) -> f32 {
+    return fract(dot(vec3<f32>(cell), vec3<f32>(0.8191725134, 0.6710436067, 0.5497004779)));
+}
 
 // The direction bin of a ray: its dominant axis and sign, split 4x4 by the
 // other two components.
@@ -784,13 +863,25 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         return vec4(sum, 1.0);
     }
 
+    // This cell's place in its sample sequence, shifted for the cell and
+    // for where in the cell this sample lands.
+    var sequence = params.frame;
+    if idx != NO_ENTRY {
+        sequence = light_cache[idx].radiance_stats;
+    }
+    let seed = face + 8u * u32(level - MIN_LEVEL);
+    let in_cell = fract((P / params.voxel_size - N * 0.5) * exp2(f32(-level)));
+    let shift = fract(cell_shift(cell) + dot(in_cell, vec3<f32>(0.7548777, 0.5698403, 0.0)));
+    let u_bounce = fract(vec2(sobol_owen(sequence, 0u, seed), sobol_owen(sequence, 1u, seed)) + shift);
+    let u_pick = fract(sobol_owen(sequence, 2u, seed) + shift);
     var rng = (u32(cell.x) * 1973u + u32(cell.y) * 9277u + u32(cell.z) * 1531u + face * 7919u + params.frame * 26699u) | 1u;
     var r = Reservoir(NO_LIGHT, 0.0, 0.0, 0.0);
 
-    // Fresh candidates, drawn uniformly from the cluster's lights.
+    // Fresh candidates, stratified over the cluster's lights.
     if count > 0u {
         for (var k = 0u; k < CANDIDATES; k++) {
-            let pick = first + min(u32(pcg(&rng) * f32(count)), count - 1u);
+            let u = fract(u_pick + f32(k) / f32(CANDIDATES));
+            let pick = first + min(u32(u * f32(count)), count - 1u);
             let light = clustering::get_clusterable_object_id(pick);
             let p = target_pdf(light, &input);
             reservoir_update(&r, light, p * f32(count), pcg(&rng));
@@ -837,8 +928,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     }
 
     // One cosine-weighted bounce ray, resolved from the cache where it lands.
-    let u1 = pcg(&rng);
-    let u2 = pcg(&rng);
+    let u1 = u_bounce.x;
+    let u2 = u_bounce.y;
     let rad = sqrt(u1);
     let phi = 6.2831853 * u2;
     // Face normals are axis aligned, so any other axis is a tangent.
