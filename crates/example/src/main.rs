@@ -58,8 +58,7 @@ use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::ui_widgets::{
-    Slider, SliderOrientation, SliderRange, SliderThumb, SliderValue, TrackClick, UiWidgetsPlugins,
-    ValueChange,
+    Slider, SliderOrientation, SliderRange, SliderThumb, SliderValue, TrackClick, ValueChange,
 };
 use bevy::window::{ExitCondition, PresentMode, WindowResolution};
 use bevy::winit::WinitPlugin;
@@ -233,7 +232,6 @@ fn main() {
                     ..default()
                 },
             },
-            UiWidgetsPlugins,
         ))
         .add_systems(Startup, (spawn_toggle_text, spawn_time_slider))
         .add_systems(
