@@ -9,6 +9,12 @@
 //! Textures may be PNG/JPEG or BC1/BC3/BC7 DDS files referenced through the
 //! `MSFT_texture_dds` extension (as in the Bistro conversions).
 //!
+//! Emissive materials become emissive palette entries (MagicaVoxel `_emit`
+//! materials): the voxel takes the emission's colour, and its strength, the
+//! emission's largest component times `--emissive-scale`, is kept on a
+//! square-root-of-two scale so one palette entry can serve a range of
+//! strengths. Emission below 1 is dropped.
+//!
 //! Point lights from the `KHR_lights_punctual` extension are written to a
 //! `<output>.lights.json` file next to the `.vox`, positioned in voxels of
 //! the written grid, since the `.vox` format has no lights.
@@ -56,6 +62,9 @@ struct Args {
     /// Samples with texture alpha below this are skipped (foliage cut-outs, glass).
     #[arg(long, default_value_t = 0.5)]
     alpha_cutoff: f32,
+    /// Multiplier on the glTF emissive values before they are quantized.
+    #[arg(long, default_value_t = 1.0)]
+    emissive_scale: f32,
 }
 
 /// A point light from the glTF's `KHR_lights_punctual` extension.
@@ -81,6 +90,25 @@ struct Material {
     factor: [f32; 4],
     texture: Option<Arc<Texture>>,
     tex_coord: u32,
+    /// Linear emissive factor, already multiplied by `--emissive-scale`.
+    emissive: [f32; 3],
+    emissive_texture: Option<Arc<Texture>>,
+}
+
+/// Emission strengths are stored as `level`, with strength 2^(level / 2);
+/// level 0 is not emissive. Matches `emission_level` in the mesh shader.
+const MAX_EMISSION_LEVEL: u32 = 31;
+
+fn emission_level(strength: f32) -> u32 {
+    if strength < 1.0 {
+        0
+    } else {
+        ((2.0 * strength.log2()).round() as u32).clamp(1, MAX_EMISSION_LEVEL)
+    }
+}
+
+pub fn emission_strength(level: u32) -> f32 {
+    2f32.powf(level as f32 / 2.0)
 }
 
 /// Sparse voxel grid: 16³ blocks of packed RGBA (0 = empty).
@@ -208,12 +236,14 @@ fn main() -> Result<()> {
     let cache = TextureCache::new(base_dir, &texture_uris, args.max_texture_size);
     let materials: Vec<Material> = document
         .materials()
-        .map(|m| material_info(&m, &cache))
+        .map(|m| material_info(&m, &cache, args.emissive_scale))
         .collect::<Result<_>>()?;
     let default_material = Material {
         factor: [1.0; 4],
         texture: None,
         tex_coord: 0,
+        emissive: [0.0; 3],
+        emissive_texture: None,
     };
     println!("loaded {} textures in {:.1?}", cache.len(), start.elapsed());
 
@@ -363,7 +393,11 @@ fn collect_lights(
     }
 }
 
-fn material_info(material: &gltf::Material, cache: &TextureCache) -> Result<Material> {
+fn material_info(
+    material: &gltf::Material,
+    cache: &TextureCache,
+    emissive_scale: f32,
+) -> Result<Material> {
     // Prefer the metallic-roughness base color; fall back to the
     // specular-glossiness diffuse color (used by the Bistro conversion).
     let (factor, info) = match material.pbr_specular_glossiness() {
@@ -384,10 +418,17 @@ fn material_info(material: &gltf::Material, cache: &TextureCache) -> Result<Mate
         Some(info) => (cache.get(info.texture().index())?, info.tex_coord()),
         None => (None, 0),
     };
+    let emissive = material.emissive_factor().map(|c| c * emissive_scale);
+    let emissive_texture = match material.emissive_texture() {
+        Some(info) => cache.get(info.texture().index())?,
+        None => None,
+    };
     Ok(Material {
         factor,
         texture,
         tex_coord,
+        emissive,
+        emissive_texture,
     })
 }
 
@@ -419,9 +460,38 @@ fn voxelize_triangle(
     }
 }
 
-/// The sRGB color of a material at `uv`, packed as `0xAABBGGRR`, or `None`
-/// when the sample is cut out by alpha.
+/// The sRGB color of a material at `uv`, packed as `0xAABBGGRR` with the
+/// alpha byte holding `255 - emission level`, or `None` when the sample is
+/// cut out by alpha. Emissive samples take the emission's colour.
 fn sample_color(material: &Material, uv: Vec2, alpha_cutoff: f32) -> Option<u32> {
+    // Emission first: its colour replaces the base colour where it is lit.
+    let mut emission = material.emissive;
+    if let Some(texture) = &material.emissive_texture {
+        let [tr, tg, tb, _] = texture.sample(uv);
+        emission[0] *= srgb_to_linear(tr);
+        emission[1] *= srgb_to_linear(tg);
+        emission[2] *= srgb_to_linear(tb);
+    }
+    let strength = emission[0].max(emission[1]).max(emission[2]);
+    let level = emission_level(strength);
+    if level > 0 {
+        // Still honour alpha cut-outs of the base texture.
+        if let Some(texture) = &material.texture {
+            let alpha = texture.sample(uv)[3] as f32 / 255.0 * material.factor[3];
+            if alpha < alpha_cutoff {
+                return None;
+            }
+        } else if material.factor[3] < alpha_cutoff {
+            return None;
+        }
+        let tint = |c: f32| linear_to_srgb(c / strength);
+        return Some(u32::from_le_bytes([
+            tint(emission[0]),
+            tint(emission[1]),
+            tint(emission[2]),
+            255 - level as u8,
+        ]));
+    }
     let [fr, fg, fb, fa] = material.factor;
     let (r, g, b, a) = match &material.texture {
         Some(texture) => {

@@ -4,20 +4,26 @@
 //! placed with `nTRN` transform nodes under one group, exactly like
 //! MagicaVoxel itself saves large scenes. Coordinates are converted from
 //! glTF's Y-up to MagicaVoxel's Z-up.
+//!
+//! Emissive voxels (a non-255 alpha byte in the packed colour, see
+//! `sample_color`) get their own palette entries, written as `_emit`
+//! materials whose `_emit` x 10^`_flux` is the emission strength.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::Result;
 use color_quant::NeuQuant;
-use dot_vox::{Color, DotVoxData, Frame, Model, SceneNode, ShapeModel, Size, Voxel};
+use dot_vox::{Color, DotVoxData, Frame, Material, Model, SceneNode, ShapeModel, Size, Voxel};
 use glam::IVec3;
 
-use crate::SparseGrid;
+use crate::{SparseGrid, emission_strength};
 
 const MODEL_SIZE: i32 = 256;
 /// MagicaVoxel indices are 1-based with 0 meaning empty, so 255 colors fit.
 const MAX_COLORS: usize = 255;
+/// Palette entries emissive colours may take before being quantized.
+const MAX_EMISSIVE_COLORS: usize = 64;
 
 pub struct Stats {
     pub models: usize,
@@ -31,53 +37,52 @@ pub fn write(grid: &SparseGrid, path: &Path) -> Result<Stats> {
         .map(|(p, c)| (IVec3::new(p.x, -p.z - 1, p.y), c))
         .collect();
 
-    // Palette: quantize the distinct colors (weighted by occurrence).
+    // Palette: the emissive colours first (there are few), then the plain
+    // colours quantized into what is left.
     let mut counts: HashMap<u32, u32> = HashMap::new();
     for (_, c) in &voxels {
         *counts.entry(*c).or_default() += 1;
     }
-    let (palette, index_of): (Vec<Color>, HashMap<u32, u8>) = if counts.len() <= MAX_COLORS {
-        let mut colors: Vec<u32> = counts.keys().copied().collect();
-        colors.sort_unstable();
-        let index_of = colors
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (*c, i as u8))
-            .collect();
-        (colors.iter().map(|c| to_color(*c)).collect(), index_of)
-    } else {
-        // Feed NeuQuant a sample proportional to each color's frequency,
-        // capped so huge scenes stay fast.
-        let total: u64 = counts.values().map(|&n| n as u64).sum();
-        let budget = 2_000_000u64;
-        let mut samples: Vec<u8> = Vec::new();
-        for (c, n) in &counts {
-            let reps = ((*n as u64 * budget) / total).max(1);
-            let bytes = to_rgba(*c);
-            for _ in 0..reps {
-                samples.extend_from_slice(&bytes);
-            }
-        }
-        let quant = NeuQuant::new(10, MAX_COLORS, &samples);
-        let map = quant.color_map_rgba();
-        let palette: Vec<Color> = map
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| Color {
-                r: c[0],
-                g: c[1],
-                b: c[2],
-                a: 255,
-            })
-            .collect();
-        let index_of = counts
-            .keys()
-            .map(|c| (*c, quant.index_of(&to_rgba(*c)).min(MAX_COLORS - 1) as u8))
-            .collect();
-        (palette, index_of)
-    };
+    let (emissive, plain): (HashMap<u32, u32>, HashMap<u32, u32>) =
+        counts.into_iter().partition(|(c, _)| level_of(*c) > 0);
+    let mut palette: Vec<Color> = Vec::new();
+    let mut levels: Vec<u8> = Vec::new();
+    let mut index_of: HashMap<u32, u8> = HashMap::new();
+    assign_palette(
+        &emissive,
+        MAX_EMISSIVE_COLORS,
+        &mut palette,
+        &mut levels,
+        &mut index_of,
+    );
+    assign_palette(
+        &plain,
+        MAX_COLORS - palette.len(),
+        &mut palette,
+        &mut levels,
+        &mut index_of,
+    );
     let colors = palette.len();
+    let materials: Vec<Material> = levels
+        .iter()
+        .enumerate()
+        .filter(|(_, level)| **level > 0)
+        .map(|(i, level)| {
+            // MagicaVoxel stores strength as `_emit` (0..1) x 10^`_flux`.
+            let strength = emission_strength(*level as u32);
+            let flux = strength.log10().ceil().clamp(0.0, 4.0);
+            let emit = strength / 10f32.powf(flux);
+            let mut properties = dot_vox::Dict::new();
+            properties.insert("_type".into(), "_emit".into());
+            properties.insert("_emit".into(), format!("{emit:.4}"));
+            properties.insert("_flux".into(), format!("{flux}"));
+            Material {
+                // Material ids are the 1-based colour indices.
+                id: i as u32 + 1,
+                properties,
+            }
+        })
+        .collect();
     let mut full_palette = palette;
     full_palette.resize(
         256,
@@ -159,7 +164,7 @@ pub fn write(grid: &SparseGrid, path: &Path) -> Result<Stats> {
         index_map: dot_vox::DEFAULT_INDEX_MAP.to_vec(),
         models: out_models,
         palette: full_palette,
-        materials: Vec::new(),
+        materials,
         scenes,
         layers: Vec::new(),
     };
@@ -171,8 +176,79 @@ pub fn write(grid: &SparseGrid, path: &Path) -> Result<Stats> {
     })
 }
 
+/// Adds palette entries for `counts`' colours, quantizing when they exceed
+/// `budget`, and records each entry's emission level (the most common one
+/// among the colours an entry stands for).
+fn assign_palette(
+    counts: &HashMap<u32, u32>,
+    budget: usize,
+    palette: &mut Vec<Color>,
+    levels: &mut Vec<u8>,
+    index_of: &mut HashMap<u32, u8>,
+) {
+    if counts.is_empty() || budget == 0 {
+        return;
+    }
+    let base = palette.len();
+    if counts.len() <= budget {
+        let mut colors: Vec<u32> = counts.keys().copied().collect();
+        colors.sort_unstable();
+        for (i, c) in colors.iter().enumerate() {
+            index_of.insert(*c, (base + i) as u8);
+            palette.push(to_color(*c));
+            levels.push(level_of(*c));
+        }
+        return;
+    }
+    // Feed NeuQuant a sample proportional to each color's frequency, capped
+    // so huge scenes stay fast.
+    let total: u64 = counts.values().map(|&n| n as u64).sum();
+    let sample_budget = 2_000_000u64;
+    let mut samples: Vec<u8> = Vec::new();
+    for (c, n) in counts {
+        let reps = ((*n as u64 * sample_budget) / total).max(1);
+        let bytes = to_rgb_opaque(*c);
+        for _ in 0..reps {
+            samples.extend_from_slice(&bytes);
+        }
+    }
+    let quant = NeuQuant::new(10, budget, &samples);
+    let map = quant.color_map_rgba();
+    let entries = map.as_chunks::<4>().0.len().min(budget);
+    let mut level_votes: Vec<HashMap<u8, u32>> = vec![HashMap::new(); entries];
+    for (c, n) in counts {
+        let q = quant.index_of(&to_rgb_opaque(*c)).min(entries - 1);
+        index_of.insert(*c, (base + q) as u8);
+        *level_votes[q].entry(level_of(*c)).or_default() += n;
+    }
+    for (q, c) in map.as_chunks::<4>().0.iter().take(entries).enumerate() {
+        palette.push(Color {
+            r: c[0],
+            g: c[1],
+            b: c[2],
+            a: 255,
+        });
+        let level = level_votes[q]
+            .iter()
+            .max_by_key(|(level, n)| (**n, **level))
+            .map_or(0, |(level, _)| *level);
+        levels.push(level);
+    }
+}
+
 fn to_rgba(c: u32) -> [u8; 4] {
     c.to_le_bytes()
+}
+
+/// The colour with its emission level stripped, for quantizing.
+fn to_rgb_opaque(c: u32) -> [u8; 4] {
+    let [r, g, b, _] = to_rgba(c);
+    [r, g, b, 255]
+}
+
+/// Emission level packed in the alpha byte as `255 - level`.
+fn level_of(c: u32) -> u8 {
+    255 - to_rgba(c)[3]
 }
 
 fn to_color(c: u32) -> Color {

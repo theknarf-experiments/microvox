@@ -287,7 +287,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     }
     let depth = textureLoad(depth_texture, px, 0);
     let world = position_ndc_to_world(frag_coord_to_ndc(vec4(vec2<f32>(px) + 0.5, depth, 1.0)));
-    let normal = FACE_NORMALS[u32(round(g.a * 255.0)) - 1u];
+    let normal = FACE_NORMALS[(u32(round(g.a * 255.0)) & 7u) - 1u];
     let to_light = view_bindings::lights.directional_lights[0].direction_to_light;
     let origin = world / voxel_view.voxel_size + normal * SURFACE_OFFSET;
     let lit = dot(to_light, normal) > 0.0 && !ray_occluded(origin, to_light, MAX_SHADOW_T);

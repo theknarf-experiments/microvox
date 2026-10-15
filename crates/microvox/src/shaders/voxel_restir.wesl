@@ -449,7 +449,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 
     let frag_coord = vec4(vec2<f32>(px) + 0.5, depth, 1.0);
     let P = position_ndc_to_world(frag_coord_to_ndc(frag_coord));
-    let face = u32(round(g.a * 255.0)) - 1u;
+    let face = (u32(round(g.a * 255.0)) & 7u) - 1u;
     let N = FACE_NORMALS[face];
     // The cached value is shared by every pixel of the face, so shade it as
     // seen along its normal.

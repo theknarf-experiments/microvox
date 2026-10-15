@@ -98,7 +98,13 @@ const FACE_NORMALS = array<vec3<f32>, 6>(
 // traced mask, point lights come resolved and shadowed from the ReSTIR pass,
 // spot lights are unshadowed, and the environment map and ambient light are
 // Bevy's.
-fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>) -> vec4<f32> {
+// Radiance emitted per unit of palette colour at an emission level, zero
+// at level 0. Matches `emission_level` in the mesh shader.
+fn emission_strength(level: u32) -> f32 {
+    return select(0.0, exp2(f32(level) / 2.0), level > 0u);
+}
+
+fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>, emission: vec3<f32>) -> vec4<f32> {
     let base_color = in.material.base_color;
     let metallic = in.material.metallic;
     let perceptual_roughness = in.material.perceptual_roughness;
@@ -149,7 +155,7 @@ fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>) -> v
     }
     indirect += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, vec3<f32>(1.0));
 
-    return vec4<f32>(view.exposure * (direct + indirect), base_color.a);
+    return vec4<f32>(view.exposure * (direct + indirect + emission), base_color.a);
 }
 
 // Upsamples a value from a lower-resolution texture written once per block of
@@ -204,8 +210,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let depth = textureLoad(depth_texture, px, 0);
     let frag_coord = vec4(in.position.xy, depth, 1.0);
     let world_position = position_ndc_to_world(frag_coord_to_ndc(frag_coord));
-    let face = u32(round(g.a * 255.0)) - 1u;
+    let code = u32(round(g.a * 255.0));
+    let face = (code & 7u) - 1u;
     let normal = FACE_NORMALS[face];
+    let emission = g.rgb * emission_strength(code >> 3u);
 
     var pbr_input = pbr_input_new();
     pbr_input.material.base_color = vec4(g.rgb, 1.0);
@@ -225,6 +233,6 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         sun_shadow = upsample(shadow_mask, px, depth, g.a).r;
     }
     let point_radiance = cached_radiance(world_position, normal, face);
-    let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance);
+    let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission);
     return main_pass_post_lighting_processing(pbr_input, lit);
 }

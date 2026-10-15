@@ -92,7 +92,8 @@ struct VertexOutput {
 struct PrimitiveOutput {
     @builtin(triangle_indices) indices: vec3<u32>,
     @builtin(cull_primitive) cull: bool,
-    // Palette color as packed RGBA8 and the face direction index (0..6).
+    // Palette color as packed RGBA8, and the face direction index (0..6)
+    // with the emission level in bits 3 and up.
     @per_primitive @location(1) @interpolate(flat) color: u32,
     @per_primitive @location(2) @interpolate(flat) face: u32,
 }
@@ -203,10 +204,20 @@ fn exclusive_scan(t: u32) -> vec2<u32> {
 // protrudes a fraction of a voxel at convex ones.
 const EDGE_PAD: f32 = 1.0 / 256.0;
 
+// Emission strength quantized for the G-buffer: level 0 is none, otherwise
+// strength 2^(level / 2). Matches the lighting shader and the voxelizer.
+fn emission_level(strength: f32) -> u32 {
+    if strength < 1.0 {
+        return 0u;
+    }
+    return clamp(u32(round(2.0 * log2(strength))), 1u, 31u);
+}
+
 // Emits one quad covering `run` voxels along x (only valid for faces whose
 // normal is not along x), starting at the voxel at `voxel_min` (in voxels
-// from the chunk origin).
-fn emit_face(slot: u32, origin: vec3<f32>, size: f32, voxel_min: vec3<i32>, run: u32, face: u32, color: u32) {
+// from the chunk origin). The primitive's `face` carries the emission level
+// in its upper bits.
+fn emit_face(slot: u32, origin: vec3<f32>, size: f32, voxel_min: vec3<i32>, run: u32, face: u32, color: u32, level: u32) {
     let axis = face >> 1u;
     let positive = (face & 1u) == 1u;
     let a1 = (axis + 1u) % 3u;
@@ -246,12 +257,13 @@ fn emit_face(slot: u32, origin: vec3<f32>, size: f32, voxel_min: vec3<i32>, run:
     let pi = slot * 2u;
     mesh_output.primitives[pi].indices = tri0;
     mesh_output.primitives[pi].cull = false;
+    let face_code = face | (level << 3u);
     mesh_output.primitives[pi].color = color;
-    mesh_output.primitives[pi].face = face;
+    mesh_output.primitives[pi].face = face_code;
     mesh_output.primitives[pi + 1u].indices = tri1;
     mesh_output.primitives[pi + 1u].cull = false;
     mesh_output.primitives[pi + 1u].color = color;
-    mesh_output.primitives[pi + 1u].face = face;
+    mesh_output.primitives[pi + 1u].face = face_code;
 }
 
 // One workgroup per 64-face slice of a brick; thread t owns the 8 voxels
@@ -358,8 +370,9 @@ fn mesh(
             if run_len > 0u {
                 if g >= face_begin && g < face_end {
                     let voxel_min = brick_origin + row + vec3<i32>(run_start, 0, 0);
-                    let color = pack4x8unorm(palette[palette_offset + run_voxel - 1u]);
-                    emit_face(g - face_begin, origin, voxel_size, voxel_min, run_len, f, color);
+                    let entry = palette[palette_offset + run_voxel - 1u];
+                    let color = pack4x8unorm(vec4(entry.rgb, 1.0));
+                    emit_face(g - face_begin, origin, voxel_size, voxel_min, run_len, f, color, emission_level(entry.a));
                 }
                 g += 1u;
             }

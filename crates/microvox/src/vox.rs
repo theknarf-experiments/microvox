@@ -24,7 +24,10 @@ const BLOCK_VOXELS: usize = (BLOCK_SIZE * BLOCK_SIZE * BLOCK_SIZE) as usize;
 pub struct VoxModel {
     /// Grid dimensions in voxels, Y up.
     pub size: UVec3,
-    /// Linear RGBA palette, 255 usable entries (`voxel value - 1`).
+    /// Linear RGB palette, 255 usable entries (`voxel value - 1`). The
+    /// fourth component is the emission strength: radiance emitted is the
+    /// colour times that, zero for ordinary voxels. MagicaVoxel `_emit`
+    /// materials give `_emit` x 10^`_flux`.
     pub palette: Vec<[f32; 4]>,
     /// Number of non-empty voxels.
     pub voxel_count: usize,
@@ -127,10 +130,22 @@ impl VoxModel {
             .iter()
             .map(|c| {
                 let linear = Color::srgba_u8(c.r, c.g, c.b, c.a).to_linear();
-                [linear.red, linear.green, linear.blue, linear.alpha]
+                [linear.red, linear.green, linear.blue, 0.0]
             })
             .collect();
         palette.resize(256, [0.0; 4]);
+        for material in &data.materials {
+            if material.material_type() != Some("_emit") {
+                continue;
+            }
+            let strength = material.emission().unwrap_or(0.0)
+                * 10f32.powf(material.radiant_flux().unwrap_or(0.0));
+            // Material ids are 1-based colour indices; dot_vox's palette and
+            // voxel indices are both shifted down by one.
+            if let Some(entry) = palette.get_mut((material.id as usize).wrapping_sub(1)) {
+                entry[3] = strength;
+            }
+        }
         Ok(builder.finish(palette))
     }
 }
