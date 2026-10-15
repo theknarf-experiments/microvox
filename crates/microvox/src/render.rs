@@ -1022,25 +1022,32 @@ impl LightSnapshot {
     /// Angle the sun may turn before the cache is flushed, in radians.
     const SUN_ANGLE: f32 = 0.05;
 
+    /// Whether the lights changed enough to invalidate the cache. Only
+    /// lights present in both snapshots are compared: Bevy extracts point
+    /// lights per view, so lights leave and enter the set whenever the
+    /// camera turns, and that is not a lighting change.
     fn differs(&self, other: &Self) -> bool {
-        if self.points.len() != other.points.len() {
-            return true;
-        }
-        for ((entity, position, output), (other_entity, other_position, other_output)) in
-            self.points.iter().zip(&other.points)
-        {
-            if entity != other_entity
-                || position.distance(*other_position) > Self::MOVE
-                || (*output - *other_output).abs().max_element()
-                    > Self::OUTPUT * output.max_element().max(1e-3)
+        let mut i = 0;
+        for (entity, position, output) in &other.points {
+            // Both lists are sorted by entity; walk to this entity in ours.
+            while i < self.points.len() && self.points[i].0 < *entity {
+                i += 1;
+            }
+            let Some((_, own_position, own_output)) =
+                self.points.get(i).filter(|(own, _, _)| own == entity)
+            else {
+                continue;
+            };
+            if own_position.distance(*position) > Self::MOVE
+                || (*own_output - *output).abs().max_element()
+                    > Self::OUTPUT * own_output.max_element().max(1e-3)
             {
                 return true;
             }
         }
         match (self.sun, other.sun) {
             (Some(a), Some(b)) => a.angle_between(b) > Self::SUN_ANGLE,
-            (None, None) => false,
-            _ => true,
+            _ => false,
         }
     }
 }
@@ -1077,6 +1084,15 @@ fn prepare_light_cache(
         && cache.generation == scene.generation
         && !cache.lights.differs(&lights)
     {
+        // Keep the snapshot current for the lights now in view.
+        if cache.lights != lights {
+            commands.insert_resource(VoxelLightCache {
+                buffer: cache.buffer.clone(),
+                entries,
+                generation: scene.generation,
+                lights,
+            });
+        }
         return;
     }
     if let Some(cache) = &cache
