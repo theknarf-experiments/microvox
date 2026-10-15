@@ -176,15 +176,14 @@ struct LightCacheEntry {
     m: f32,
     w: f32,
     // Accumulated point light as packed halves: (r, g) and (b, frames),
-    // with the sample variance of its luminance (half) and a count of
-    // consecutive outlying samples (u16) in `radiance_stats`.
+    // and the number of frames merged so far (the cell's place in its
+    // sample sequence) in `radiance_stats`.
     radiance_rg: u32,
     radiance_bn: u32,
     radiance_stats: u32,
-    // Accumulated bounced light, likewise.
+    // Accumulated bounced light, likewise packed.
     indirect_rg: u32,
     indirect_bn: u32,
-    indirect_stats: u32,
     // This frame's samples, summed as fixed point (ACC_SCALE per unit) with
     // their count, folded into the averages when the entry is next touched.
     acc_r: atomic<u32>,
@@ -195,15 +194,12 @@ struct LightCacheEntry {
     iacc_g: atomic<u32>,
     iacc_b: atomic<u32>,
     iacc_n: atomic<u32>,
-    // Cached visibility of the two lights last traced from this cell: a
-    // VIS_* tag of the light and its position, with the result in the top
-    // bit. Lights and geometry rarely change, so a cell keeps picking the
-    // same lights and would retrace the same ray every frame.
-    vis_a: u32,
-    vis_b: u32,
     // Sunlight arriving at the cell (white surface, shadowed), its running
     // average and per-frame sums, and the cell's cached sun visibility
-    // tagged by the sun's direction.
+    // tagged by the sun's direction. Point light visibility is never
+    // cached: a cell's samples start at different points of its face, so
+    // a grazing light is partly visible, and one frozen lit/unlit bit would
+    // turn that partial shade into a mosaic of lit and black cells.
     sun_rg: u32,
     sun_bn: u32,
     sacc_r: atomic<u32>,
@@ -213,10 +209,10 @@ struct LightCacheEntry {
     sun_vis: u32,
 }
 
-// Visibility tags: light index in the low 16 bits, a hash of the light's
-// position (quantized) in the next 14, VIS_VALID and VIS_LIT above. A slot
-// matches a tag when everything but VIS_LIT is equal; the tag carries
-// VIS_VALID so a match is never zero.
+// Sun visibility tags: a light index in the low 16 bits, a hash of the
+// light's position (the sun: its direction, quantized) in the next 14,
+// VIS_VALID and VIS_LIT above. A slot matches a tag when everything but
+// VIS_LIT is equal; the tag carries VIS_VALID so a match is never zero.
 const VIS_VALID: u32 = 0x40000000u;
 const VIS_LIT: u32 = 0x80000000u;
 const VIS_TAG_MASK: u32 = 0x7fffffffu;
@@ -247,9 +243,6 @@ struct SampleState {
     // already final.
     point_ray: u32,
     bounce_ray: u32,
-    // Visibility tag of the light the point ray tests, for the entry's
-    // visibility slots; zero when nothing is to be recorded.
-    vis_tag: u32,
     // Sky radiance along the bounce ray, used if it misses everything.
     sky_r: f32,
     sky_g: f32,
@@ -642,9 +635,6 @@ fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
         light_cache[idx].radiance_stats = 0u;
         light_cache[idx].indirect_rg = 0u;
         light_cache[idx].indirect_bn = 0u;
-        light_cache[idx].indirect_stats = 0u;
-        light_cache[idx].vis_a = 0u;
-        light_cache[idx].vis_b = 0u;
         light_cache[idx].sun_rg = 0u;
         light_cache[idx].sun_bn = 0u;
         atomicStore(&light_cache[idx].sacc_r, 0u);
@@ -970,7 +960,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let g = textureLoad(gbuffer, px, 0);
     let depth = textureLoad(depth_texture, px, 0);
     if g.a == 0.0 {
-        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0u, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
+        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
         return vec4<f32>(0.0);
     }
 
@@ -1039,7 +1029,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             light_cache[idx].w,
         );
     }
-    var state = SampleState(0.0, 0.0, 0.0, idx, parent, u32(count > 0u), NO_RAY, NO_RAY, 0u, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
+    var state = SampleState(0.0, 0.0, 0.0, idx, parent, u32(count > 0u), NO_RAY, NO_RAY, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
     let origin = P / voxel_view.voxel_size + N * SURFACE_OFFSET;
 
     // Reference: every light in reach, each traced here and now.
@@ -1106,7 +1096,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var unshadowed = vec3<f32>(0.0);
     var point_dir = vec3<f32>(0.0);
     var point_t = 0.0;
-    var point_tag = 0u;
+    var point_pending = false;
     if r.light != NO_LIGHT {
         let p = target_pdf(r.light, &input);
         let max_weight = MAX_WEIGHT_PER_LIGHT * f32(max(count, 1u));
@@ -1119,28 +1109,12 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             // The ray stops at the light's radius (at least one voxel), so
             // a bulb modelled inside its own lamp still lights the scene.
             let skip = max(1.0, position_radius.w / voxel_view.voxel_size);
-            // Reuse the cell's cached visibility of this light if it has it.
-            let tag = visibility_tag(r.light, position_radius.xyz);
-            var cached = 0u;
-            if idx != NO_ENTRY {
-                let a = light_cache[idx].vis_a;
-                let b = light_cache[idx].vis_b;
-                if (a & VIS_TAG_MASK) == tag {
-                    cached = a;
-                } else if (b & VIS_TAG_MASK) == tag {
-                    cached = b;
-                }
-            }
-            if cached != 0u {
-                state.point_ray = RAY_RESOLVED;
-                if (cached & VIS_LIT) == 0u {
-                    unshadowed = vec3<f32>(0.0);
-                }
-            } else {
-                point_dir = to_light / dist;
-                point_t = dist / voxel_view.voxel_size - skip;
-                point_tag = tag;
-            }
+            // Always traced: the ray starts at this sample's point of the
+            // cell, and the cell's average over those points is what gives
+            // a partly shadowed face its partial visibility.
+            point_dir = to_light / dist;
+            point_t = dist / voxel_view.voxel_size - skip;
+            point_pending = true;
         }
     }
 
@@ -1182,9 +1156,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // A settled cell takes its turn every SETTLED_PERIOD frames and is left
     // alone otherwise: nothing is traced or folded in, its averages, display
     // value and frame stamp (merged above) carry over. A sun tag miss means
-    // the sun turned, so the cell samples now whatever its turn. (A point
-    // light tag miss is usually just another pick from the cell's lights,
-    // which are known to be still; the ray is traced on the cell's turn.)
+    // the sun turned, so the cell samples now whatever its turn.
     var bounce_settled = false;
     var settled = false;
     if idx != NO_ENTRY {
@@ -1195,13 +1167,12 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             && sun_tag == 0u;
     }
     if settled && ((params.frame + key.y) % SETTLED_PERIOD) != 0u {
-        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0u, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
+        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0.0, 0.0, 0.0, NO_RAY, 0.0, 0.0, 0.0, 0u);
         return vec4(unshadowed, 1.0);
     }
 
-    if point_tag != 0u {
+    if point_pending {
         state.point_ray = queue_ray(origin, point_dir, point_t);
-        state.vis_tag = point_tag;
     }
     state.unshadowed_r = unshadowed.r;
     state.unshadowed_g = unshadowed.g;

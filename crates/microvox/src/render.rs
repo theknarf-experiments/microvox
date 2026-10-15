@@ -1009,7 +1009,7 @@ struct RestirParams {
 /// Match `LightKey` and `LightCacheEntry` in the shaders: the hot half every
 /// probe touches, and the rest.
 const LIGHT_KEY_BYTES: u64 = 16;
-const LIGHT_CACHE_ENTRY_BYTES: u64 = 112;
+const LIGHT_CACHE_ENTRY_BYTES: u64 = 100;
 
 /// The world-space light cache: a hash grid of voxel faces with their ReSTIR
 /// reservoir and accumulated point light radiance, shared by all views.
@@ -1017,7 +1017,7 @@ const LIGHT_CACHE_ENTRY_BYTES: u64 = 112;
 struct VoxelLightCache {
     /// Keys and display values, 16 bytes per entry.
     keys: Buffer,
-    /// Everything else, 84 bytes per entry.
+    /// Everything else, 100 bytes per entry.
     buffer: Buffer,
     entries: u32,
     /// Scene generation the cache was created for; a new scene starts empty.

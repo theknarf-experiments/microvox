@@ -131,15 +131,14 @@ struct LightCacheEntry {
     m: f32,
     w: f32,
     // Accumulated point light as packed halves: (r, g) and (b, frames),
-    // with the sample variance of its luminance (half) and a count of
-    // consecutive outlying samples (u16) in `radiance_stats`.
+    // and the number of frames merged so far (the cell's place in its
+    // sample sequence) in `radiance_stats`.
     radiance_rg: u32,
     radiance_bn: u32,
     radiance_stats: u32,
-    // Accumulated bounced light, likewise.
+    // Accumulated bounced light, likewise packed.
     indirect_rg: u32,
     indirect_bn: u32,
-    indirect_stats: u32,
     // This frame's samples, summed as fixed point (ACC_SCALE per unit) with
     // their count, folded into the averages when the entry is next touched.
     acc_r: atomic<u32>,
@@ -150,15 +149,12 @@ struct LightCacheEntry {
     iacc_g: atomic<u32>,
     iacc_b: atomic<u32>,
     iacc_n: atomic<u32>,
-    // Cached visibility of the two lights last traced from this cell: a
-    // VIS_* tag of the light and its position, with the result in the top
-    // bit. Lights and geometry rarely change, so a cell keeps picking the
-    // same lights and would retrace the same ray every frame.
-    vis_a: u32,
-    vis_b: u32,
     // Sunlight arriving at the cell (white surface, shadowed), its running
     // average and per-frame sums, and the cell's cached sun visibility
-    // tagged by the sun's direction.
+    // tagged by the sun's direction. Point light visibility is never
+    // cached: a cell's samples start at different points of its face, so
+    // a grazing light is partly visible, and one frozen lit/unlit bit would
+    // turn that partial shade into a mosaic of lit and black cells.
     sun_rg: u32,
     sun_bn: u32,
     sacc_r: atomic<u32>,
@@ -168,10 +164,10 @@ struct LightCacheEntry {
     sun_vis: u32,
 }
 
-// Visibility tags: light index in the low 16 bits, a hash of the light's
-// position (quantized) in the next 14, VIS_VALID and VIS_LIT above. A slot
-// matches a tag when everything but VIS_LIT is equal; the tag carries
-// VIS_VALID so a match is never zero.
+// Sun visibility tags: a light index in the low 16 bits, a hash of the
+// light's position (the sun: its direction, quantized) in the next 14,
+// VIS_VALID and VIS_LIT above. A slot matches a tag when everything but
+// VIS_LIT is equal; the tag carries VIS_VALID so a match is never zero.
 const VIS_VALID: u32 = 0x40000000u;
 const VIS_LIT: u32 = 0x80000000u;
 const VIS_TAG_MASK: u32 = 0x7fffffffu;
@@ -202,9 +198,6 @@ struct SampleState {
     // already final.
     point_ray: u32,
     bounce_ray: u32,
-    // Visibility tag of the light the point ray tests, for the entry's
-    // visibility slots; zero when nothing is to be recorded.
-    vis_tag: u32,
     // Sky radiance along the bounce ray, used if it misses everything.
     sky_r: f32,
     sky_g: f32,
@@ -787,19 +780,6 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
             if state.sun_tag != 0u && state.sun_ray != RAY_RESOLVED {
                 light_cache[state.entry].sun_vis = state.sun_tag | select(0u, VIS_LIT, sun_lit);
             }
-        }
-        // Remember the traced visibility, replacing the older of the two
-        // slots.
-        if state.vis_tag != 0u && state.point_ray != RAY_RESOLVED && state.point_ray != NO_RAY {
-            let lit = (results[state.point_ray].axis_hit & HIT) == 0u;
-            let slot = state.vis_tag | select(0u, VIS_LIT, lit);
-            let round = light_cache[state.entry].indirect_stats;
-            if (round & 1u) == 0u {
-                light_cache[state.entry].vis_a = slot;
-            } else {
-                light_cache[state.entry].vis_b = slot;
-            }
-            light_cache[state.entry].indirect_stats = round + 1u;
         }
     }
     // The parent is fed from the entry's frame mean when it merges.
