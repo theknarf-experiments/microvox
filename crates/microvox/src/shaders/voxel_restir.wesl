@@ -378,6 +378,8 @@ const FRESH_BOUNCE_RAYS: u32 = 8u;
 // samples every frame; a turned sun misses the cell's sun tag and makes it
 // sample at once.
 const SETTLED_FRAMES: u32 = 64u;
+// Frames of point light after which a lighting view leaves a cell alone.
+const WARM_FRAMES: u32 = 64u;
 const SETTLED_PERIOD: u32 = 4u;
 // Light cache probing: slots tried after the home slot. Free slots and
 // entries unsampled for STALE_FRAMES are taken first; when none is found
@@ -612,6 +614,35 @@ fn target_pdf(light: u32, input: ptr<function, lighting::LightingInput>) -> f32 
     let ndotl = max(dot((*input).layers[LAYER_BASE].N, to_light * inverseSqrt(max(d2, 1e-6))), 0.0);
     let attenuation = lighting::getDistanceAttenuation(d2, (*l).color_inverse_square_range.w);
     return luminance((*l).color_inverse_square_range.rgb) * attenuation * ndotl;
+}
+
+// What a cache entry stores of its reservoir's light: the index into
+// `clustered_lights` in the low 16 bits and a hash of the light's position
+// and colour in the high 16. Bevy only uploads lights some view can see,
+// in entity order, so the index of a light changes whenever a light enters
+// or leaves the set (a camera turning, the lighting view sweeping round);
+// a stored index alone would then name another light, and reusing its
+// weight against that light's target turns into bright specks of the
+// wrong colour that the cache averages in.
+fn light_id(light: u32) -> u32 {
+    let l = &view_bindings::clustered_lights.data[light];
+    let q = vec3<u32>(vec3<i32>(floor((*l).position_radius.xyz * 4.0)));
+    let c = bitcast<vec4<u32>>((*l).color_inverse_square_range);
+    let h = lowbias32((q.x * 0x9E3779B1u) ^ lowbias32((q.y * 0x85EBCA77u) ^ lowbias32((q.z * 0xC2B2AE3Du) ^ lowbias32(c.x ^ (c.y * 0x27D4EB2Fu) ^ (c.z * 0x165667B1u) ^ c.w))));
+    return (light & 0xffffu) | (h & 0xffff0000u);
+}
+
+// The light a stored id names, or NO_LIGHT when the light at that index is
+// no longer the one it was.
+fn light_from_id(id: u32) -> u32 {
+    if id == NO_LIGHT {
+        return NO_LIGHT;
+    }
+    let light = id & 0xffffu;
+    if light >= arrayLength(&view_bindings::clustered_lights.data) || light_id(light) != id {
+        return NO_LIGHT;
+    }
+    return light;
 }
 
 fn reservoir_update(r: ptr<function, Reservoir>, light: u32, weight: f32, rand: f32) {
@@ -1257,7 +1288,13 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     }
 
     // The entry for this pixel's level, and its state so far.
-    let level = cache_level(view_z, is_orthographic);
+    // A lighting view picks the level its owner would when facing the
+    // point (its own view depth is shallower towards its edges).
+    var level_z = view_z;
+    if params.sample_base != 0u {
+        level_z = -length(P - view.world_position);
+    }
+    let level = cache_level(level_z, is_orthographic);
     let cell = surface_cell(P, N, level);
     let key = face_key(cell, face, level);
     let idx = cache_acquire(key);
@@ -1273,7 +1310,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         chain[j] = cache_acquire(face_key(surface_cell(P, N, level + j), face, level + j));
     }
     let parent = chain[1];
-    if idx != NO_ENTRY {
+    // A lighting view only fills in a stand-in the cell does not have yet:
+    // the camera the cell is shown in keeps it current.
+    let lighting_view = params.sample_base != 0u;
+    if idx != NO_ENTRY && (!lighting_view || unpack2x16float(light_cache[idx].standin_bn).y == 0.0) {
         light_cache[idx].standin_rg = pack2x16float(standin.rg);
         light_cache[idx].standin_bn = pack2x16float(vec2(standin.b, 1.0));
     }
@@ -1291,8 +1331,10 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         // so pixels whose own cell has not been sampled yet (just revealed)
         // read the warmest level above them instead of a bare stand-in.
         if cache_merge(chain[j], up) && j > 0 {
-            light_cache[chain[j]].standin_rg = pack2x16float(standin.rg);
-            light_cache[chain[j]].standin_bn = pack2x16float(vec2(standin.b, 1.0));
+            if !lighting_view || unpack2x16float(light_cache[chain[j]].standin_bn).y == 0.0 {
+                light_cache[chain[j]].standin_rg = pack2x16float(standin.rg);
+                light_cache[chain[j]].standin_bn = pack2x16float(vec2(standin.b, 1.0));
+            }
             var above = array<u32, CHAIN>(NO_ENTRY, NO_ENTRY, NO_ENTRY, NO_ENTRY, NO_ENTRY);
             for (var k = 0; j + k < CHAIN; k++) {
                 above[k] = chain[j + k];
@@ -1303,10 +1345,17 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     if idx != NO_ENTRY {
         cache_display(chain, P, face);
     }
+    // A lighting view only warms cells up: once a cell has settled, the
+    // cameras it is shown in carry on, and the view's rays go to the cells
+    // that are still cold.
+    if lighting_view && idx != NO_ENTRY && light_cache[idx].radiance_stats >= WARM_FRAMES {
+        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0u, NO_RAY, 0.0, 0.0, 0.0, 0u);
+        return vec4<f32>(0.0);
+    }
     var history = Reservoir(NO_LIGHT, 0.0, 0.0, 0.0);
     if idx != NO_ENTRY {
         history = Reservoir(
-            light_cache[idx].light,
+            light_from_id(light_cache[idx].light),
             light_cache[idx].weight_sum,
             light_cache[idx].m,
             light_cache[idx].w,
@@ -1461,7 +1510,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     state.unshadowed_g = unshadowed.g;
     state.unshadowed_b = unshadowed.b;
     if idx != NO_ENTRY {
-        light_cache[idx].light = r.light;
+        light_cache[idx].light = select(NO_LIGHT, light_id(r.light), r.light != NO_LIGHT);
         light_cache[idx].weight_sum = r.weight_sum;
         light_cache[idx].m = r.m;
         light_cache[idx].w = r.w;

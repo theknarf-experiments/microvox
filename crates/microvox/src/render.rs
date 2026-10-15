@@ -80,7 +80,7 @@ use crate::chunk::{
     BRICKS_PER_CHUNK, CHUNK_SIZE, ChunkData, FACES_PER_MESH_WORKGROUP, MIP_LEVELS, PADDED_WORDS,
     SLOT_WORDS, chunk_model_at,
 };
-use crate::lighting_view::{VoxelLightingView, sync_lighting_views};
+use crate::lighting_view::{VoxelLightingView, raise_cluster_capacity, sync_lighting_views};
 use crate::vox::VoxModel;
 
 /// Places a voxel model in the world.
@@ -292,6 +292,7 @@ impl Plugin for VoxelRenderPlugin {
                 ExtractComponentPlugin::<VoxelLightingView>::default(),
             ))
             .add_systems(PostUpdate, chunk_volumes)
+            .add_systems(Startup, raise_cluster_capacity)
             .add_systems(
                 PostUpdate,
                 sync_lighting_views.before(TransformSystems::Propagate),

@@ -20,6 +20,7 @@
 use bevy::camera::{CameraOutputMode, RenderTarget};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::EnvironmentMapLight;
+use bevy::light::cluster::{ClusterConfig, ClusterFarZMode, ClusterZConfig, GlobalClusterSettings};
 use bevy::prelude::*;
 use bevy::render::RenderApp;
 use bevy::render::extract_component::ExtractComponent;
@@ -48,6 +49,28 @@ const FOV_DEGREES: f32 = 110.0;
 const YAW_OFFSETS_DEGREES: [f32; LIGHTING_VIEW_DIRECTIONS] = [180.0, 90.0, -90.0];
 /// Directions a lighting view turns through.
 pub(crate) const LIGHTING_VIEW_DIRECTIONS: usize = 3;
+
+/// Far end of a lighting view's light clusters. Bevy's default puts the
+/// last cluster slice at the farthest light seen the frame before, which
+/// for a view that turns to a new direction every time it samples is the
+/// wrong direction's: lights past it would be missing from the view's
+/// clusters, and its samples would leave them out of the cache cells (and
+/// their stand-ins) it writes.
+const CLUSTER_FAR_Z: f32 = 1000.0;
+
+/// Starts Bevy's GPU light clustering with room for the lighting views'
+/// wide clusters. Bevy grows the lists when they overflow, but the frames
+/// before it does are lit with lights missing, which the light cache would
+/// average in.
+pub(crate) fn raise_cluster_capacity(settings: Option<ResMut<GlobalClusterSettings>>) {
+    let Some(mut settings) = settings else {
+        return;
+    };
+    if let Some(gpu) = settings.gpu_clustering.as_mut() {
+        gpu.initial_z_slice_list_capacity = gpu.initial_z_slice_list_capacity.max(8192);
+        gpu.initial_index_list_capacity = gpu.initial_index_list_capacity.max(1 << 20);
+    }
+}
 
 /// Spawns, moves and removes lighting views so every 3D camera that is not
 /// one itself has one while `VoxelLighting::lighting_view_size` is non-zero.
@@ -137,6 +160,15 @@ pub(crate) fn sync_lighting_views(
                 fov: FOV_DEGREES.to_radians(),
                 ..default()
             }),
+            ClusterConfig::FixedZ {
+                total: 4096,
+                z_slices: 24,
+                z_config: ClusterZConfig {
+                    first_slice_depth: 5.0,
+                    far_z_mode: ClusterFarZMode::Constant(CLUSTER_FAR_Z),
+                },
+                dynamic_resizing: true,
+            },
             Msaa::Off,
             Tonemapping::None,
             DebandDither::Disabled,
