@@ -178,17 +178,21 @@ const CANDIDATES: u32 = 8u;
 const HISTORY_CAP: f32 = 0.5;
 // Longest exponential average of the resolved radiance, in frames.
 const ACCUMULATION: f32 = 32.0;
-// Light cache probing: slots tried after the home slot before giving up,
-// and how many frames an entry may go unsampled before it can be reused.
+// Light cache probing: slots tried after the home slot. Free slots and
+// entries unsampled for STALE_FRAMES are taken first; when none is found
+// the oldest probed entry is recycled, so a full cache replaces what was
+// seen longest ago instead of leaving new faces unlit.
 const PROBES: u32 = 16u;
 const STALE_FRAMES: u32 = 300u;
 const NO_ENTRY: u32 = 0xffffffffu;
 // Cache levels: 2^level voxels per entry along each axis, so the finest
-// splits a face into 4x4 cells and the coarsest pools 8x8 voxels.
-const MIN_LEVEL: i32 = -2;
+// splits a face into 2x2 cells and the coarsest pools 8x8 voxels.
+const MIN_LEVEL: i32 = -1;
 const MAX_LEVEL: i32 = 3;
-// Pixels per voxel edge below which the next coarser level is used.
+// Pixels per voxel edge below which the next coarser level is used, and
+// above which a face is split into cells.
 const LEVEL_PIXELS: f32 = 4.0;
+const SUBDIVIDE_PIXELS: f32 = 16.0;
 // Cap on a reservoir's contribution weight, per light in reach. Moving
 // lights make the target of a reused sample drift between frames, and
 // weights computed against a stale target can grow without bound. Candidates
@@ -422,8 +426,11 @@ fn cache_level(view_z: f32, is_orthographic: bool) -> i32 {
     if !is_orthographic {
         pixels_per_voxel = pixels_per_voxel / max(abs(view_z), 1e-3);
     }
+    if pixels_per_voxel > SUBDIVIDE_PIXELS {
+        return MIN_LEVEL;
+    }
     let level = ceil(log2(LEVEL_PIXELS / max(pixels_per_voxel, 1e-4)));
-    return i32(clamp(level, f32(MIN_LEVEL), f32(MAX_LEVEL)));
+    return i32(clamp(level, 0.0, f32(MAX_LEVEL)));
 }
 
 // The cache cell of a surface point at a level: the solid voxel behind the
@@ -433,36 +440,52 @@ fn surface_cell(P: vec3<f32>, N: vec3<f32>, level: i32) -> vec3<i32> {
     return vec3<i32>(floor((P / params.voxel_size - N * 0.5) * exp2(f32(-level))));
 }
 
+// Takes over a slot for `key` if it still holds `expected`, emptying it.
+fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
+    let r = atomicCompareExchangeWeak(&light_cache[idx].key0, expected, key.x);
+    if r.exchanged {
+        light_cache[idx].key1 = key.y;
+        light_cache[idx].frame = params.frame;
+        light_cache[idx].light = NO_LIGHT;
+        light_cache[idx].weight_sum = 0.0;
+        light_cache[idx].m = 0.0;
+        light_cache[idx].w = 0.0;
+        light_cache[idx].radiance_rg = 0u;
+        light_cache[idx].radiance_bn = 0u;
+        return true;
+    }
+    // Someone else claimed it meanwhile; it may even have been for us.
+    return r.old_value == key.x && light_cache[idx].key1 == key.y;
+}
+
 // The cache entry of a face, claiming a free or stale slot (and emptying
-// it) when it has none.
+// it) when it has none, or recycling the oldest probed entry when the
+// cache is full there.
 fn cache_acquire(key: vec2<u32>) -> u32 {
+    var oldest = NO_ENTRY;
+    var oldest_key = 0u;
+    var oldest_age = 1u;
     for (var i = 0u; i < PROBES; i++) {
         let idx = (key.y + i) & params.cache_mask;
         let k0 = atomicLoad(&light_cache[idx].key0);
         if k0 == key.x && light_cache[idx].key1 == key.y {
             return idx;
         }
-        var claim = k0 == 0u;
-        if !claim {
-            claim = params.frame - light_cache[idx].frame > STALE_FRAMES;
-        }
-        if claim {
-            let r = atomicCompareExchangeWeak(&light_cache[idx].key0, k0, key.x);
-            if r.exchanged {
-                light_cache[idx].key1 = key.y;
-                light_cache[idx].frame = params.frame;
-                light_cache[idx].light = NO_LIGHT;
-                light_cache[idx].weight_sum = 0.0;
-                light_cache[idx].m = 0.0;
-                light_cache[idx].w = 0.0;
-                light_cache[idx].radiance_rg = 0u;
-                light_cache[idx].radiance_bn = 0u;
+        let age = params.frame - light_cache[idx].frame;
+        if k0 == 0u || age > STALE_FRAMES {
+            if cache_claim(idx, k0, key) {
                 return idx;
             }
-            if r.old_value == key.x && light_cache[idx].key1 == key.y {
-                return idx;
-            }
+            continue;
         }
+        if age > oldest_age {
+            oldest = idx;
+            oldest_key = k0;
+            oldest_age = age;
+        }
+    }
+    if oldest != NO_ENTRY && cache_claim(oldest, oldest_key, key) {
+        return oldest;
     }
     return NO_ENTRY;
 }

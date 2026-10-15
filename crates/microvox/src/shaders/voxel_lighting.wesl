@@ -46,9 +46,10 @@ struct LightCacheEntry {
 }
 
 const PROBES: u32 = 16u;
-const MIN_LEVEL: i32 = -2;
+const MIN_LEVEL: i32 = -1;
 const MAX_LEVEL: i32 = 3;
 const LEVEL_PIXELS: f32 = 4.0;
+const SUBDIVIDE_PIXELS: f32 = 16.0;
 // Samples an entry needs before it is trusted on its own rather than
 // blended towards its parent.
 const CONFIDENCE: f32 = 8.0;
@@ -80,8 +81,11 @@ fn cache_level(view_z: f32, is_orthographic: bool) -> i32 {
     if !is_orthographic {
         pixels_per_voxel = pixels_per_voxel / max(abs(view_z), 1e-3);
     }
+    if pixels_per_voxel > SUBDIVIDE_PIXELS {
+        return MIN_LEVEL;
+    }
     let level = ceil(log2(LEVEL_PIXELS / max(pixels_per_voxel, 1e-4)));
-    return i32(clamp(level, f32(MIN_LEVEL), f32(MAX_LEVEL)));
+    return i32(clamp(level, 0.0, f32(MAX_LEVEL)));
 }
 
 fn surface_cell(P: vec3<f32>, N: vec3<f32>, level: i32) -> vec3<i32> {
