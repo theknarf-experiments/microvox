@@ -51,6 +51,9 @@ const LEVEL_PIXELS: f32 = 4.0;
 // Samples an entry needs before it is trusted on its own rather than
 // blended towards its parent.
 const CONFIDENCE: f32 = 8.0;
+// Share of a pixel's lighting that always comes from the coarser levels,
+// so neighbouring voxels share part of their value and flicker less.
+const PARENT_SHARE: f32 = 0.3;
 
 fn lowbias32(x0: u32) -> u32 {
     var x = x0;
@@ -102,8 +105,9 @@ fn cache_lookup(key: vec2<u32>) -> vec4<f32> {
 }
 
 // The cached point light of a face: incoming light shaded for a white
-// surface, from the pixel's level, blended towards coarser levels while
-// the entry has few samples. Black where nothing has been sampled yet.
+// surface, from the pixel's level blended with the coarser levels: always
+// a little, and more while the entry has few samples. Black where nothing
+// has been sampled yet.
 fn cached_point_light(P: vec3<f32>, N: vec3<f32>, face: u32, level: u32) -> vec3<f32> {
     let voxel = surface_voxel(P, N);
     var sum = vec3<f32>(0.0);
@@ -113,7 +117,11 @@ fn cached_point_light(P: vec3<f32>, N: vec3<f32>, face: u32, level: u32) -> vec3
         if entry.a <= 0.0 {
             continue;
         }
-        let w = remaining * min(entry.a / CONFIDENCE, 1.0);
+        var share = min(entry.a / CONFIDENCE, 1.0);
+        if k == level {
+            share = min(share, 1.0 - PARENT_SHARE);
+        }
+        let w = remaining * share;
         sum += w * entry.rgb;
         remaining -= w;
     }
