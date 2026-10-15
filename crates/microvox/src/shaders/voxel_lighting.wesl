@@ -46,6 +46,11 @@ struct LightCacheEntry {
 }
 
 const PROBES: u32 = 16u;
+const MAX_LEVEL: u32 = 3u;
+const LEVEL_PIXELS: f32 = 4.0;
+// Samples an entry needs before it is trusted on its own rather than
+// blended towards its parent.
+const CONFIDENCE: f32 = 8.0;
 
 fn lowbias32(x0: u32) -> u32 {
     var x = x0;
@@ -57,33 +62,62 @@ fn lowbias32(x0: u32) -> u32 {
     return x;
 }
 
-fn face_key(voxel: vec3<i32>, face: u32) -> vec2<u32> {
-    let v = vec3<u32>(voxel);
-    let a = lowbias32((v.x * 0x9E3779B1u) ^ lowbias32((v.y * 0x85EBCA77u) ^ lowbias32((v.z * 0xC2B2AE3Du) ^ face)));
-    let b = lowbias32((v.z * 0x27D4EB2Fu) ^ lowbias32((v.x * 0x165667B1u) ^ lowbias32((v.y * 0x9E3779B1u) ^ (face + 0x5bd1e995u))));
+fn face_key(voxel: vec3<i32>, face: u32, level: u32) -> vec2<u32> {
+    let v = vec3<u32>(voxel >> vec3<u32>(level));
+    let tag = face + 8u * level;
+    let a = lowbias32((v.x * 0x9E3779B1u) ^ lowbias32((v.y * 0x85EBCA77u) ^ lowbias32((v.z * 0xC2B2AE3Du) ^ tag)));
+    let b = lowbias32((v.z * 0x27D4EB2Fu) ^ lowbias32((v.x * 0x165667B1u) ^ lowbias32((v.y * 0x9E3779B1u) ^ (tag + 0x5bd1e995u))));
     return vec2<u32>(max(a, 1u), b);
+}
+
+fn cache_level(view_z: f32, is_orthographic: bool) -> u32 {
+    let height = f32(textureDimensions(gbuffer).y);
+    var pixels_per_voxel = params.voxel_size * view.clip_from_view[1][1] * height * 0.5;
+    if !is_orthographic {
+        pixels_per_voxel = pixels_per_voxel / max(abs(view_z), 1e-3);
+    }
+    let level = ceil(log2(LEVEL_PIXELS / max(pixels_per_voxel, 1e-4)));
+    return u32(clamp(level, 0.0, f32(MAX_LEVEL)));
 }
 
 fn surface_voxel(P: vec3<f32>, N: vec3<f32>) -> vec3<i32> {
     return vec3<i32>(floor(P / params.voxel_size - N * 0.5));
 }
 
-// The cached point light radiance of a face, black when it has none yet.
-fn cached_radiance(P: vec3<f32>, N: vec3<f32>, face: u32) -> vec3<f32> {
-    let key = face_key(surface_voxel(P, N), face);
+// One cache entry's value (rgb) and sample count (a), or zero.
+fn cache_lookup(key: vec2<u32>) -> vec4<f32> {
     for (var i = 0u; i < PROBES; i++) {
         let idx = (key.y + i) & params.cache_mask;
         let k0 = light_cache[idx].key0;
         if k0 == 0u {
-            return vec3<f32>(0.0);
+            return vec4<f32>(0.0);
         }
         if k0 == key.x && light_cache[idx].key1 == key.y {
             let rg = unpack2x16float(light_cache[idx].radiance_rg);
             let bn = unpack2x16float(light_cache[idx].radiance_bn);
-            return vec3(rg, bn.x);
+            return vec4(rg, bn.x, bn.y);
         }
     }
-    return vec3<f32>(0.0);
+    return vec4<f32>(0.0);
+}
+
+// The cached point light of a face: incoming light shaded for a white
+// surface, from the pixel's level, blended towards coarser levels while
+// the entry has few samples. Black where nothing has been sampled yet.
+fn cached_point_light(P: vec3<f32>, N: vec3<f32>, face: u32, level: u32) -> vec3<f32> {
+    let voxel = surface_voxel(P, N);
+    var sum = vec3<f32>(0.0);
+    var remaining = 1.0;
+    for (var k = level; k <= MAX_LEVEL && remaining > 0.001; k++) {
+        let entry = cache_lookup(face_key(voxel, face, k));
+        if entry.a <= 0.0 {
+            continue;
+        }
+        let w = remaining * min(entry.a / CONFIDENCE, 1.0);
+        sum += w * entry.rgb;
+        remaining -= w;
+    }
+    return select(sum / (1.0 - remaining), vec3<f32>(0.0), remaining >= 0.999);
 }
 
 const FACE_NORMALS = array<vec3<f32>, 6>(
@@ -232,7 +266,14 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     @if(SUN_SHADOWS) {
         sun_shadow = upsample(shadow_mask, px, depth, g.a).r;
     }
-    let point_radiance = cached_radiance(world_position, normal, face);
+    let view_z = dot(vec4<f32>(
+        view.view_from_world[0].z,
+        view.view_from_world[1].z,
+        view.view_from_world[2].z,
+        view.view_from_world[3].z
+    ), vec4(world_position, 1.0));
+    let level = cache_level(view_z, pbr_input.is_orthographic);
+    let point_radiance = cached_point_light(world_position, normal, face, level) * g.rgb;
     let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission);
     return main_pass_post_lighting_processing(pbr_input, lit);
 }
