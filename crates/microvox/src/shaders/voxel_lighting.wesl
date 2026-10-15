@@ -55,6 +55,13 @@ struct LightCacheEntry {
     iacc_g: u32,
     iacc_b: u32,
     iacc_n: u32,
+    vis_a: u32,
+    vis_b: u32,
+    // What a pixel on this cell should see: point and bounced light blended
+    // with the parent level by confidence, computed when the entry is
+    // merged so the lighting pass reads one entry. (r, g) and (b, valid).
+    display_rg: u32,
+    display_bn: u32,
 }
 
 const PROBES: u32 = 16u;
@@ -356,7 +363,20 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     ), vec4(world_position, 1.0));
     let level = cache_level(view_z, pbr_input.is_orthographic);
     var found = false;
-    var point_radiance = cached_light(world_position, normal, face, level, &found) * g.rgb;
+    var point_radiance = vec3<f32>(0.0);
+    let direct = cache_find(face_key(surface_cell(world_position, normal, level), face, level));
+    var displayed = false;
+    if direct != NO_ENTRY {
+        let bn = unpack2x16float(light_cache[direct].display_bn);
+        if bn.y > 0.0 {
+            point_radiance = vec3(unpack2x16float(light_cache[direct].display_rg), bn.x) * g.rgb;
+            displayed = true;
+            found = true;
+        }
+    }
+    if !displayed {
+        point_radiance = cached_light(world_position, normal, face, level, &found) * g.rgb;
+    }
     if !found {
         // Nothing cached for this face yet (it was just revealed): shade the
         // nearest point lights unshadowed rather than show black until the

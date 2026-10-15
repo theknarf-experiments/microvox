@@ -143,7 +143,7 @@ pub struct VoxelLighting {
     /// grow with resolution. Each sample traces two rays.
     pub light_samples_per_frame: u32,
     /// Voxel faces the light cache can hold at least; rounded up to a power
-    /// of two, 84 bytes each, and raised to half the largest view's pixel
+    /// of two, 100 bytes each, and raised to half the largest view's pixel
     /// count so a full screen of cells fits. Faces not seen for a while are
     /// recycled.
     pub light_cache_entries: u32,
@@ -994,7 +994,7 @@ struct RestirParams {
 }
 
 /// Matches `LightCacheEntry` in the shaders.
-const LIGHT_CACHE_ENTRY_BYTES: u64 = 84;
+const LIGHT_CACHE_ENTRY_BYTES: u64 = 100;
 
 /// The world-space light cache: a hash grid of voxel faces with their ReSTIR
 /// reservoir and accumulated point light radiance, shared by all views.
@@ -1624,11 +1624,11 @@ struct VoxelViewInputs {
 struct VoxelRestirFrame(u32);
 
 /// Matches the trace shader's structs and bin count.
-const SAMPLE_STATE_BYTES: u64 = 32;
+const SAMPLE_STATE_BYTES: u64 = 36;
 const RAY_BYTES: u64 = 32;
 const RAY_RESULT_BYTES: u64 = 16;
 const RAYS_PER_SAMPLE: u64 = 2;
-const RAY_BINS: u64 = 96;
+const RAY_BINS: u64 = 6144;
 const RAY_QUEUE_BYTES: u64 = 16 + RAY_BINS * 4 * 3;
 
 /// Buffers handing rays from the ReSTIR sampling pass to the trace compute
@@ -1934,6 +1934,7 @@ fn draw_voxel_gbuffer_pass(
 /// Sun visibility per pixel, traced through the voxel world.
 fn draw_voxel_shadow_mask(
     view: ViewQuery<VoxelViewQuery>,
+    suns: Query<&ExtractedDirectionalLight>,
     mut render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
 ) {
@@ -1944,6 +1945,13 @@ fn draw_voxel_shadow_mask(
     else {
         return;
     };
+    // With the sun below the horizon there is nothing to shadow; the mask
+    // is still cleared to lit, which the lighting pass then multiplies with
+    // a sun that contributes nothing.
+    let sun_up = suns
+        .iter()
+        .next()
+        .is_some_and(|sun| sun.transform.back().y > 0.0);
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
@@ -1962,6 +1970,9 @@ fn draw_voxel_shadow_mask(
         occlusion_query_set: None,
         multiview_mask: None,
     });
+    if !sun_up {
+        return;
+    }
     let span = diagnostics.pass_span(&mut pass, "microvox_shadow_mask_pass");
     pass.set_render_pipeline(pipeline);
     pass.set_bind_group(0, &mesh_view.main, &mesh_view.main_offsets);

@@ -177,6 +177,29 @@ struct LightCacheEntry {
     iacc_g: atomic<u32>,
     iacc_b: atomic<u32>,
     iacc_n: atomic<u32>,
+    // Cached visibility of the two lights last traced from this cell: a
+    // VIS_* tag of the light and its position, with the result in the top
+    // bit. Lights and geometry rarely change, so a cell keeps picking the
+    // same lights and would retrace the same ray every frame.
+    vis_a: u32,
+    vis_b: u32,
+    // What a pixel on this cell should see: point and bounced light blended
+    // with the parent level by confidence, computed when the entry is
+    // merged so the lighting pass reads one entry. (r, g) and (b, valid).
+    display_rg: u32,
+    display_bn: u32,
+}
+
+// Visibility tags: light index in the low 16 bits, a hash of the light's
+// position (quantized) in the next 14, VIS_VALID and VIS_LIT above.
+const VIS_VALID: u32 = 0x40000000u;
+const VIS_LIT: u32 = 0x80000000u;
+const VIS_TAG_MASK: u32 = 0x3fffffffu;
+
+fn visibility_tag(light: u32, position: vec3<f32>) -> u32 {
+    let q = vec3<u32>(vec3<i32>(floor(position * 4.0)));
+    let h = lowbias32((q.x * 0x9E3779B1u) ^ (q.y * 0x85EBCA77u) ^ (q.z * 0xC2B2AE3Du)) & 0x3fffu;
+    return (light & 0xffffu) | (h << 16u) | VIS_VALID;
 }
 
 // Fixed-point scale of the per-frame sums, and the largest sample folded
@@ -199,6 +222,9 @@ struct SampleState {
     // already final.
     point_ray: u32,
     bounce_ray: u32,
+    // Visibility tag of the light the point ray tests, for the entry's
+    // visibility slots; zero when nothing is to be recorded.
+    vis_tag: u32,
 }
 
 // A ray to trace, in voxel units.
@@ -231,8 +257,12 @@ struct RayQueue {
 const NO_RAY: u32 = 0xffffffffu;
 const RAY_RESOLVED: u32 = 0xfffffffeu;
 const HIT: u32 = 0x100u;
-// Direction bins: six dominant axes, each split 4x4 by the other two.
-const BINS: u32 = 96u;
+// Ray bins: six dominant axes, each split 4x4 by the other two, times a
+// bucket of the origin's 16-voxel region, so rays sorted into one bin
+// start close together and head the same way.
+const DIRECTION_BINS: u32 = 96u;
+const ORIGIN_BUCKETS: u32 = 64u;
+const BINS: u32 = 6144u;
 
 @group(3) @binding(0) var gbuffer: texture_2d<f32>;
 @group(3) @binding(1) var depth_texture: texture_depth_2d;
@@ -261,8 +291,10 @@ const CANDIDATES: u32 = 8u;
 // A little reuse keeps bright picks from being forgotten between frames.
 const HISTORY_CAP: f32 = 0.5;
 // Longest running average of the resolved light, in frames (the trace
-// shader does the averaging).
+// shader does the averaging), and the frames of bounced light after which
+// a cell traces bounce rays only every other frame.
 const ACCUMULATION: f32 = 256.0;
+const BOUNCE_SETTLED_FRAMES: f32 = 32.0;
 // Light cache probing: slots tried after the home slot. Free slots and
 // entries unsampled for STALE_FRAMES are taken first; when none is found
 // the oldest probed entry is recycled, so a full cache replaces what was
@@ -279,8 +311,10 @@ const MAX_LEVEL: i32 = 3;
 const LEVEL_PIXELS: f32 = 4.0;
 const SUBDIVIDE_PIXELS: f32 = 16.0;
 // Samples an entry needs before it is trusted on its own rather than
-// blended towards its parent. Matches the lighting shader.
+// blended towards its parent, and the share of a cell's light that always
+// comes from the parent. Match the lighting shader.
 const CONFIDENCE: f32 = 8.0;
+const PARENT_SHARE: f32 = 0.5;
 // Cap on a reservoir's contribution weight, per light in reach. Moving
 // lights make the target of a reused sample drift between frames, and
 // weights computed against a stale target can grow without bound. Candidates
@@ -555,6 +589,10 @@ fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
         light_cache[idx].indirect_rg = 0u;
         light_cache[idx].indirect_bn = 0u;
         light_cache[idx].indirect_stats = 0u;
+        light_cache[idx].vis_a = 0u;
+        light_cache[idx].vis_b = 0u;
+        light_cache[idx].display_rg = 0u;
+        light_cache[idx].display_bn = 0u;
         atomicStore(&light_cache[idx].acc_r, 0u);
         atomicStore(&light_cache[idx].acc_g, 0u);
         atomicStore(&light_cache[idx].acc_b, 0u);
@@ -582,9 +620,9 @@ fn average_step(rg: u32, bn: u32, frame_mean: vec3<f32>) -> vec2<u32> {
 // Folds the samples the resolve pass summed into an entry last frame into
 // its averages, once per frame: the first sample to touch the entry this
 // frame takes the sums.
-fn cache_merge(idx: u32) {
+fn cache_merge(idx: u32) -> bool {
     if light_cache[idx].frame == params.frame {
-        return;
+        return false;
     }
     light_cache[idx].frame = params.frame;
     let n = atomicExchange(&light_cache[idx].acc_n, 0u);
@@ -611,6 +649,36 @@ fn cache_merge(idx: u32) {
         light_cache[idx].indirect_rg = packed.x;
         light_cache[idx].indirect_bn = packed.y;
     }
+    return true;
+}
+
+// An entry's point and bounced light and the smaller of their sample
+// counts, or zero for NO_ENTRY.
+fn entry_light(idx: u32) -> vec4<f32> {
+    if idx == NO_ENTRY {
+        return vec4<f32>(0.0);
+    }
+    let rg = unpack2x16float(light_cache[idx].radiance_rg);
+    let bn = unpack2x16float(light_cache[idx].radiance_bn);
+    let irg = unpack2x16float(light_cache[idx].indirect_rg);
+    let ibn = unpack2x16float(light_cache[idx].indirect_bn);
+    return vec4(vec3(rg, bn.x) + vec3(irg, ibn.x), min(bn.y, ibn.y));
+}
+
+// Writes what pixels on `idx` should see: its own light blended with the
+// parent's by confidence, the parent always keeping PARENT_SHARE.
+fn cache_display(idx: u32, parent: u32) {
+    let own = entry_light(idx);
+    let up = entry_light(parent);
+    var own_w = min(min(own.a / CONFIDENCE, 1.0), 1.0 - PARENT_SHARE);
+    var up_w = (1.0 - own_w) * min(up.a / CONFIDENCE, 1.0);
+    let total = own_w + up_w;
+    var value = own.rgb;
+    if total > 0.0 {
+        value = (own.rgb * own_w + up.rgb * up_w) / total;
+    }
+    light_cache[idx].display_rg = pack2x16float(value.rg);
+    light_cache[idx].display_bn = pack2x16float(vec2(value.b, 1.0));
 }
 
 // The cache entry of a face, claiming a free or stale slot (and emptying
@@ -619,7 +687,7 @@ fn cache_merge(idx: u32) {
 fn cache_acquire(key: vec2<u32>) -> u32 {
     let idx = cache_acquire_slot(key);
     if idx != NO_ENTRY {
-        cache_merge(idx);
+        let _merged = cache_merge(idx);
     }
     return idx;
 }
@@ -756,10 +824,16 @@ fn ray_bin(dir: vec3<f32>) -> u32 {
     return face * 16u + u32(uv.x * 4.0) + 4u * u32(uv.y * 4.0);
 }
 
+// Bucket of a ray origin's 16-voxel region.
+fn origin_bucket(origin: vec3<f32>) -> u32 {
+    let region = vec3<u32>(vec3<i32>(floor(origin / 16.0)));
+    return lowbias32((region.x * 0x9E3779B1u) ^ (region.y * 0x85EBCA77u) ^ (region.z * 0xC2B2AE3Du)) % ORIGIN_BUCKETS;
+}
+
 // Appends a ray for the trace shader and returns its index.
 fn queue_ray(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> u32 {
     let index = atomicAdd(&queue.count, 1u);
-    let bin = ray_bin(dir);
+    let bin = ray_bin(dir) * ORIGIN_BUCKETS + origin_bucket(origin);
     atomicAdd(&queue.bin_count[bin], 1u);
     rays[index] = Ray(origin, max_t, dir, bin);
     return index;
@@ -780,7 +854,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let g = textureLoad(gbuffer, px, 0);
     let depth = textureLoad(depth_texture, px, 0);
     if g.a == 0.0 {
-        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY);
+        samples[sample_index] = SampleState(0.0, 0.0, 0.0, NO_ENTRY, NO_ENTRY, 0u, NO_RAY, NO_RAY, 0u);
         return vec4<f32>(0.0);
     }
 
@@ -830,6 +904,11 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     if level < MAX_LEVEL {
         parent = cache_acquire(face_key(surface_cell(P, N, level + 1), face, level + 1));
     }
+    if idx != NO_ENTRY && light_cache[idx].frame == params.frame {
+        // Once per frame per entry (the first sample to merge it does this
+        // too, so a just-merged entry shows the frame's new value).
+        cache_display(idx, parent);
+    }
     var history = Reservoir(NO_LIGHT, 0.0, 0.0, 0.0);
     if idx != NO_ENTRY {
         history = Reservoir(
@@ -839,7 +918,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             light_cache[idx].w,
         );
     }
-    var state = SampleState(0.0, 0.0, 0.0, idx, parent, u32(count > 0u), NO_RAY, NO_RAY);
+    var state = SampleState(0.0, 0.0, 0.0, idx, parent, u32(count > 0u), NO_RAY, NO_RAY, 0u);
     let origin = P / voxel_view.voxel_size + N * SURFACE_OFFSET;
 
     // Reference: every light in reach, each traced here and now.
@@ -914,7 +993,27 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             // The ray stops at the light's radius (at least one voxel), so
             // a bulb modelled inside its own lamp still lights the scene.
             let skip = max(1.0, position_radius.w / voxel_view.voxel_size);
-            state.point_ray = queue_ray(origin, to_light / dist, dist / voxel_view.voxel_size - skip);
+            // Reuse the cell's cached visibility of this light if it has it.
+            let tag = visibility_tag(r.light, position_radius.xyz);
+            var cached = 0u;
+            if idx != NO_ENTRY {
+                let a = light_cache[idx].vis_a;
+                let b = light_cache[idx].vis_b;
+                if (a & VIS_TAG_MASK) == tag {
+                    cached = a;
+                } else if (b & VIS_TAG_MASK) == tag {
+                    cached = b;
+                }
+            }
+            if cached != 0u {
+                state.point_ray = RAY_RESOLVED;
+                if (cached & VIS_LIT) == 0u {
+                    unshadowed = vec3<f32>(0.0);
+                }
+            } else {
+                state.point_ray = queue_ray(origin, to_light / dist, dist / voxel_view.voxel_size - skip);
+                state.vis_tag = tag;
+            }
         }
     }
     state.unshadowed_r = unshadowed.r;
@@ -927,7 +1026,17 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         light_cache[idx].w = r.w;
     }
 
-    // One cosine-weighted bounce ray, resolved from the cache where it lands.
+    // One cosine-weighted bounce ray, resolved from the cache where it
+    // lands. Once the cell's bounced light has settled, only every other
+    // frame traces one.
+    var settled = false;
+    if idx != NO_ENTRY {
+        settled = unpack2x16float(light_cache[idx].indirect_bn).y >= BOUNCE_SETTLED_FRAMES;
+    }
+    if settled && ((params.frame + u32(cell.x) + u32(cell.z)) & 1u) == 1u {
+        samples[sample_index] = state;
+        return vec4(unshadowed, 1.0);
+    }
     let u1 = u_bounce.x;
     let u2 = u_bounce.y;
     let rad = sqrt(u1);

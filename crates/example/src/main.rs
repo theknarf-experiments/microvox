@@ -26,6 +26,8 @@
 //! `--reference-lights` shades every point light in reach with its own
 //! visibility ray instead of resampling (slow; a reference to compare against),
 //! `--light-cache-entries <n>` sizes the world-space light cache (default 1M),
+//! `--low-dpi` renders the window at its logical size (a quarter of the
+//! pixels on a 2x display, scaled up by the OS),
 //! `--point-lights <n>` scatters n moving coloured point lights over the
 //! loaded voxels, `--time <hour>` starts the day cycle at that hour (default
 //! 15, `--night` is midnight), `--no-scene-lights` leaves out the point
@@ -107,6 +109,9 @@ struct Options {
     tonemapping: Tonemapping,
     /// Voxel faces the light cache holds.
     light_cache_entries: u32,
+    /// Render the window at its logical size instead of the display's
+    /// physical pixels.
+    low_dpi: bool,
 }
 
 /// What the example shows.
@@ -162,6 +167,7 @@ fn parse_args() -> (bool, Scene, Options) {
         light_cache_entries: value_of("--light-cache-entries")
             .and_then(|v| v.parse().ok())
             .unwrap_or(1 << 20),
+        low_dpi: args.iter().any(|a| a == "--low-dpi"),
         tonemapping: match value_of("--tonemapping").as_deref() {
             Some("tony") | None => Tonemapping::TonyMcMapface,
             Some("aces") => Tonemapping::AcesFitted,
@@ -235,10 +241,19 @@ fn main() {
                 .set(microvox::render_plugin())
                 .set(WindowPlugin {
                     primary_window: Some(Window {
-                        resolution: options
-                            .resolution
-                            .map(WindowResolution::from)
-                            .unwrap_or_default(),
+                        resolution: {
+                            let mut resolution = options
+                                .resolution
+                                .map(WindowResolution::from)
+                                .unwrap_or_default();
+                            if options.low_dpi {
+                                // One rendered pixel per logical pixel: a
+                                // quarter of the work on a 2x display, and
+                                // the OS scales the result up.
+                                resolution = resolution.with_scale_factor_override(1.0);
+                            }
+                            resolution
+                        },
                         present_mode: if options.vsync {
                             PresentMode::AutoVsync
                         } else {

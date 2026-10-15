@@ -135,6 +135,29 @@ struct LightCacheEntry {
     iacc_g: atomic<u32>,
     iacc_b: atomic<u32>,
     iacc_n: atomic<u32>,
+    // Cached visibility of the two lights last traced from this cell: a
+    // VIS_* tag of the light and its position, with the result in the top
+    // bit. Lights and geometry rarely change, so a cell keeps picking the
+    // same lights and would retrace the same ray every frame.
+    vis_a: u32,
+    vis_b: u32,
+    // What a pixel on this cell should see: point and bounced light blended
+    // with the parent level by confidence, computed when the entry is
+    // merged so the lighting pass reads one entry. (r, g) and (b, valid).
+    display_rg: u32,
+    display_bn: u32,
+}
+
+// Visibility tags: light index in the low 16 bits, a hash of the light's
+// position (quantized) in the next 14, VIS_VALID and VIS_LIT above.
+const VIS_VALID: u32 = 0x40000000u;
+const VIS_LIT: u32 = 0x80000000u;
+const VIS_TAG_MASK: u32 = 0x3fffffffu;
+
+fn visibility_tag(light: u32, position: vec3<f32>) -> u32 {
+    let q = vec3<u32>(vec3<i32>(floor(position * 4.0)));
+    let h = lowbias32((q.x * 0x9E3779B1u) ^ (q.y * 0x85EBCA77u) ^ (q.z * 0xC2B2AE3Du)) & 0x3fffu;
+    return (light & 0xffffu) | (h << 16u) | VIS_VALID;
 }
 
 // Fixed-point scale of the per-frame sums, and the largest sample folded
@@ -157,6 +180,9 @@ struct SampleState {
     // already final.
     point_ray: u32,
     bounce_ray: u32,
+    // Visibility tag of the light the point ray tests, for the entry's
+    // visibility slots; zero when nothing is to be recorded.
+    vis_tag: u32,
 }
 
 // A ray to trace, in voxel units.
@@ -189,8 +215,12 @@ struct RayQueue {
 const NO_RAY: u32 = 0xffffffffu;
 const RAY_RESOLVED: u32 = 0xfffffffeu;
 const HIT: u32 = 0x100u;
-// Direction bins: six dominant axes, each split 4x4 by the other two.
-const BINS: u32 = 96u;
+// Ray bins: six dominant axes, each split 4x4 by the other two, times a
+// bucket of the origin's 16-voxel region, so rays sorted into one bin
+// start close together and head the same way.
+const DIRECTION_BINS: u32 = 96u;
+const ORIGIN_BUCKETS: u32 = 64u;
+const BINS: u32 = 6144u;
 
 @group(1) @binding(0) var<uniform> params: RestirParams;
 @group(1) @binding(1) var<storage, read_write> light_cache: array<LightCacheEntry>;
@@ -484,6 +514,10 @@ fn cache_add(idx: u32, sample: vec3<f32>) {
     if unpack2x16float(light_cache[idx].radiance_bn).y == 0.0 {
         light_cache[idx].radiance_rg = pack2x16float(sample.rg);
         light_cache[idx].radiance_bn = pack2x16float(vec2(sample.b, 1.0));
+        if unpack2x16float(light_cache[idx].display_bn).y == 0.0 {
+            light_cache[idx].display_rg = pack2x16float(sample.rg);
+            light_cache[idx].display_bn = pack2x16float(vec2(sample.b, 1.0));
+        }
     }
     let s = vec3<u32>(clamp(sample, vec3<f32>(0.0), vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
     atomicAdd(&light_cache[idx].acc_r, s.r);
@@ -508,6 +542,15 @@ fn cache_add_indirect(idx: u32, sample: vec3<f32>) {
 // surface, from the given level blended towards coarser ones while entries
 // have few samples. Mirrors the lighting shader's lookup.
 fn cached_incoming(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f32> {
+    // The display value, when the entry has one, is already the blend the
+    // lighting pass uses: one probe.
+    let direct = cache_find(face_key(surface_cell(P, N, level), face, level));
+    if direct != NO_ENTRY {
+        let bn = unpack2x16float(light_cache[direct].display_bn);
+        if bn.y > 0.0 {
+            return vec3(unpack2x16float(light_cache[direct].display_rg), bn.x);
+        }
+    }
     var point_sum = vec3<f32>(0.0);
     var point_left = 1.0;
     var indirect_sum = vec3<f32>(0.0);
@@ -573,11 +616,26 @@ fn hit_face(dir: vec3<f32>) -> u32 {
 
 // --- Passes ------------------------------------------------------------------
 
-// Turns the bin counts into offsets.
-@compute @workgroup_size(1)
-fn scan() {
+// Turns the bin counts into offsets: one workgroup, each thread summing a
+// run of bins, then a prefix over the runs.
+const SCAN_THREADS: u32 = 256u;
+var<workgroup> run_sums: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn scan(@builtin(local_invocation_index) t: u32) {
+    let per_thread = BINS / SCAN_THREADS;
+    let first = t * per_thread;
+    var sum = 0u;
+    for (var b = first; b < first + per_thread; b++) {
+        sum += atomicLoad(&queue.bin_count[b]);
+    }
+    run_sums[t] = sum;
+    workgroupBarrier();
     var offset = 0u;
-    for (var b = 0u; b < BINS; b++) {
+    for (var i = 0u; i < t; i++) {
+        offset += run_sums[i];
+    }
+    for (var b = first; b < first + per_thread; b++) {
         queue.bin_offset[b] = offset;
         offset += atomicLoad(&queue.bin_count[b]);
     }
@@ -666,6 +724,19 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
         cache_add(state.entry, point);
         if bounced {
             cache_add_indirect(state.entry, bounce);
+        }
+        // Remember the traced visibility, replacing the older of the two
+        // slots.
+        if state.vis_tag != 0u && state.point_ray != RAY_RESOLVED && state.point_ray != NO_RAY {
+            let lit = (results[state.point_ray].axis_hit & HIT) == 0u;
+            let slot = state.vis_tag | select(0u, VIS_LIT, lit);
+            let round = light_cache[state.entry].indirect_stats;
+            if (round & 1u) == 0u {
+                light_cache[state.entry].vis_a = slot;
+            } else {
+                light_cache[state.entry].vis_b = slot;
+            }
+            light_cache[state.entry].indirect_stats = round + 1u;
         }
     }
     if state.parent != NO_ENTRY {
