@@ -113,8 +113,18 @@ struct RestirParams {
     settled_skip: u32,
     // Capacity of the ray buffers; rays past it are dropped.
     max_rays: u32,
-    _pad1: u32,
+    // Pixels a voxel covers at distance one (perspective) or anywhere
+    // (orthographic) in the view cache levels are picked for: a lighting
+    // view uses its owner's.
+    level_scale: f32,
+    // Index of the view's first sample in the sample buffer (a lighting
+    // view queues behind its owner's samples), and the samples the resolve
+    // pass walks.
+    sample_base: u32,
+    sample_total: u32,
     _pad2: u32,
+    _pad3: u32,
+    _pad4: u32,
 }
 
 // The hot half of a light cache entry: the key every probe compares and
@@ -796,7 +806,7 @@ fn bounce_light(ray: Ray, result: RayResult) -> vec3<f32> {
 @compute @workgroup_size(64)
 fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
-    if i >= params.width * params.height {
+    if i >= params.sample_total {
         return;
     }
     let state = samples[i];

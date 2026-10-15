@@ -34,8 +34,18 @@ struct RestirParams {
     settled_skip: u32,
     // Capacity of the ray buffers; rays past it are dropped.
     max_rays: u32,
-    _pad1: u32,
+    // Pixels a voxel covers at distance one (perspective) or anywhere
+    // (orthographic) in the view cache levels are picked for: a lighting
+    // view uses its owner's.
+    level_scale: f32,
+    // Index of the view's first sample in the sample buffer (a lighting
+    // view queues behind its owner's samples), and the samples the resolve
+    // pass walks.
+    sample_base: u32,
+    sample_total: u32,
     _pad2: u32,
+    _pad3: u32,
+    _pad4: u32,
 }
 
 struct LightKey {
@@ -96,8 +106,7 @@ fn face_key(cell: vec3<i32>, face: u32, level: i32) -> vec2<u32> {
 }
 
 fn cache_level(view_z: f32, is_orthographic: bool) -> i32 {
-    let height = f32(textureDimensions(gbuffer).y);
-    var pixels_per_voxel = params.voxel_size * view.clip_from_view[1][1] * height * 0.5;
+    var pixels_per_voxel = params.level_scale;
     if !is_orthographic {
         pixels_per_voxel = pixels_per_voxel / max(abs(view_z), 1e-3);
     }
@@ -343,9 +352,30 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             found = true;
         }
     }
+    // No level of this face has been sampled yet: typically a sliver (the
+    // side of a ledge, a face seen edge-on) no sample has landed on. Take
+    // the light of a face at right angles to it at the same spot, which is
+    // far closer than unshadowed lamps and an unoccluded sky.
+    for (var f = 0u; f < 6u && !found; f++) {
+        if (f >> 1u) == (face >> 1u) {
+            continue;
+        }
+        for (var k = max(level, 0); k <= MAX_LEVEL && !found; k++) {
+            let idx = cache_find(face_key(surface_cell(world_position, FACE_NORMALS[f], k), f, k));
+            if idx == NO_ENTRY {
+                continue;
+            }
+            let bn = light_keys[idx].display_bn;
+            if display_valid(bn) {
+                point_radiance = vec3(unpack2x16float(light_keys[idx].display_rg), display_b(bn)) * g.rgb;
+                sky_visibility = display_sky(bn);
+                found = true;
+            }
+        }
+    }
     if !found {
-        // No entry for this face yet (revealed this frame): every point
-        // light in reach, unshadowed, until the sampling pass gets to it.
+        // Nothing around has been sampled either: every point light in
+        // reach, unshadowed, until the sampling pass gets to it.
         point_radiance = unshadowed_point_lights(pbr_input) * g.rgb;
     }
     let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission, sky_visibility);

@@ -36,6 +36,9 @@
 //! drawn at full detail while its voxels cover at least n pixels (default
 //! 2), at half resolution down to n/2 pixels and at quarter resolution
 //! below that; `--no-lod` draws every brick at full detail (for A/B),
+//! `--lighting-view-size <n>` sets the edge of the small camera that samples
+//! the light cache behind and beside the player so revealed faces arrive
+//! lit (default 128), `--no-lighting-views` turns it off (for A/B),
 //! `--low-dpi` renders the window at its logical size (a quarter of the
 //! pixels on a 2x display, scaled up by the OS),
 //! `--point-lights <n>` scatters n moving coloured point lights over the
@@ -82,8 +85,8 @@ use bevy::winit::WinitPlugin;
 use microvox::{
     DayCyclePlugin, MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, Recorder, RecordingPlugin,
     RemoteControlPlugin, StaticSkyLight, StaticSkyLightPlugin, SunCycle, SunExposure, TimeOfDay,
-    VoxModel, VoxelLighting, VoxelVolume, VoxelVolumeLights, VoxelWorld, start_recording,
-    stop_recording,
+    VoxModel, VoxelLighting, VoxelLightingView, VoxelVolume, VoxelVolumeLights, VoxelWorld,
+    start_recording, stop_recording,
 };
 
 /// The workspace `assets/` directory, resolved at compile time so the binary
@@ -124,6 +127,9 @@ struct Options {
     settled_skip: bool,
     /// Pixels a voxel must cover to be drawn at full detail; 0 disables LOD.
     lod_pixels: f32,
+    /// Edge of the lighting view that warms the light cache off screen;
+    /// 0 disables it.
+    lighting_view_size: u32,
     /// Render the window at its logical size instead of the display's
     /// physical pixels.
     low_dpi: bool,
@@ -191,6 +197,13 @@ fn parse_args() -> (bool, Scene, Options) {
             value_of("--lod-pixels")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2.0)
+        },
+        lighting_view_size: if args.iter().any(|a| a == "--no-lighting-views") {
+            0
+        } else {
+            value_of("--lighting-view-size")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(128)
         },
         low_dpi: args.iter().any(|a| a == "--low-dpi"),
         record_fps: value_of("--record-fps")
@@ -343,6 +356,7 @@ fn main() {
         light_cache_entries: options.light_cache_entries,
         settled_skip: options.settled_skip,
         lod_pixels: options.lod_pixels,
+        lighting_view_size: options.lighting_view_size,
         ..default()
     })
     .insert_resource(options)
@@ -606,12 +620,15 @@ fn toggle_recording(world: &mut World) {
     }
 }
 
+/// The cameras a player looks through (not the renderer's lighting views).
+type PlayerCameras = (With<Camera3d>, Without<VoxelLightingView>);
+
 /// Number keys flip the expensive parts of the frame on and off.
 fn handle_toggles(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     mut lighting: ResMut<VoxelLighting>,
-    cameras: Query<(Entity, Has<StaticSkyLight>, Has<Bloom>), With<Camera3d>>,
+    cameras: Query<(Entity, Has<StaticSkyLight>, Has<Bloom>), PlayerCameras>,
 ) {
     if keys.just_pressed(KeyCode::Digit1) {
         lighting.sun_shadows = !lighting.sun_shadows;
@@ -646,7 +663,7 @@ fn handle_toggles(
 fn update_toggle_text(
     lighting: Res<VoxelLighting>,
     recorder: Res<Recorder>,
-    cameras: Query<(Has<StaticSkyLight>, Has<Bloom>), With<Camera3d>>,
+    cameras: Query<(Has<StaticSkyLight>, Has<Bloom>), PlayerCameras>,
     windows: Query<&Window>,
     mut text: Query<&mut Text, With<ToggleText>>,
 ) {

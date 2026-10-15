@@ -51,6 +51,7 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::diagnostic::RecordDiagnostics;
+use bevy::render::extract_component::ExtractComponentPlugin;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::render_resource::{
@@ -72,12 +73,14 @@ use bevy::render::texture::{CachedTexture, TextureCache};
 use bevy::render::view::{ExtractedView, ViewDepthStencilTexture, ViewTarget};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::ShaderDefVal;
+use bevy::transform::TransformSystems;
 use bytemuck::{Pod, Zeroable};
 
 use crate::chunk::{
     BRICKS_PER_CHUNK, CHUNK_SIZE, ChunkData, FACES_PER_MESH_WORKGROUP, MIP_LEVELS, PADDED_WORDS,
     SLOT_WORDS, chunk_model_at,
 };
+use crate::lighting_view::{VoxelLightingView, sync_lighting_views};
 use crate::vox::VoxModel;
 
 /// Places a voxel model in the world.
@@ -165,6 +168,15 @@ pub struct VoxelLighting {
     /// child is), so nothing opens up at the seams. 0 draws everything at
     /// full detail.
     pub lod_pixels: f32,
+    /// Edge length in pixels of the lighting view each 3D camera gets: a
+    /// small camera that follows it and samples the light cache behind and
+    /// beside it, one direction per frame, so faces are lit before they
+    /// come on screen (see `lighting_view.rs`). It samples every pixel.
+    /// 0 disables lighting views.
+    pub lighting_view_size: u32,
+    /// Frames per lighting view frame: the view renders one frame in this
+    /// many, so its cost is spread out.
+    pub lighting_view_period: u32,
 }
 
 impl Default for VoxelLighting {
@@ -178,6 +190,8 @@ impl Default for VoxelLighting {
             reference_point_lights: false,
             settled_skip: true,
             lod_pixels: 2.0,
+            lighting_view_size: 128,
+            lighting_view_period: 2,
         }
     }
 }
@@ -267,6 +281,7 @@ impl Plugin for VoxelRenderPlugin {
         embedded_asset!(app, "shaders/voxel_restir.wesl");
         embedded_asset!(app, "shaders/voxel_trace.wesl");
         embedded_asset!(app, "shaders/voxel_lighting.wesl");
+        embedded_asset!(app, "shaders/voxel_probe.wesl");
 
         app.init_resource::<ChunkedModels>()
             .init_resource::<VoxelWorld>()
@@ -274,8 +289,13 @@ impl Plugin for VoxelRenderPlugin {
             .add_plugins((
                 ExtractResourcePlugin::<VoxelWorld>::default(),
                 ExtractResourcePlugin::<VoxelLighting>::default(),
+                ExtractComponentPlugin::<VoxelLightingView>::default(),
             ))
-            .add_systems(PostUpdate, chunk_volumes);
+            .add_systems(PostUpdate, chunk_volumes)
+            .add_systems(
+                PostUpdate,
+                sync_lighting_views.before(TransformSystems::Propagate),
+            );
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -787,6 +807,8 @@ enum CameraPipeline {
     Restir,
     /// Fullscreen shading pass; the flag reads the shadow mask.
     Lighting(bool),
+    /// Fullscreen pass tracing a lighting view's depth and G-buffer.
+    Probe,
 }
 
 #[derive(Resource)]
@@ -810,6 +832,7 @@ struct VoxelPipelines {
     shadow: Handle<Shader>,
     restir: Handle<Shader>,
     lighting: Handle<Shader>,
+    probe: Handle<Shader>,
     /// Compute passes over the queued rays: bin scan, scatter into bins,
     /// trace in bin order, resolve samples into the cache.
     scan: CachedComputePipelineId,
@@ -942,6 +965,8 @@ fn init_voxel_pipelines(
         load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_lighting.wesl");
     let trace_shader: Handle<Shader> =
         load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_trace.wesl");
+    let probe: Handle<Shader> =
+        load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_probe.wesl");
     let compute = |label: &'static str, entry_point: &'static str| {
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some(label.into()),
@@ -968,6 +993,7 @@ fn init_voxel_pipelines(
         shadow,
         restir,
         lighting,
+        probe,
         scan,
         scatter,
         trace,
@@ -1002,6 +1028,9 @@ struct VoxelViewPipelines {
     restir: CachedRenderPipelineId,
     /// Shading pass over the pixels the G-buffer passes wrote.
     lighting: CachedRenderPipelineId,
+    /// Traced depth and G-buffer, drawn instead of the mesh passes by
+    /// lighting views.
+    probe: Option<CachedRenderPipelineId>,
 }
 
 /// G-buffer format: palette colour in rgb, `(face + 1) / 255` in alpha.
@@ -1012,7 +1041,7 @@ const SHADOW_MASK_FORMAT: TextureFormat = TextureFormat::R8Unorm;
 /// debugging view of the sampling grid.
 const RESTIR_RADIANCE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
-/// Matches `RestirParams` in the ReSTIR, trace and lighting shaders (48
+/// Matches `RestirParams` in the ReSTIR, trace and lighting shaders (64
 /// bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -1027,7 +1056,14 @@ struct RestirParams {
     sun_up: u32,
     settled_skip: u32,
     max_rays: u32,
-    _pad: [u32; 2],
+    /// Pixels a voxel covers at distance one (perspective) or anywhere
+    /// (orthographic) in the view cache levels are picked for.
+    level_scale: f32,
+    /// Index of the view's first sample in the (possibly shared) sample
+    /// buffer, and the samples the resolve pass walks.
+    sample_base: u32,
+    sample_total: u32,
+    _pad: [u32; 3],
 }
 
 /// Match `LightKey` and `LightCacheEntry` in the shaders: the hot half every
@@ -1216,10 +1252,18 @@ type CameraViewFilter = (With<ExtractedCamera>, With<Camera3d>);
 
 /// Queues the main pipelines each camera view needs and tags the view with
 /// them.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn queue_voxel_pipelines(
     mut commands: Commands,
-    views: Query<(Entity, &ExtractedView, Has<OcclusionCulling>), CameraViewFilter>,
+    views: Query<
+        (
+            Entity,
+            &ExtractedView,
+            Has<OcclusionCulling>,
+            Has<VoxelLightingView>,
+        ),
+        CameraViewFilter,
+    >,
     view_key_cache: Res<ViewKeyCache>,
     mesh_pipeline: Res<MeshPipeline>,
     fullscreen: Res<FullscreenShader>,
@@ -1227,7 +1271,7 @@ fn queue_voxel_pipelines(
     pipeline_cache: Res<PipelineCache>,
     lighting: Res<VoxelLighting>,
 ) {
-    for (entity, view, occlusion_culling) in &views {
+    for (entity, view, occlusion_culling, lighting_view) in &views {
         let Some(&key) = view_key_cache.get(&view.retained_view_entity) else {
             continue;
         };
@@ -1243,6 +1287,7 @@ fn queue_voxel_pipelines(
                 shadow,
                 restir,
                 lighting,
+                probe,
                 by_key,
                 ..
             } = &mut *pipelines;
@@ -1349,6 +1394,36 @@ fn queue_voxel_pipelines(
                             ..default()
                         })
                     }
+                    CameraPipeline::Probe => {
+                        pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+                            label: Some("microvox_probe_pipeline".into()),
+                            layout: vec![
+                                view_layout.main_layout.clone(),
+                                view_layout.binding_array_layout.clone(),
+                                layout.clone(),
+                            ],
+                            vertex: fullscreen.to_vertex_state(),
+                            // Every pixel writes its traced depth (zero,
+                            // the far end, for rays that hit nothing).
+                            depth_stencil: Some(DepthStencilState {
+                                depth_compare: Some(CompareFunction::Always),
+                                ..depth_stencil_state()
+                            }),
+                            fragment: Some(FragmentState {
+                                shader: probe.clone(),
+                                shader_defs,
+                                entry_point: Some("fragment".into()),
+                                targets: vec![Some(ColorTargetState {
+                                    format: GBUFFER_FORMAT,
+                                    blend: None,
+                                    write_mask: ColorWrites::ALL,
+                                })],
+                                ..default()
+                            }),
+                            multisample,
+                            ..default()
+                        })
+                    }
                     CameraPipeline::Lighting(sun_shadows) => {
                         if sun_shadows {
                             shader_defs.push("SUN_SHADOWS".into());
@@ -1395,6 +1470,7 @@ fn queue_voxel_pipelines(
                 .then(|| pipeline_for(CameraPipeline::ShadowMask)),
             restir: pipeline_for(CameraPipeline::Restir),
             lighting: pipeline_for(CameraPipeline::Lighting(lighting.sun_shadows)),
+            probe: lighting_view.then(|| pipeline_for(CameraPipeline::Probe)),
         };
         commands.entity(entity).insert(view_pipelines);
     }
@@ -1569,6 +1645,24 @@ type VoxelViewPrepQuery = (
     Option<&'static ViewDepthPyramid>,
 );
 
+/// Pixels a world unit covers at distance one (perspective) or anywhere
+/// (orthographic) in a view: `clip_from_view[1][1]` is 1 / tan(fov / 2) (or
+/// 2 / height for orthographic views), NDC per world unit at distance 1,
+/// which half the viewport height turns into pixels.
+fn view_pixel_scale(view: &ExtractedView) -> f32 {
+    view.clip_from_view.y_axis.y * view.viewport.w as f32 * 0.5
+}
+
+/// The pixel scale lighting views pick cache levels and geometry detail
+/// with: their owner's (the first other camera view), so they warm the
+/// cells the owner will read.
+fn main_pixel_scale<'a>(views: impl Iterator<Item = (&'a ExtractedView, bool)>) -> Option<f32> {
+    views
+        .filter(|(_, lighting_view)| !lighting_view)
+        .map(|(view, _)| view_pixel_scale(view))
+        .next()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_voxel_view_bind_groups(
     mut commands: Commands,
@@ -1648,10 +1742,7 @@ fn prepare_voxel_view_bind_groups(
                 0
             },
             shadow_scale: lighting.shadow_scale.max(1),
-            // `clip_from_view[1][1]` is 1 / tan(fov / 2) (or 2 / height for
-            // orthographic views): NDC per world unit at distance 1, which
-            // half the viewport height turns into pixels.
-            lod_scale: view.clip_from_view.y_axis.y * view.viewport.w as f32 * 0.5,
+            lod_scale: view_pixel_scale(view),
             lod_pixels: lighting.lod_pixels.max(0.0),
         };
         let uniform_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
@@ -1693,14 +1784,18 @@ struct VoxelViewInputs {
     lighting_inputs: BindGroup,
     restir_inputs: BindGroup,
     trace_inputs: BindGroup,
-    /// Samples in the ReSTIR grid and the most rays they can queue.
+    /// Samples the resolve pass folds in (the view's own and, for a view
+    /// that traces for a lighting view, that view's), and the most rays
+    /// the shared buffers hold.
     sample_count: u32,
     max_rays: u32,
+    /// The view's sampling pass only queues rays and samples; the view it
+    /// shares trace buffers with traces and resolves them (a lighting view).
+    queue_only: bool,
+    /// A lighting view queued into this view's buffers this frame and
+    /// cleared the queue, so this view appends to it.
+    queue_started: bool,
 }
-
-/// Frames a view has sampled the light cache for; seeds the sampling.
-#[derive(Component, Default)]
-struct VoxelRestirFrame(u32);
 
 /// Matches the trace shader's structs and bin count.
 const SAMPLE_STATE_BYTES: u64 = 56;
@@ -1714,9 +1809,10 @@ const RAY_QUEUE_BYTES: u64 = 16 + RAY_BINS * 4 * 3 + 6 * 16;
 
 /// Buffers handing rays from the ReSTIR sampling pass to the trace compute
 /// passes, sized for a view's sampling grid.
-#[derive(Component)]
+#[derive(Component, Clone)]
 struct VoxelTraceBuffers {
-    size: UVec2,
+    /// Samples the buffers hold.
+    capacity: u32,
     samples: Buffer,
     rays: Buffer,
     /// Ray counter and per-bin counts, offsets and fill; cleared each frame.
@@ -1726,8 +1822,8 @@ struct VoxelTraceBuffers {
 }
 
 impl VoxelTraceBuffers {
-    fn new(render_device: &RenderDevice, size: UVec2) -> Self {
-        let samples = (size.x * size.y).max(1) as u64;
+    fn new(render_device: &RenderDevice, capacity: u32) -> Self {
+        let samples = capacity.max(1) as u64;
         let rays = samples * RAYS_PER_SAMPLE;
         let storage = |label, bytes| {
             render_device.create_buffer(&BufferDescriptor {
@@ -1738,7 +1834,7 @@ impl VoxelTraceBuffers {
             })
         };
         Self {
-            size,
+            capacity,
             samples: storage("microvox_trace_samples", samples * SAMPLE_STATE_BYTES),
             rays: storage("microvox_trace_rays", rays * RAY_BYTES),
             queue: storage("microvox_trace_queue", RAY_QUEUE_BYTES),
@@ -1751,16 +1847,17 @@ impl VoxelTraceBuffers {
 /// What a camera view needs to build its per-frame inputs.
 type ViewInputsQuery = (
     Entity,
+    &'static ExtractedView,
+    Option<&'static VoxelLightingView>,
     &'static ExtractedCamera,
     &'static ViewDepthStencilTexture,
-    Option<&'static mut VoxelRestirFrame>,
     Option<&'static VoxelTraceBuffers>,
 );
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_voxel_view_inputs(
     mut commands: Commands,
-    mut views: Query<ViewInputsQuery, CameraViewFilter>,
+    views: Query<ViewInputsQuery, CameraViewFilter>,
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<VoxelPipelines>,
@@ -1769,37 +1866,91 @@ fn prepare_voxel_view_inputs(
     voxel_world: Res<VoxelWorld>,
     suns: Query<&ExtractedDirectionalLight>,
     mut texture_cache: ResMut<TextureCache>,
+    mut frame: Local<u32>,
 ) {
+    // One frame count for every view: the cache stamps entries with it to
+    // fold each entry's samples once per frame, whichever views sampled it.
+    // Frame 0 is what free entries hold, so counting starts at 1.
+    *frame = frame.wrapping_add(1).max(1);
+    let main_scale = main_pixel_scale(views.iter().map(|v| (v.1, v.2.is_some())));
     let sun_up = suns
         .iter()
         .next()
         .is_some_and(|sun| sun.transform.back().y > 0.0);
-    for (entity, camera, depth, frame, trace_buffers) in &mut views {
+    // A lighting view (one, at most, is supported) queues its rays and
+    // samples into its owner's buffers, behind the owner's samples, and the
+    // owner traces and resolves them all in one go: the trace passes cost
+    // mostly per dispatch, not per ray.
+    let lighting_views: Vec<_> = views
+        .iter()
+        .filter_map(|v| Some((v.2?, v.3.physical_target_size?)))
+        .collect();
+    let lighting_capacity = lighting_views
+        .first()
+        .map_or(0, |(_, size)| size.x * size.y);
+    let lighting_sampling = lighting_views.first().is_some_and(|(v, _)| v.sampling);
+    // Owner buffers and where the lighting view's samples start in them.
+    let mut shared: Option<(VoxelTraceBuffers, u32)> = None;
+    let order = views
+        .iter()
+        .filter(|v| v.2.is_none())
+        .chain(views.iter().filter(|v| v.2.is_some()));
+    for (entity, view, lighting_view, camera, depth, trace_buffers) in order {
         let Some(size) = camera.physical_target_size else {
             continue;
         };
+        let is_lighting_view = lighting_view.is_some();
+        if is_lighting_view && shared.is_none() {
+            continue;
+        }
         let scale = lighting.shadow_scale.max(1);
         // Coarsen the sampling grid until the frame's samples fit the budget.
+        // Lighting views are small and sample every pixel.
         let budget = lighting.light_samples_per_frame.max(1) as f32;
         let budget_scale = ((size.x * size.y) as f32 / budget).sqrt().ceil() as u32;
-        let restir_scale = lighting.restir_scale.max(1).max(budget_scale);
+        let restir_scale = if is_lighting_view {
+            1
+        } else {
+            lighting.restir_scale.max(1).max(budget_scale)
+        };
+        // Cache levels follow the owner's pixel scale in lighting views.
+        let level_scale = match (is_lighting_view, main_scale) {
+            (true, Some(scale)) => scale,
+            _ => view_pixel_scale(view),
+        } * voxel_world.voxel_size;
         let restir_size = (size + restir_scale - 1) / restir_scale;
-        let mut fresh_buffers = None;
-        let trace_buffers: &VoxelTraceBuffers = match trace_buffers {
-            Some(buffers) if buffers.size == restir_size => buffers,
-            _ => fresh_buffers.insert(VoxelTraceBuffers::new(&render_device, restir_size)),
+        let own_samples = restir_size.x * restir_size.y;
+        // The view's trace buffers (the owner's, for a lighting view) and
+        // where its samples start in them.
+        let (trace_buffers, sample_base, fresh_buffers) = match (&shared, trace_buffers) {
+            (Some((buffers, base)), _) => (buffers.clone(), *base, true),
+            (None, Some(buffers)) if buffers.capacity == own_samples + lighting_capacity => {
+                (buffers.clone(), 0, false)
+            }
+            (None, _) => (
+                VoxelTraceBuffers::new(&render_device, own_samples + lighting_capacity),
+                0,
+                true,
+            ),
         };
-        let mut fresh_frame = None;
-        let frame: &mut VoxelRestirFrame = match frame {
-            Some(frame) => frame.into_inner(),
-            None => fresh_frame.insert(VoxelRestirFrame::default()),
+        if !is_lighting_view && lighting_capacity > 0 && shared.is_none() {
+            shared = Some((trace_buffers.clone(), own_samples));
+        }
+        let capacity = trace_buffers.capacity;
+        let max_rays = capacity * RAYS_PER_SAMPLE as u32;
+        // Samples the resolve pass walks: the owner's plus, on frames the
+        // lighting view sampled, the lighting view's behind them.
+        let resolve_count = if is_lighting_view {
+            0
+        } else if lighting_sampling {
+            capacity
+        } else {
+            own_samples
         };
-        // Frame 0 is what free entries hold, so counting starts at 1.
-        frame.0 = frame.0.wrapping_add(1).max(1);
         let params = render_device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("microvox_restir_params"),
             contents: bytemuck::bytes_of(&RestirParams {
-                frame: frame.0,
+                frame: *frame,
                 width: restir_size.x,
                 height: restir_size.y,
                 scale: restir_scale,
@@ -1808,8 +1959,11 @@ fn prepare_voxel_view_inputs(
                 reference: lighting.reference_point_lights as u32,
                 sun_up: sun_up as u32,
                 settled_skip: (lighting.settled_skip && !light_cache.lights_moving) as u32,
-                max_rays: restir_size.x * restir_size.y * RAYS_PER_SAMPLE as u32,
-                _pad: [0; 2],
+                max_rays,
+                level_scale,
+                sample_base,
+                sample_total: resolve_count,
+                _pad: [0; 3],
             }),
             usage: BufferUsages::UNIFORM,
         });
@@ -1897,14 +2051,13 @@ fn prepare_voxel_view_inputs(
             lighting_inputs,
             restir_inputs,
             trace_inputs,
-            sample_count: restir_size.x * restir_size.y,
-            max_rays: restir_size.x * restir_size.y * RAYS_PER_SAMPLE as u32,
+            sample_count: resolve_count,
+            max_rays,
+            queue_only: is_lighting_view,
+            queue_started: !is_lighting_view && lighting_sampling,
         });
-        if let Some(frame) = fresh_frame {
-            entity_commands.insert(frame);
-        }
-        if let Some(buffers) = fresh_buffers {
-            entity_commands.insert(buffers);
+        if fresh_buffers {
+            entity_commands.insert(trace_buffers);
         }
     }
 }
@@ -1927,17 +2080,27 @@ type VoxelViewItem<'w, 's> = <VoxelViewQuery as bevy::ecs::query::QueryData>::It
 /// Early depth and G-buffer pass: bricks visible last frame (or everything in
 /// the frustum for views without occlusion culling). Clears the G-buffer.
 fn draw_voxel_gbuffer_early(
-    view: ViewQuery<VoxelViewQuery>,
+    view: ViewQuery<(VoxelViewQuery, Option<&VoxelLightingView>)>,
     render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
     scene: Res<VoxelGpuScene>,
 ) {
-    let view = view.into_inner();
-    let pipeline = view.5.early;
+    let (view, lighting_view) = view.into_inner();
+    // Lighting views draw only on the frames they sample.
+    if lighting_view.is_some_and(|v| !v.sampling) {
+        return;
+    }
+    // Lighting views trace their G-buffer instead of drawing bricks.
+    let pipeline = match (lighting_view, view.5.probe) {
+        (Some(_), Some(probe)) => probe,
+        (Some(_), None) => return,
+        (None, _) => view.5.early,
+    };
     draw_voxel_gbuffer_pass(
         view,
         pipeline,
         true,
+        lighting_view.is_some(),
         "microvox_gbuffer_early_pass",
         render_context,
         &pipeline_cache,
@@ -1948,18 +2111,22 @@ fn draw_voxel_gbuffer_early(
 /// Late depth and G-buffer pass: bricks that were hidden last frame but pass
 /// the depth pyramid test now. Also records this frame's visibility.
 fn draw_voxel_gbuffer_late(
-    view: ViewQuery<VoxelViewQuery, With<ViewDepthPyramid>>,
+    view: ViewQuery<(VoxelViewQuery, Option<&VoxelLightingView>), With<ViewDepthPyramid>>,
     render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
     scene: Res<VoxelGpuScene>,
 ) {
-    let view = view.into_inner();
+    let (view, lighting_view) = view.into_inner();
+    if lighting_view.is_some_and(|v| !v.sampling) {
+        return;
+    }
     let Some(pipeline) = view.5.late else {
         return;
     };
     draw_voxel_gbuffer_pass(
         view,
         pipeline,
+        false,
         false,
         "microvox_gbuffer_late_pass",
         render_context,
@@ -1968,6 +2135,7 @@ fn draw_voxel_gbuffer_late(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_voxel_gbuffer_pass(
     (camera, _, depth, mesh_view, voxel_view, _, inputs, resolution_override): VoxelViewItem<
         '_,
@@ -1975,6 +2143,7 @@ fn draw_voxel_gbuffer_pass(
     >,
     pipeline_id: CachedRenderPipelineId,
     clear: bool,
+    traced: bool,
     label: &'static str,
     mut render_context: RenderContext,
     pipeline_cache: &PipelineCache,
@@ -2018,13 +2187,17 @@ fn draw_voxel_gbuffer_pass(
     {
         pass.set_camera_viewport(&viewport);
     }
-    pass.draw_mesh_tasks(scene.chunk_count, 1, 1);
+    if traced {
+        pass.draw(0..3, 0..1);
+    } else {
+        pass.draw_mesh_tasks(scene.chunk_count, 1, 1);
+    }
     span.end(&mut pass);
 }
 
 /// Sun visibility per pixel, traced through the voxel world.
 fn draw_voxel_shadow_mask(
-    view: ViewQuery<VoxelViewQuery>,
+    view: ViewQuery<VoxelViewQuery, Without<VoxelLightingView>>,
     suns: Query<&ExtractedDirectionalLight>,
     mut render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
@@ -2077,12 +2250,28 @@ fn draw_voxel_shadow_mask(
 /// Resolves point lights per pixel with ReSTIR and keeps this frame's depth
 /// and G-buffer for next frame's reprojection.
 fn draw_voxel_restir(
-    view: ViewQuery<(VoxelViewQuery, &VoxelTraceBuffers)>,
+    view: ViewQuery<(
+        VoxelViewQuery,
+        &VoxelTraceBuffers,
+        Option<&VoxelLightingView>,
+    )>,
     mut render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
     voxel_pipelines: Res<VoxelPipelines>,
 ) {
-    let ((_, _, _, mesh_view, voxel_view, pipelines, inputs, _), buffers) = view.into_inner();
+    let ((_, _, _, mesh_view, voxel_view, pipelines, inputs, _), buffers, lighting_view) =
+        view.into_inner();
+    if lighting_view.is_some_and(|v| !v.sampling) {
+        return;
+    }
+    // The sampling pass appends to the ray queue, so it starts empty: the
+    // first view to queue into it this frame clears it (before anything
+    // can bail out, as the next view counts on it).
+    if !inputs.queue_started {
+        render_context
+            .command_encoder()
+            .clear_buffer(&buffers.queue, 0, None);
+    }
     let Some(pipeline) = pipeline_cache.get_render_pipeline(pipelines.restir) else {
         return;
     };
@@ -2096,10 +2285,6 @@ fn draw_voxel_restir(
     };
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
-    // The sampling pass appends to the ray queue, so it starts empty.
-    render_context
-        .command_encoder()
-        .clear_buffer(&buffers.queue, 0, None);
     let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("microvox_restir_pass"),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -2126,6 +2311,9 @@ fn draw_voxel_restir(
     span.end(&mut pass);
     drop(pass);
 
+    if inputs.queue_only {
+        return;
+    }
     // Sort the queued rays by direction, trace them in that order and fold
     // the results into the cache.
     let mut compute = render_context
@@ -2149,7 +2337,7 @@ fn draw_voxel_restir(
 
 /// Shades every pixel the G-buffer passes wrote into the view's colour target.
 fn draw_voxel_lighting(
-    view: ViewQuery<VoxelViewQuery>,
+    view: ViewQuery<VoxelViewQuery, Without<VoxelLightingView>>,
     mut render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
 ) {

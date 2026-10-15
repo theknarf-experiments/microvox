@@ -17,6 +17,7 @@
 
 mod chunk;
 pub mod day;
+mod lighting_view;
 pub mod lights;
 pub mod offscreen;
 pub mod recording;
@@ -32,6 +33,7 @@ use bevy::render::settings::{RenderCreation, WgpuFeatures, WgpuSettings};
 
 pub use chunk::{BRICK_SIZE, CHUNK_SIZE, ChunkData, chunk_model, chunk_model_at};
 pub use day::{DayCyclePlugin, SunCycle, SunExposure, TimeOfDay};
+pub use lighting_view::VoxelLightingView;
 pub use lights::{VoxLights, VoxLightsLoader, VoxPointLight, VoxelVolumeLights};
 pub use offscreen::{
     OffscreenPlugin, OffscreenTarget, request_screenshot, request_screenshot_background,

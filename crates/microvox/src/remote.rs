@@ -120,7 +120,8 @@ fn set_camera(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
     let params: CameraParams = parse(params)?;
     let position = Vec3::from_array(params.position);
     let mut moved = 0;
-    let mut cameras = world.query_filtered::<&mut Transform, With<Camera3d>>();
+    let mut cameras = world
+        .query_filtered::<&mut Transform, (With<Camera3d>, Without<crate::VoxelLightingView>)>();
     for mut transform in cameras.iter_mut(world) {
         transform.translation = position;
         if let Some(target) = params.look_at {

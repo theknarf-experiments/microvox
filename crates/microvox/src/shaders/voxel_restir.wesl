@@ -170,8 +170,18 @@ struct RestirParams {
     settled_skip: u32,
     // Capacity of the ray buffers; rays past it are dropped.
     max_rays: u32,
-    _pad1: u32,
+    // Pixels a voxel covers at distance one (perspective) or anywhere
+    // (orthographic) in the view cache levels are picked for: a lighting
+    // view uses its owner's.
+    level_scale: f32,
+    // Index of the view's first sample in the sample buffer (a lighting
+    // view queues behind its owner's samples), and the samples the resolve
+    // pass walks.
+    sample_base: u32,
+    sample_total: u32,
     _pad2: u32,
+    _pad3: u32,
+    _pad4: u32,
 }
 
 // The hot half of a light cache entry: the key every probe compares and
@@ -636,8 +646,7 @@ fn face_key(cell: vec3<i32>, face: u32, level: i32) -> vec2<u32> {
 // The cache level for a surface at `view_z`: coarser as voxels shrink on
 // screen. Matches the lighting shader.
 fn cache_level(view_z: f32, is_orthographic: bool) -> i32 {
-    let height = f32(textureDimensions(gbuffer).y);
-    var pixels_per_voxel = params.voxel_size * view.clip_from_view[1][1] * height * 0.5;
+    var pixels_per_voxel = params.level_scale;
     if !is_orthographic {
         pixels_per_voxel = pixels_per_voxel / max(abs(view_z), 1e-3);
     }
@@ -657,7 +666,12 @@ fn surface_cell(P: vec3<f32>, N: vec3<f32>, level: i32) -> vec3<i32> {
 
 // Takes over a slot for `key` if it still holds `expected`, emptying it.
 fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
-    let r = atomicCompareExchangeWeak(&light_keys[idx].key0, expected, key.x);
+    // WGSL only has the weak exchange, which may fail spuriously; retry
+    // while the slot still holds what we expect.
+    var r = atomicCompareExchangeWeak(&light_keys[idx].key0, expected, key.x);
+    for (var attempt = 0u; attempt < 4u && !r.exchanged && r.old_value == expected; attempt++) {
+        r = atomicCompareExchangeWeak(&light_keys[idx].key0, expected, key.x);
+    }
     if r.exchanged {
         light_keys[idx].key1 = key.y;
         light_cache[idx].frame = params.frame;
@@ -694,8 +708,10 @@ fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
         atomicStore(&light_cache[idx].iacc_n, 0u);
         return true;
     }
-    // Someone else claimed it meanwhile; it may even have been for us.
-    return r.old_value == key.x && light_keys[idx].key1 == key.y;
+    // Someone else claimed it meanwhile; it may even have been for us. Its
+    // `key1` may not be written yet, so the first hash alone decides (two
+    // keys sharing a 32-bit hash in one probe window are rare enough).
+    return r.old_value == key.x;
 }
 
 // One running average step: the mean of a frame's samples moves the
@@ -877,7 +893,63 @@ fn chain_blend(values: array<vec4<f32>, CHAIN>) -> vec4<f32> {
 // luminance ratio (the colour and falloff stay analytic, so a few noisy
 // samples only darken), then the cached colour itself, never brighter
 // than the stand-in.
-fn cache_display(chain: array<u32, CHAIN>) {
+// A face's entry if it has one, without claiming a slot.
+fn cache_find(key: vec2<u32>) -> u32 {
+    for (var i = 0u; i < PROBES; i++) {
+        let idx = (key.y + i) & params.cache_mask;
+        let k0 = atomicLoad(&light_keys[idx].key0);
+        if k0 == 0u {
+            return NO_ENTRY;
+        }
+        if k0 == key.x && light_keys[idx].key1 == key.y {
+            return idx;
+        }
+    }
+    return NO_ENTRY;
+}
+
+// A first guess for a face none of whose levels has been sampled (a thin
+// side face, a ledge top): the sky visibility and point light ratio
+// (shadowed over unshadowed) of the four faces at right angles to it
+// around the same spot, from the coarse levels, weighted by the samples
+// behind each. Returns (sky, ratio, weight); weight zero when none of them
+// has data either.
+fn neighbour_prior(P: vec3<f32>, face: u32) -> vec3<f32> {
+    var sky = 0.0;
+    var ratio = 0.0;
+    var weight = 0.0;
+    for (var f = 0u; f < 6u; f++) {
+        // Skip this face and the opposite one (the far side of the surface).
+        if (f >> 1u) == (face >> 1u) {
+            continue;
+        }
+        let n = FACE_NORMALS[f];
+        for (var level = 2; level <= MAX_LEVEL; level++) {
+            let idx = cache_find(face_key(surface_cell(P, n, level), f, level));
+            if idx == NO_ENTRY {
+                continue;
+            }
+            let s = entry_sky(idx);
+            let p = entry_point(idx);
+            let w = min(min(s.y, p.a) / CONFIDENCE_SAMPLES, 1.0);
+            if w <= 0.0 {
+                continue;
+            }
+            let standin = vec3(unpack2x16float(light_cache[idx].standin_rg), unpack2x16float(light_cache[idx].standin_bn).x);
+            let r = select(1.0, clamp(luminance(p.rgb) / luminance(standin), 0.0, 1.0), luminance(standin) > 1e-4);
+            sky += w * s.x;
+            ratio += w * r;
+            weight += w;
+            break;
+        }
+    }
+    if weight > 0.0 {
+        return vec3(sky / weight, ratio / weight, weight);
+    }
+    return vec3<f32>(0.0);
+}
+
+fn cache_display(chain: array<u32, CHAIN>, P: vec3<f32>, face: u32) {
     let idx = chain[0];
     var points: array<vec4<f32>, CHAIN>;
     var indirects: array<vec4<f32>, CHAIN>;
@@ -896,7 +968,15 @@ fn cache_display(chain: array<u32, CHAIN>) {
     // fractions of CONFIDENCE_SAMPLES.
     let point_samples = point.a * CONFIDENCE_SAMPLES;
     let ratio = clamp(luminance(point.rgb) / max(luminance(standin), 1e-4), 0.0, 1.0);
-    let shaded = standin * mix(1.0, ratio, min(point_samples / RATIO_SAMPLES, 1.0));
+    // Without any samples behind the cell's levels, start from what the
+    // faces around it know rather than from an unshadowed, unoccluded
+    // guess, so the cell does not flash bright and then darken.
+    var prior = vec3(1.0, 1.0, 0.0);
+    if point.a <= 0.0 || sky.a <= 0.0 {
+        prior = neighbour_prior(P, face);
+    }
+    let prior_ratio = select(1.0, prior.y, prior.z > 0.0);
+    let shaded = standin * mix(prior_ratio, ratio, min(point_samples / RATIO_SAMPLES, 1.0));
     let full = min(point_samples / FULL_SAMPLES, 1.0);
     let point_value = mix(shaded, min(point.rgb, standin), full);
     let indirect_value = indirect.rgb * min(indirect.a * CONFIDENCE_SAMPLES / RATIO_SAMPLES, 1.0);
@@ -904,6 +984,8 @@ fn cache_display(chain: array<u32, CHAIN>) {
     var sky_value = 1.0;
     if sky.a > 0.0 {
         sky_value = sky.x;
+    } else if prior.z > 0.0 {
+        sky_value = prior.x;
     }
     light_keys[idx].display_rg = pack2x16float(value.rg);
     light_keys[idx].display_bn = pack_display_bn(value.b, sky_value, full);
@@ -913,13 +995,26 @@ fn cache_display(chain: array<u32, CHAIN>) {
 // it) when it has none, or recycling the oldest probed entry when the
 // cache is full there.
 fn cache_acquire(key: vec2<u32>) -> u32 {
+    // The face may already have an entry anywhere in its probe window,
+    // behind free or stale slots (entries are recycled, never removed), so
+    // the whole window is searched before anything is claimed: claiming the
+    // first free slot would give the face a second, empty entry, and its
+    // pixels would show an unsampled cell next to sampled ones.
+    for (var i = 0u; i < PROBES; i++) {
+        let idx = (key.y + i) & params.cache_mask;
+        let k0 = atomicLoad(&light_keys[idx].key0);
+        if k0 == key.x && light_keys[idx].key1 == key.y {
+            return idx;
+        }
+    }
     var oldest = NO_ENTRY;
     var oldest_key = 0u;
     var oldest_age = 1u;
     for (var i = 0u; i < PROBES; i++) {
         let idx = (key.y + i) & params.cache_mask;
         let k0 = atomicLoad(&light_keys[idx].key0);
-        if k0 == key.x && light_keys[idx].key1 == key.y {
+        if k0 == key.x {
+            // Claimed for this face by another sample meanwhile.
             return idx;
         }
         let age = params.frame - light_cache[idx].frame;
@@ -1100,7 +1195,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // moves around the block from frame to frame, so every face the block
     // shows gets its turn to be sampled.
     let rpx = vec2<i32>(in.position.xy);
-    let sample_index = u32(rpx.y) * params.width + u32(rpx.x);
+    let sample_index = params.sample_base + u32(rpx.y) * params.width + u32(rpx.x);
     // Six fragments a frame refresh the sky table bounce rays read.
     if rpx.y == 0 && rpx.x < 6 {
         queue.sky[rpx.x] = vec4(sky_irradiance(FACE_NORMALS[rpx.x]), 0.0);
@@ -1192,10 +1287,21 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         if j + 1 < CHAIN {
             up = chain[j + 1];
         }
-        let _merged = cache_merge(chain[j], up);
+        // A parent's display is refreshed once per frame, when it merges,
+        // so pixels whose own cell has not been sampled yet (just revealed)
+        // read the warmest level above them instead of a bare stand-in.
+        if cache_merge(chain[j], up) && j > 0 {
+            light_cache[chain[j]].standin_rg = pack2x16float(standin.rg);
+            light_cache[chain[j]].standin_bn = pack2x16float(vec2(standin.b, 1.0));
+            var above = array<u32, CHAIN>(NO_ENTRY, NO_ENTRY, NO_ENTRY, NO_ENTRY, NO_ENTRY);
+            for (var k = 0; j + k < CHAIN; k++) {
+                above[k] = chain[j + k];
+            }
+            cache_display(above, P, face);
+        }
     }
     if idx != NO_ENTRY {
-        cache_display(chain);
+        cache_display(chain, P, face);
     }
     var history = Reservoir(NO_LIGHT, 0.0, 0.0, 0.0);
     if idx != NO_ENTRY {
