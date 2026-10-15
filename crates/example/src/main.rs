@@ -31,7 +31,8 @@
 //! `--no-atmosphere` drops the sky and its environment lighting,
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
 //! `--no-bloom` drops bloom, `--tonemapping aces|agx|tony|filmic|reinhard|none`
-//! picks the tonemapping curve (default ACES), `--resolution WxH` sets the offscreen size
+//! picks the tonemapping curve (default TonyMcMapface, which rolls bright
+//! lamps off instead of clipping them), `--resolution WxH` sets the offscreen size
 //! (default 1920x1080) or the window's logical size (default: Bevy's), and
 //! `--no-vsync` lets a windowed run exceed the display refresh rate, all for
 //! benchmarking. The overlay shows the physical render resolution.
@@ -154,9 +155,9 @@ fn parse_args() -> (bool, Scene, Options) {
         ),
         scene_lights: !args.iter().any(|a| a == "--no-scene-lights"),
         tonemapping: match value_of("--tonemapping").as_deref() {
-            Some("aces") | None => Tonemapping::AcesFitted,
+            Some("tony") | None => Tonemapping::TonyMcMapface,
+            Some("aces") => Tonemapping::AcesFitted,
             Some("agx") => Tonemapping::AgX,
-            Some("tony") => Tonemapping::TonyMcMapface,
             Some("filmic") => Tonemapping::BlenderFilmic,
             Some("reinhard") => Tonemapping::ReinhardLuminance,
             Some("none") => Tonemapping::None,
