@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
+use bevy::render::view::screenshot::Screenshot;
 use serde::Serialize;
 
 use crate::day::TimeOfDay;
@@ -163,6 +164,11 @@ fn record_frame(world: &mut World) {
         Some(ref active) if now >= active.next_capture => world.resource::<Recorder>().fps.max(0.1),
         _ => return,
     };
+    // Bevy captures one screenshot per target per frame; an explicit
+    // screenshot request wins and the recording skips this frame.
+    if world.query::<&Screenshot>().iter(world).next().is_some() {
+        return;
+    }
     let pose = {
         let mut cameras = world.query_filtered::<(&GlobalTransform, &Camera), With<Camera3d>>();
         cameras.iter(world).next().map(|(transform, camera)| {
