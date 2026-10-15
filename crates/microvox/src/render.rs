@@ -133,12 +133,19 @@ pub struct VoxelLighting {
     /// Trace one sun ray per `shadow_scale`² pixels and upsample the result
     /// with depth and face awareness. 1 traces every pixel.
     pub shadow_scale: u32,
-    /// Sample point lights (ReSTIR) once per `restir_scale`² pixels. The
-    /// results live per voxel face in the light cache, which every pixel
-    /// reads, so this only sets how many faces are refreshed per frame.
+    /// Sample point lights (ReSTIR) at most once per `restir_scale`² pixels.
+    /// The results live per voxel face in the light cache, which every
+    /// pixel reads, so this only sets how many faces are refreshed per
+    /// frame; `light_samples_per_frame` coarsens it further on large views.
     pub restir_scale: u32,
-    /// Voxel faces the light cache can hold at once; rounded up to a power
-    /// of two, 84 bytes each. Faces not seen for a while are recycled.
+    /// Point light samples a view takes per frame at most: the sampling
+    /// grid is coarsened until it fits, so the cost of lighting does not
+    /// grow with resolution. Each sample traces two rays.
+    pub light_samples_per_frame: u32,
+    /// Voxel faces the light cache can hold at least; rounded up to a power
+    /// of two, 84 bytes each, and raised to half the largest view's pixel
+    /// count so a full screen of cells fits. Faces not seen for a while are
+    /// recycled.
     pub light_cache_entries: u32,
     /// Shade every point light in reach with its own visibility ray instead
     /// of resampling: far slower, the reference ReSTIR is compared against.
@@ -151,6 +158,7 @@ impl Default for VoxelLighting {
             sun_shadows: true,
             shadow_scale: 2,
             restir_scale: 2,
+            light_samples_per_frame: 1 << 18,
             light_cache_entries: 1 << 20,
             reference_point_lights: false,
         }
@@ -1054,6 +1062,7 @@ impl LightSnapshot {
 
 /// Creates the light cache, and recreates it (empty) when its size or the
 /// voxel scene changes or the lights change substantially.
+#[allow(clippy::too_many_arguments)]
 fn prepare_light_cache(
     mut commands: Commands,
     cache: Option<Res<VoxelLightCache>>,
@@ -1061,9 +1070,20 @@ fn prepare_light_cache(
     scene: Res<VoxelGpuScene>,
     point_lights: Query<(Entity, &ExtractedPointLight)>,
     suns: Query<&ExtractedDirectionalLight>,
+    cameras: Query<&ExtractedCamera, CameraViewFilter>,
     render_device: Res<RenderDevice>,
 ) {
-    let entries = lighting.light_cache_entries.max(1024).next_power_of_two();
+    let view_pixels = cameras
+        .iter()
+        .filter_map(|camera| camera.physical_target_size)
+        .map(|size| size.x * size.y)
+        .max()
+        .unwrap_or(0);
+    let entries = lighting
+        .light_cache_entries
+        .max(1024)
+        .max(view_pixels / 2)
+        .next_power_of_two();
     let mut points: Vec<(Entity, Vec3, Vec3)> = point_lights
         .iter()
         .map(|(entity, light)| {
@@ -1673,7 +1693,10 @@ fn prepare_voxel_view_inputs(
             continue;
         };
         let scale = lighting.shadow_scale.max(1);
-        let restir_scale = lighting.restir_scale.max(1);
+        // Coarsen the sampling grid until the frame's samples fit the budget.
+        let budget = lighting.light_samples_per_frame.max(1) as f32;
+        let budget_scale = ((size.x * size.y) as f32 / budget).sqrt().ceil() as u32;
+        let restir_scale = lighting.restir_scale.max(1).max(budget_scale);
         let restir_size = (size + restir_scale - 1) / restir_scale;
         let mut fresh_buffers = None;
         let trace_buffers: &VoxelTraceBuffers = match trace_buffers {

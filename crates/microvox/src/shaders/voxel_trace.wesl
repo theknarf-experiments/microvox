@@ -477,8 +477,14 @@ fn cache_find(key: vec2<u32>) -> u32 {
 }
 
 // Adds a sample to an entry's per-frame sums; the sampling pass folds the
-// frame's mean into the running average next frame.
+// frame's mean into the running average next frame. An entry's very first
+// sample is also written straight into its average, so a freshly revealed
+// face shows something this frame instead of black.
 fn cache_add(idx: u32, sample: vec3<f32>) {
+    if unpack2x16float(light_cache[idx].radiance_bn).y == 0.0 {
+        light_cache[idx].radiance_rg = pack2x16float(sample.rg);
+        light_cache[idx].radiance_bn = pack2x16float(vec2(sample.b, 1.0));
+    }
     let s = vec3<u32>(clamp(sample, vec3<f32>(0.0), vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
     atomicAdd(&light_cache[idx].acc_r, s.r);
     atomicAdd(&light_cache[idx].acc_g, s.g);
@@ -487,6 +493,10 @@ fn cache_add(idx: u32, sample: vec3<f32>) {
 }
 
 fn cache_add_indirect(idx: u32, sample: vec3<f32>) {
+    if unpack2x16float(light_cache[idx].indirect_bn).y == 0.0 {
+        light_cache[idx].indirect_rg = pack2x16float(sample.rg);
+        light_cache[idx].indirect_bn = pack2x16float(vec2(sample.b, 1.0));
+    }
     let s = vec3<u32>(clamp(sample, vec3<f32>(0.0), vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
     atomicAdd(&light_cache[idx].iacc_r, s.r);
     atomicAdd(&light_cache[idx].iacc_g, s.g);

@@ -125,16 +125,18 @@ fn cache_find(key: vec2<u32>) -> u32 {
 // surface, from the pixel's level blended with the coarser levels: always
 // a little, and more while an entry has few samples. Black where nothing
 // has been sampled yet.
-fn cached_light(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f32> {
+fn cached_light(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32, found: ptr<function, bool>) -> vec3<f32> {
     var point_sum = vec3<f32>(0.0);
     var point_left = 1.0;
     var indirect_sum = vec3<f32>(0.0);
     var indirect_left = 1.0;
+    *found = false;
     for (var k = level; k <= MAX_LEVEL && (point_left > 0.001 || indirect_left > 0.001); k++) {
         let idx = cache_find(face_key(surface_cell(P, N, k), face, k));
         if idx == NO_ENTRY {
             continue;
         }
+        *found = true;
         let own = k == level;
         let rg = unpack2x16float(light_cache[idx].radiance_rg);
         let bn = unpack2x16float(light_cache[idx].radiance_bn);
@@ -276,6 +278,41 @@ fn upsample(tex: texture_2d<f32>, px: vec2<i32>, depth: f32, face: f32) -> vec4<
     return select(nearest, sum / weight_sum, weight_sum > 0.0);
 }
 
+// The brightest few point lights in reach of a pixel, without visibility,
+// for a white surface. A stand-in for faces the light cache has not seen.
+const FALLBACK_LIGHTS: u32 = 4u;
+
+fn unshadowed_point_lights(in: PbrInput) -> vec3<f32> {
+    var input: lighting::LightingInput;
+    input.layers[LAYER_BASE].NdotV = 1.0;
+    input.layers[LAYER_BASE].N = in.N;
+    input.layers[LAYER_BASE].R = in.N;
+    input.layers[LAYER_BASE].perceptual_roughness = 0.9;
+    input.layers[LAYER_BASE].roughness = lighting::perceptualRoughnessToRoughness(0.9);
+    input.P = in.world_position.xyz;
+    input.V = in.N;
+    input.diffuse_color = vec3<f32>(1.0);
+    input.metallic = 0.0;
+    input.F0_dielectric = vec3<f32>(0.0);
+    input.F0_metallic = vec3<f32>(0.0);
+    input.F_ab = lighting::F_AB(0.9, 1.0);
+    let view_z = dot(vec4<f32>(
+        view.view_from_world[0].z,
+        view.view_from_world[1].z,
+        view.view_from_world[2].z,
+        view.view_from_world[3].z
+    ), in.world_position);
+    let cluster_index = clustering::view_fragment_cluster_index(in.frag_coord.xy, view_z, in.is_orthographic);
+    var ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
+    var sum = vec3<f32>(0.0);
+    let end = min(ranges.first_spot_light_index_offset, ranges.first_point_light_index_offset + FALLBACK_LIGHTS);
+    for (var i = ranges.first_point_light_index_offset; i < end; i++) {
+        let light = clustering::get_clusterable_object_id(i);
+        sum += lighting::point_light(light, &input, true, true);
+    }
+    return sum;
+}
+
 // Lights every pixel the voxel passes wrote as a rough, non-metallic surface,
 // so atmosphere, environment maps, fog and tonemapping match
 // `StandardMaterial`.
@@ -318,7 +355,14 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         view.view_from_world[3].z
     ), vec4(world_position, 1.0));
     let level = cache_level(view_z, pbr_input.is_orthographic);
-    let point_radiance = cached_light(world_position, normal, face, level) * g.rgb;
+    var found = false;
+    var point_radiance = cached_light(world_position, normal, face, level, &found) * g.rgb;
+    if !found {
+        // Nothing cached for this face yet (it was just revealed): shade the
+        // nearest point lights unshadowed rather than show black until the
+        // sampling pass gets to it.
+        point_radiance = unshadowed_point_lights(pbr_input) * g.rgb;
+    }
     let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission);
     return main_pass_post_lighting_processing(pbr_input, lit);
 }

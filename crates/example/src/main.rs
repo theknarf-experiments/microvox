@@ -290,6 +290,7 @@ fn main() {
         restir_scale: options.restir_scale,
         reference_point_lights: std::env::args().any(|a| a == "--reference-lights"),
         light_cache_entries: options.light_cache_entries,
+        ..default()
     })
     .insert_resource(options)
     .add_systems(Startup, setup)
