@@ -17,8 +17,74 @@ import bevy_pbr::render::{
 @group(2) @binding(0) var gbuffer: texture_2d<f32>;
 @group(2) @binding(1) var depth_texture: texture_depth_2d;
 @group(2) @binding(2) var shadow_mask: texture_2d<f32>;
-// Point light radiance resolved by the ReSTIR pass.
-@group(2) @binding(3) var restir_light: texture_2d<f32>;
+// Point light radiance per voxel face, kept by the ReSTIR pass. Layout and
+// hashing match `voxel_restir.wesl`.
+@group(2) @binding(3) var<storage, read> light_cache: array<LightCacheEntry>;
+@group(2) @binding(4) var<uniform> params: RestirParams;
+
+struct RestirParams {
+    frame: u32,
+    width: u32,
+    height: u32,
+    scale: u32,
+    cache_mask: u32,
+    voxel_size: f32,
+    reference: u32,
+    _pad: u32,
+}
+
+struct LightCacheEntry {
+    key0: u32,
+    key1: u32,
+    frame: u32,
+    light: u32,
+    weight_sum: f32,
+    m: f32,
+    w: f32,
+    radiance_rg: u32,
+    radiance_bn: u32,
+}
+
+const PROBES: u32 = 16u;
+
+fn lowbias32(x0: u32) -> u32 {
+    var x = x0;
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+fn face_key(voxel: vec3<i32>, face: u32) -> vec2<u32> {
+    let v = vec3<u32>(voxel);
+    let a = lowbias32((v.x * 0x9E3779B1u) ^ lowbias32((v.y * 0x85EBCA77u) ^ lowbias32((v.z * 0xC2B2AE3Du) ^ face)));
+    let b = lowbias32((v.z * 0x27D4EB2Fu) ^ lowbias32((v.x * 0x165667B1u) ^ lowbias32((v.y * 0x9E3779B1u) ^ (face + 0x5bd1e995u))));
+    return vec2<u32>(max(a, 1u), b);
+}
+
+fn surface_voxel(P: vec3<f32>, N: vec3<f32>) -> vec3<i32> {
+    return vec3<i32>(floor(P / params.voxel_size - N * 0.5));
+}
+
+// The cached point light radiance of a face, black when it has none yet.
+fn cached_radiance(P: vec3<f32>, N: vec3<f32>, face: u32) -> vec3<f32> {
+    let key = face_key(surface_voxel(P, N), face);
+    for (var i = 0u; i < PROBES; i++) {
+        let idx = (key.y + i) & params.cache_mask;
+        let k0 = light_cache[idx].key0;
+        if k0 == 0u {
+            return vec3<f32>(0.0);
+        }
+        if k0 == key.x && light_cache[idx].key1 == key.y {
+            let rg = unpack2x16float(light_cache[idx].radiance_rg);
+            let bn = unpack2x16float(light_cache[idx].radiance_bn);
+            return vec3(rg, bn.x);
+        }
+    }
+    return vec3<f32>(0.0);
+}
 
 const FACE_NORMALS = array<vec3<f32>, 6>(
     vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
@@ -138,7 +204,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let depth = textureLoad(depth_texture, px, 0);
     let frag_coord = vec4(in.position.xy, depth, 1.0);
     let world_position = position_ndc_to_world(frag_coord_to_ndc(frag_coord));
-    let normal = FACE_NORMALS[u32(round(g.a * 255.0)) - 1u];
+    let face = u32(round(g.a * 255.0)) - 1u;
+    let normal = FACE_NORMALS[face];
 
     var pbr_input = pbr_input_new();
     pbr_input.material.base_color = vec4(g.rgb, 1.0);
@@ -157,7 +224,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     @if(SUN_SHADOWS) {
         sun_shadow = upsample(shadow_mask, px, depth, g.a).r;
     }
-    let point_radiance = upsample(restir_light, px, depth, g.a).rgb;
+    let point_radiance = cached_radiance(world_position, normal, face);
     let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance);
     return main_pass_post_lighting_processing(pbr_input, lit);
 }

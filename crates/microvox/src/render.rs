@@ -131,9 +131,16 @@ pub struct VoxelLighting {
     /// Trace one sun ray per `shadow_scale`² pixels and upsample the result
     /// with depth and face awareness. 1 traces every pixel.
     pub shadow_scale: u32,
-    /// Resolve point lights (ReSTIR) once per `restir_scale`² pixels, with the
-    /// same upsample. 1 resolves every pixel.
+    /// Sample point lights (ReSTIR) once per `restir_scale`² pixels. The
+    /// results live per voxel face in the light cache, which every pixel
+    /// reads, so this only sets how many faces are refreshed per frame.
     pub restir_scale: u32,
+    /// Voxel faces the light cache can hold at once; rounded up to a power
+    /// of two, 36 bytes each. Faces not seen for a while are recycled.
+    pub light_cache_entries: u32,
+    /// Shade every point light in reach with its own visibility ray instead
+    /// of resampling: far slower, the reference ReSTIR is compared against.
+    pub reference_point_lights: bool,
 }
 
 impl Default for VoxelLighting {
@@ -142,6 +149,8 @@ impl Default for VoxelLighting {
             sun_shadows: true,
             shadow_scale: 2,
             restir_scale: 2,
+            light_cache_entries: 1 << 20,
+            reference_point_lights: false,
         }
     }
 }
@@ -251,7 +260,9 @@ impl Plugin for VoxelRenderPlugin {
             .add_systems(
                 Render,
                 (
-                    prepare_voxel_scene.in_set(RenderSystems::PrepareResources),
+                    (prepare_voxel_scene, prepare_light_cache)
+                        .chain()
+                        .in_set(RenderSystems::PrepareResources),
                     queue_voxel_pipelines.in_set(RenderSystems::Queue),
                     (prepare_voxel_view_bind_groups, prepare_voxel_view_inputs)
                         .in_set(RenderSystems::PrepareBindGroups),
@@ -803,7 +814,8 @@ fn init_voxel_pipelines(
                 texture_2d(TextureSampleType::Float { filterable: false }),
                 texture_depth_2d(),
                 texture_2d(TextureSampleType::Float { filterable: false }),
-                texture_2d(TextureSampleType::Float { filterable: false }),
+                storage_buffer_read_only_sized(false, None),
+                uniform_buffer_sized(false, None),
             ),
         ),
     );
@@ -814,12 +826,8 @@ fn init_voxel_pipelines(
             (
                 texture_2d(TextureSampleType::Float { filterable: false }),
                 texture_depth_2d(),
-                texture_2d(TextureSampleType::Float { filterable: false }),
-                texture_2d(TextureSampleType::Float { filterable: false }),
-                storage_buffer_read_only_sized(false, None),
                 storage_buffer_sized(false, None),
                 uniform_buffer_sized(false, None),
-                texture_2d(TextureSampleType::Float { filterable: false }),
             ),
         ),
     );
@@ -905,24 +913,74 @@ struct VoxelViewPipelines {
 const GBUFFER_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 /// Shadow mask format: sun visibility per pixel.
 const SHADOW_MASK_FORMAT: TextureFormat = TextureFormat::R8Unorm;
-/// ReSTIR outputs: resolved point light radiance, a depth copy for next
-/// frame's reprojection, and a G-buffer copy.
+/// ReSTIR pass output: the radiance each sample settled on, kept only as a
+/// debugging view of the sampling grid.
 const RESTIR_RADIANCE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
-const RESTIR_DEPTH_FORMAT: TextureFormat = TextureFormat::R32Float;
 
-/// Matches `RestirParams` in the ReSTIR shader (80 bytes).
+/// Matches `RestirParams` in the ReSTIR and lighting shaders (32 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RestirParams {
-    prev_clip_from_world: [[f32; 4]; 4],
     frame: u32,
     width: u32,
     height: u32,
     scale: u32,
+    cache_mask: u32,
+    voxel_size: f32,
+    reference: u32,
+    _pad: u32,
 }
 
-/// Matches `Reservoir` in the ReSTIR shader.
-const RESERVOIR_BYTES: u64 = 16;
+/// Matches `LightCacheEntry` in the shaders.
+const LIGHT_CACHE_ENTRY_BYTES: u64 = 36;
+
+/// The world-space light cache: a hash grid of voxel faces with their ReSTIR
+/// reservoir and accumulated point light radiance, shared by all views.
+#[derive(Resource)]
+struct VoxelLightCache {
+    buffer: Buffer,
+    entries: u32,
+    /// Scene generation the cache was created for; a new scene starts empty.
+    generation: u32,
+    /// Whether any point light existed when the cache was last touched. The
+    /// sampling pass is skipped without lights, so their disappearance has
+    /// to empty the cache instead.
+    had_lights: bool,
+}
+
+/// Creates the light cache, and recreates it (empty) when its size or the
+/// voxel scene changes or the last point light goes away.
+fn prepare_light_cache(
+    mut commands: Commands,
+    cache: Option<Res<VoxelLightCache>>,
+    lighting: Res<VoxelLighting>,
+    scene: Res<VoxelGpuScene>,
+    point_lights: Query<(), With<ExtractedPointLight>>,
+    render_device: Res<RenderDevice>,
+) {
+    let entries = lighting.light_cache_entries.max(1024).next_power_of_two();
+    let has_lights = !point_lights.is_empty();
+    if let Some(cache) = &cache
+        && cache.entries == entries
+        && cache.generation == scene.generation
+        && (has_lights || !cache.had_lights)
+    {
+        return;
+    }
+    // Fresh buffers are zero-filled, which marks every entry free.
+    let buffer = render_device.create_buffer(&BufferDescriptor {
+        label: Some("microvox_light_cache"),
+        size: entries as u64 * LIGHT_CACHE_ENTRY_BYTES,
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    commands.insert_resource(VoxelLightCache {
+        buffer,
+        entries,
+        generation: scene.generation,
+        had_lights: has_lights,
+    });
+}
 
 /// 3D camera views (excludes shadow-map views, which are also extracted views).
 type CameraViewFilter = (With<ExtractedCamera>, With<Camera3d>);
@@ -1052,23 +1110,11 @@ fn queue_voxel_pipelines(
                                 shader: restir.clone(),
                                 shader_defs,
                                 entry_point: Some("fragment".into()),
-                                targets: vec![
-                                    Some(ColorTargetState {
-                                        format: RESTIR_RADIANCE_FORMAT,
-                                        blend: None,
-                                        write_mask: ColorWrites::ALL,
-                                    }),
-                                    Some(ColorTargetState {
-                                        format: RESTIR_DEPTH_FORMAT,
-                                        blend: None,
-                                        write_mask: ColorWrites::ALL,
-                                    }),
-                                    Some(ColorTargetState {
-                                        format: GBUFFER_FORMAT,
-                                        blend: None,
-                                        write_mask: ColorWrites::ALL,
-                                    }),
-                                ],
+                                targets: vec![Some(ColorTargetState {
+                                    format: RESTIR_RADIANCE_FORMAT,
+                                    blend: None,
+                                    write_mask: ColorWrites::ALL,
+                                })],
                                 ..default()
                             }),
                             ..default()
@@ -1408,75 +1454,16 @@ fn prepare_voxel_view_bind_groups(
 struct VoxelViewInputs {
     gbuffer: CachedTexture,
     shadow: CachedTexture,
+    /// What the ReSTIR samples settled on this frame, for debugging.
+    restir_radiance: CachedTexture,
     shadow_inputs: BindGroup,
     lighting_inputs: BindGroup,
     restir_inputs: BindGroup,
-    /// This frame's ReSTIR targets: radiance, depth copy, G-buffer copy.
-    restir_targets: [TextureView; 3],
 }
 
-/// Ping-ponged ReSTIR state a view carries from frame to frame.
-#[derive(Component)]
-struct VoxelRestirHistory {
-    size: UVec2,
-    frame: u32,
-    reservoirs: [Buffer; 2],
-    depth: [TextureView; 2],
-    gbuffer: [TextureView; 2],
-    /// Accumulated radiance, count of frames in alpha.
-    radiance: [TextureView; 2],
-    prev_clip_from_world: Mat4,
-}
-
-impl VoxelRestirHistory {
-    fn new(render_device: &RenderDevice, size: UVec2) -> Self {
-        let pixels = (size.x * size.y).max(1) as u64;
-        let reservoirs = [0, 1].map(|i| {
-            render_device.create_buffer(&BufferDescriptor {
-                label: Some(["microvox_reservoirs_0", "microvox_reservoirs_1"][i]),
-                size: pixels * RESERVOIR_BYTES,
-                usage: BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            })
-        });
-        let texture = |label, format| {
-            render_device
-                .create_texture(&TextureDescriptor {
-                    label: Some(label),
-                    size: Extent3d {
-                        width: size.x.max(1),
-                        height: size.y.max(1),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format,
-                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&TextureViewDescriptor::default())
-        };
-        Self {
-            size,
-            frame: 0,
-            reservoirs,
-            depth: [
-                texture("microvox_restir_depth_0", RESTIR_DEPTH_FORMAT),
-                texture("microvox_restir_depth_1", RESTIR_DEPTH_FORMAT),
-            ],
-            gbuffer: [
-                texture("microvox_restir_gbuffer_0", GBUFFER_FORMAT),
-                texture("microvox_restir_gbuffer_1", GBUFFER_FORMAT),
-            ],
-            radiance: [
-                texture("microvox_restir_radiance_0", RESTIR_RADIANCE_FORMAT),
-                texture("microvox_restir_radiance_1", RESTIR_RADIANCE_FORMAT),
-            ],
-            prev_clip_from_world: Mat4::IDENTITY,
-        }
-    }
-}
+/// Frames a view has sampled the light cache for; seeds the sampling.
+#[derive(Component, Default)]
+struct VoxelRestirFrame(u32);
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_voxel_view_inputs(
@@ -1485,9 +1472,8 @@ fn prepare_voxel_view_inputs(
         (
             Entity,
             &ExtractedCamera,
-            &ExtractedView,
             &ViewDepthStencilTexture,
-            Option<&mut VoxelRestirHistory>,
+            Option<&mut VoxelRestirFrame>,
         ),
         CameraViewFilter,
     >,
@@ -1495,39 +1481,38 @@ fn prepare_voxel_view_inputs(
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<VoxelPipelines>,
     lighting: Res<VoxelLighting>,
+    light_cache: Res<VoxelLightCache>,
+    voxel_world: Res<VoxelWorld>,
     mut texture_cache: ResMut<TextureCache>,
 ) {
-    for (entity, camera, view, depth, history) in &mut views {
+    for (entity, camera, depth, frame) in &mut views {
         let Some(size) = camera.physical_target_size else {
             continue;
         };
         let scale = lighting.shadow_scale.max(1);
         let restir_scale = lighting.restir_scale.max(1);
         let restir_size = (size + restir_scale - 1) / restir_scale;
-        // Persistent ReSTIR state, rebuilt when the view changes size.
-        let mut fresh_history = None;
-        let history: &mut VoxelRestirHistory = match history {
-            Some(history) if history.size == restir_size => history.into_inner(),
-            _ => fresh_history.insert(VoxelRestirHistory::new(&render_device, restir_size)),
+        let mut fresh_frame = None;
+        let frame: &mut VoxelRestirFrame = match frame {
+            Some(frame) => frame.into_inner(),
+            None => fresh_frame.insert(VoxelRestirFrame::default()),
         };
-        let write = (history.frame % 2) as usize;
-        let read = 1 - write;
-        let clip_from_world = view
-            .clip_from_world
-            .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse());
+        // Frame 0 is what free entries hold, so counting starts at 1.
+        frame.0 = frame.0.wrapping_add(1).max(1);
         let params = render_device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("microvox_restir_params"),
             contents: bytemuck::bytes_of(&RestirParams {
-                prev_clip_from_world: history.prev_clip_from_world.to_cols_array_2d(),
-                frame: history.frame,
+                frame: frame.0,
                 width: restir_size.x,
                 height: restir_size.y,
                 scale: restir_scale,
+                cache_mask: light_cache.entries - 1,
+                voxel_size: voxel_world.voxel_size,
+                reference: lighting.reference_point_lights as u32,
+                _pad: 0,
             }),
             usage: BufferUsages::UNIFORM,
         });
-        history.prev_clip_from_world = clip_from_world;
-        history.frame = history.frame.wrapping_add(1);
         let mut texture = |label, format, size: UVec2| {
             texture_cache.get(
                 &render_device,
@@ -1553,6 +1538,11 @@ fn prepare_voxel_view_inputs(
             SHADOW_MASK_FORMAT,
             (size + scale - 1) / scale,
         );
+        let restir_radiance = texture(
+            "microvox_restir_radiance",
+            RESTIR_RADIANCE_FORMAT,
+            restir_size,
+        );
         let depth_view = &depth.attachment.texture.default_view;
         let restir_inputs = render_device.create_bind_group(
             "microvox_restir_inputs",
@@ -1560,19 +1550,10 @@ fn prepare_voxel_view_inputs(
             &BindGroupEntries::sequential((
                 &gbuffer.default_view,
                 depth_view,
-                &history.gbuffer[read],
-                &history.depth[read],
-                history.reservoirs[read].as_entire_binding(),
-                history.reservoirs[write].as_entire_binding(),
+                light_cache.buffer.as_entire_binding(),
                 params.as_entire_binding(),
-                &history.radiance[read],
             )),
         );
-        let restir_targets = [
-            history.radiance[write].clone(),
-            history.depth[write].clone(),
-            history.gbuffer[write].clone(),
-        ];
         let shadow_inputs = render_device.create_bind_group(
             "microvox_shadow_inputs",
             &pipeline_cache.get_bind_group_layout(&pipelines.shadow_inputs_layout),
@@ -1585,20 +1566,21 @@ fn prepare_voxel_view_inputs(
                 &gbuffer.default_view,
                 depth_view,
                 &shadow.default_view,
-                &history.radiance[write],
+                light_cache.buffer.as_entire_binding(),
+                params.as_entire_binding(),
             )),
         );
         let mut entity_commands = commands.entity(entity);
         entity_commands.insert(VoxelViewInputs {
             gbuffer,
             shadow,
+            restir_radiance,
             shadow_inputs,
             lighting_inputs,
             restir_inputs,
-            restir_targets,
         });
-        if let Some(history) = fresh_history {
-            entity_commands.insert(history);
+        if let Some(frame) = fresh_frame {
+            entity_commands.insert(frame);
         }
     }
 }
@@ -1769,36 +1751,29 @@ fn draw_voxel_restir(
     let Some(pipeline) = pipeline_cache.get_render_pipeline(pipelines.restir) else {
         return;
     };
-    // Without point lights the pass only has to leave zero radiance behind.
-    let any_lights = !point_lights.is_empty();
+    // Without point lights there is nothing to sample; the cache was emptied
+    // when the last one went.
+    if point_lights.is_empty() {
+        return;
+    }
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
-    fn attachment(view: &TextureView) -> Option<RenderPassColorAttachment<'_>> {
-        Some(RenderPassColorAttachment {
-            view,
+    let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("microvox_restir_pass"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: &inputs.restir_radiance.default_view,
             depth_slice: None,
             resolve_target: None,
             ops: Operations {
                 load: LoadOp::Clear(LinearRgba::NONE.into()),
                 store: StoreOp::Store,
             },
-        })
-    }
-    let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
-        label: Some("microvox_restir_pass"),
-        color_attachments: &[
-            attachment(&inputs.restir_targets[0]),
-            attachment(&inputs.restir_targets[1]),
-            attachment(&inputs.restir_targets[2]),
-        ],
+        })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
     });
-    if !any_lights {
-        return;
-    }
     let span = diagnostics.pass_span(&mut pass, "microvox_restir_pass");
     pass.set_render_pipeline(pipeline);
     pass.set_bind_group(0, &mesh_view.main, &mesh_view.main_offsets);

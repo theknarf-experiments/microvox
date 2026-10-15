@@ -22,7 +22,9 @@
 //! `--no-occlusion` disables Bevy's occlusion culling (and the voxel brick
 //! culling built on it), `--no-shadows` turns off the ray-traced sun shadows,
 //! `--shadow-scale <n>` traces one sun ray per n² pixels (default 2),
-//! `--restir-scale <n>` resolves point lights once per n² pixels (default 2),
+//! `--restir-scale <n>` samples point lights once per n² pixels (default 2),
+//! `--reference-lights` shades every point light in reach with its own
+//! visibility ray instead of resampling (slow; a reference to compare against),
 //! `--point-lights <n>` scatters n moving coloured point lights over the
 //! loaded voxels, `--time <hour>` starts the day cycle at that hour (default
 //! 15, `--night` is midnight), `--no-scene-lights` leaves out the point
@@ -280,6 +282,8 @@ fn main() {
         sun_shadows: options.shadows,
         shadow_scale: options.shadow_scale,
         restir_scale: options.restir_scale,
+        reference_point_lights: std::env::args().any(|a| a == "--reference-lights"),
+        ..default()
     })
     .insert_resource(options)
     .add_systems(Startup, setup)

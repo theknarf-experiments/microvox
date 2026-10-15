@@ -92,12 +92,19 @@ const FACES_PER_SLICE: u32 = 64u;
 
 
 
-// ReSTIR DI over Bevy's clustered point lights. Each pixel keeps a reservoir
-// (one light and the running weights of all candidates it stood in for),
-// resampled from fresh candidates, from its own reservoir of last frame
-// (reprojected) and from last frame's neighbours. One visibility ray to the
-// chosen light then shadows it. Only point lights are handled here; the sun
-// has its own mask and spot lights are shaded directly.
+// ReSTIR DI over Bevy's clustered point lights, with its state kept in the
+// world rather than on screen. Every voxel face that is sampled owns an
+// entry in a hash grid (the light cache): a reservoir (one light and the
+// running weights of all candidates it stood in for) and its accumulated
+// radiance. Each frame one screen sample per face resamples fresh
+// candidates (lightly weighted against the face's reservoir), traces one
+// visibility ray to the chosen light and folds the result into the face's
+// running average; the lighting pass then reads that average for every
+// pixel on the face. Looking away and back, or moving the camera, leaves a
+// face's lighting where it was. `--reference-lights` in the example shades
+// every light instead, to check the estimate against. Only point lights are
+// handled here; the sun has its own mask and spot lights are shaded
+// directly.
 
 struct Reservoir {
     // Light index into `clustered_lights`, or NO_LIGHT.
@@ -110,31 +117,38 @@ struct Reservoir {
 }
 
 struct RestirParams {
-    prev_clip_from_world: mat4x4<f32>,
     frame: u32,
-    // Size of the reservoir grid and its textures.
+    // Size of the sampling grid: one sample per `scale`² screen pixels.
     width: u32,
     height: u32,
-    // Screen pixels per reservoir along each axis.
     scale: u32,
+    // Light cache entries minus one (the entry count is a power of two).
+    cache_mask: u32,
+    voxel_size: f32,
+    // Non-zero: shade every light in reach instead of resampling.
+    reference: u32,
+    _pad: u32,
+}
+
+// One voxel face's lighting state. `key0` is zero while the entry is free.
+struct LightCacheEntry {
+    key0: atomic<u32>,
+    key1: u32,
+    // Frame the entry was last sampled in.
+    frame: u32,
+    light: u32,
+    weight_sum: f32,
+    m: f32,
+    w: f32,
+    // Accumulated radiance as packed halves: (r, g) and (b, frames).
+    radiance_rg: u32,
+    radiance_bn: u32,
 }
 
 @group(3) @binding(0) var gbuffer: texture_2d<f32>;
 @group(3) @binding(1) var depth_texture: texture_depth_2d;
-// Last frame's G-buffer and depth, written by this pass.
-@group(3) @binding(2) var prev_gbuffer: texture_2d<f32>;
-@group(3) @binding(3) var prev_depth: texture_2d<f32>;
-@group(3) @binding(4) var<storage, read> reservoirs_in: array<Reservoir>;
-@group(3) @binding(5) var<storage, read_write> reservoirs_out: array<Reservoir>;
-@group(3) @binding(6) var<uniform> params: RestirParams;
-// Last frame's accumulated radiance (count of frames in alpha).
-@group(3) @binding(7) var prev_radiance: texture_2d<f32>;
-
-struct Outputs {
-    @location(0) radiance: vec4<f32>,
-    @location(1) depth: f32,
-    @location(2) history: vec4<f32>,
-}
+@group(3) @binding(2) var<storage, read_write> light_cache: array<LightCacheEntry>;
+@group(3) @binding(3) var<uniform> params: RestirParams;
 
 const FACE_NORMALS = array<vec3<f32>, 6>(
     vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
@@ -143,20 +157,28 @@ const FACE_NORMALS = array<vec3<f32>, 6>(
 );
 
 const NO_LIGHT: u32 = 0xffffffffu;
-// Fresh candidates per pixel per frame.
+// Fresh candidates per face per frame.
 const CANDIDATES: u32 = 8u;
-// Neighbours resampled from last frame.
-const NEIGHBOURS: u32 = 3u;
-const NEIGHBOUR_RADIUS: f32 = 12.0;
-// History never counts for more than this many times the fresh candidates.
-const HISTORY_CAP: f32 = 20.0;
+// How much a face's reservoir from earlier frames counts against the fresh
+// candidates. The cache already averages each face over many frames, so
+// reusing the reservoir only adds correlation: with heavy reuse a face locks
+// onto one light and shows that light's colour instead of the mix, which on
+// a terrace strung with coloured lamps turns every voxel a different colour.
+// A little reuse keeps bright picks from being forgotten between frames.
+const HISTORY_CAP: f32 = 0.5;
 // Longest exponential average of the resolved radiance, in frames.
-const ACCUMULATION: f32 = 16.0;
-// Cap on a reservoir's contribution weight. Moving lights make the target
-// of a reused sample drift between frames, and weights computed against a
-// stale target can grow without bound; the cap trades a little darkening on
-// surfaces lit by many weak lights for firefly-free output.
-const MAX_WEIGHT: f32 = 8.0;
+const ACCUMULATION: f32 = 32.0;
+// Light cache probing: slots tried after the home slot before giving up,
+// and how many frames an entry may go unsampled before it can be reused.
+const PROBES: u32 = 16u;
+const STALE_FRAMES: u32 = 300u;
+const NO_ENTRY: u32 = 0xffffffffu;
+// Cap on a reservoir's contribution weight, per light in reach. Moving
+// lights make the target of a reused sample drift between frames, and
+// weights computed against a stale target can grow without bound. Candidates
+// are drawn uniformly, so a fair pick's weight is around the light count;
+// the cap leaves that room and only cuts off runaway values.
+const MAX_WEIGHT_PER_LIGHT: f32 = 8.0;
 // How far a ray start is pushed off its surface along the normal, in voxels.
 const SURFACE_OFFSET: f32 = 0.25;
 // Nudge past a cell boundary when entering the next traversal level.
@@ -354,48 +376,91 @@ fn reservoir_update(r: ptr<function, Reservoir>, light: u32, weight: f32, rand: 
     }
 }
 
-// Whether a previous-frame pixel saw the same surface as the current one.
-fn history_matches(px: vec2<i32>, face: f32, depth: f32) -> bool {
-    let size = vec2<i32>(i32(params.width), i32(params.height));
-    if any(px < vec2<i32>(0)) || any(px >= size) {
-        return false;
+// --- Light cache -----------------------------------------------------------
+
+fn lowbias32(x0: u32) -> u32 {
+    var x = x0;
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+// Two independent hashes of a voxel face; the first is never zero.
+fn face_key(voxel: vec3<i32>, face: u32) -> vec2<u32> {
+    let v = vec3<u32>(voxel);
+    let a = lowbias32((v.x * 0x9E3779B1u) ^ lowbias32((v.y * 0x85EBCA77u) ^ lowbias32((v.z * 0xC2B2AE3Du) ^ face)));
+    let b = lowbias32((v.z * 0x27D4EB2Fu) ^ lowbias32((v.x * 0x165667B1u) ^ lowbias32((v.y * 0x9E3779B1u) ^ (face + 0x5bd1e995u))));
+    return vec2<u32>(max(a, 1u), b);
+}
+
+// The solid voxel behind a surface point, from the point and its face normal.
+fn surface_voxel(P: vec3<f32>, N: vec3<f32>) -> vec3<i32> {
+    return vec3<i32>(floor(P / params.voxel_size - N * 0.5));
+}
+
+// The cache entry of a face, claiming a free or stale slot when it has none.
+// `fresh` reports a newly claimed entry, whose contents are garbage.
+fn cache_acquire(key: vec2<u32>, fresh: ptr<function, bool>) -> u32 {
+    *fresh = false;
+    for (var i = 0u; i < PROBES; i++) {
+        let idx = (key.y + i) & params.cache_mask;
+        let k0 = atomicLoad(&light_cache[idx].key0);
+        if k0 == key.x && light_cache[idx].key1 == key.y {
+            return idx;
+        }
+        var claim = k0 == 0u;
+        if !claim {
+            claim = params.frame - light_cache[idx].frame > STALE_FRAMES;
+        }
+        if claim {
+            let r = atomicCompareExchangeWeak(&light_cache[idx].key0, k0, key.x);
+            if r.exchanged {
+                light_cache[idx].key1 = key.y;
+                *fresh = true;
+                return idx;
+            }
+            if r.old_value == key.x && light_cache[idx].key1 == key.y {
+                return idx;
+            }
+        }
     }
-    let g = textureLoad(prev_gbuffer, px, 0);
-    let d = textureLoad(prev_depth, px, 0).r;
-    return g.a == face && abs(d - depth) <= 0.05 * max(d, depth);
+    return NO_ENTRY;
 }
 
 @fragment
-fn fragment(in: FullscreenVertexOutput) -> Outputs {
-    // One reservoir covers a `scale`² block of pixels; work from the block's
-    // centre pixel.
+fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    // One sample covers a `scale`² block of pixels. The pixel it lands on
+    // moves around the block from frame to frame, so every face the block
+    // shows gets its turn to be sampled.
     let rpx = vec2<i32>(in.position.xy);
-    let index = u32(rpx.y) * params.width + u32(rpx.x);
     let scale = i32(params.scale);
     let dims = vec2<i32>(textureDimensions(gbuffer));
-    let px = min(rpx * scale + scale / 2, dims - vec2<i32>(1));
+    let jitter = lowbias32((u32(rpx.x) * 0x9E3779B1u) ^ lowbias32((u32(rpx.y) * 0x85EBCA77u) ^ params.frame));
+    let offset = vec2<i32>(i32(jitter % u32(scale)), i32((jitter >> 8u) % u32(scale)));
+    let px = min(rpx * scale + offset, dims - vec2<i32>(1));
     let g = textureLoad(gbuffer, px, 0);
     let depth = textureLoad(depth_texture, px, 0);
-    var out: Outputs;
-    out.radiance = vec4<f32>(0.0);
-    out.depth = depth;
-    out.history = g;
     if g.a == 0.0 {
-        reservoirs_out[index] = Reservoir(NO_LIGHT, 0.0, 0.0, 0.0);
-        return out;
+        return vec4<f32>(0.0);
     }
 
     let frag_coord = vec4(vec2<f32>(px) + 0.5, depth, 1.0);
     let P = position_ndc_to_world(frag_coord_to_ndc(frag_coord));
-    let N = FACE_NORMALS[u32(round(g.a * 255.0)) - 1u];
-    let V = normalize(view.world_position - P);
-    let NdotV = max(dot(N, V), 0.0001);
+    let face = u32(round(g.a * 255.0)) - 1u;
+    let N = FACE_NORMALS[face];
+    // The cached value is shared by every pixel of the face, so shade it as
+    // seen along its normal.
+    let V = N;
+    let NdotV = 1.0;
     let base_color = g.rgb;
     let perceptual_roughness = 0.9;
     var input: lighting::LightingInput;
     input.layers[LAYER_BASE].NdotV = NdotV;
     input.layers[LAYER_BASE].N = N;
-    input.layers[LAYER_BASE].R = reflect(-V, N);
+    input.layers[LAYER_BASE].R = N;
     input.layers[LAYER_BASE].perceptual_roughness = perceptual_roughness;
     input.layers[LAYER_BASE].roughness = lighting::perceptualRoughnessToRoughness(perceptual_roughness);
     input.P = P;
@@ -418,7 +483,53 @@ fn fragment(in: FullscreenVertexOutput) -> Outputs {
     let first = ranges.first_point_light_index_offset;
     let count = ranges.first_spot_light_index_offset - first;
 
-    var rng = (u32(rpx.x) * 1973u + u32(rpx.y) * 9277u + params.frame * 26699u) | 1u;
+    // The face's state so far.
+    let key = face_key(surface_voxel(P, N), face);
+    var fresh = true;
+    let idx = cache_acquire(key, &fresh);
+    var history = Reservoir(NO_LIGHT, 0.0, 0.0, 0.0);
+    var prev_rgb = vec3<f32>(0.0);
+    var prev_frames = 0.0;
+    if idx != NO_ENTRY && !fresh {
+        history = Reservoir(
+            light_cache[idx].light,
+            light_cache[idx].weight_sum,
+            light_cache[idx].m,
+            light_cache[idx].w,
+        );
+        let rg = unpack2x16float(light_cache[idx].radiance_rg);
+        let bn = unpack2x16float(light_cache[idx].radiance_bn);
+        prev_rgb = vec3(rg, bn.x);
+        prev_frames = bn.y;
+    }
+
+    // Reference: every light in reach, each with its own visibility ray.
+    if params.reference != 0u {
+        var sum = vec3<f32>(0.0);
+        for (var i = first; i < first + count; i++) {
+            let light = clustering::get_clusterable_object_id(i);
+            let position_radius = view_bindings::clustered_lights.data[light].position_radius;
+            let to_light = position_radius.xyz - P;
+            let dist = length(to_light);
+            let origin = P / voxel_view.voxel_size + N * SURFACE_OFFSET;
+            let skip = max(1.0, position_radius.w / voxel_view.voxel_size);
+            if !ray_occluded(origin, to_light / dist, dist / voxel_view.voxel_size - skip) {
+                sum += lighting::point_light(light, &input, true, true);
+            }
+        }
+        if idx != NO_ENTRY {
+            light_cache[idx].light = NO_LIGHT;
+            light_cache[idx].weight_sum = 0.0;
+            light_cache[idx].m = 0.0;
+            light_cache[idx].w = 0.0;
+            light_cache[idx].radiance_rg = pack2x16float(sum.rg);
+            light_cache[idx].radiance_bn = pack2x16float(vec2(sum.b, 1.0));
+            light_cache[idx].frame = params.frame;
+        }
+        return vec4(sum, 1.0);
+    }
+
+    var rng = (key.x * 1973u + key.y * 9277u + params.frame * 26699u) | 1u;
     var r = Reservoir(NO_LIGHT, 0.0, 0.0, 0.0);
 
     // Fresh candidates, drawn uniformly from the cluster's lights.
@@ -432,56 +543,22 @@ fn fragment(in: FullscreenVertexOutput) -> Outputs {
         r.m = f32(CANDIDATES);
     }
 
-    // Last frame's reservoir at the reprojected position, and a few of its
-    // neighbours, resampled against this pixel's target.
-    let prev_clip = params.prev_clip_from_world * vec4(P, 1.0);
-    var prev_px = vec2<i32>(-1);
-    var prev_valid = false;
-    if prev_clip.w > 0.0 {
-        let prev_ndc = prev_clip.xyz / prev_clip.w;
-        let prev_uv = prev_ndc.xy * vec2(0.5, -0.5) + vec2(0.5);
-        prev_px = vec2<i32>(floor(prev_uv * vec2<f32>(f32(params.width), f32(params.height))));
-        prev_valid = history_matches(prev_px, g.a, prev_ndc.z);
-        // Thin faces rarely land on their own history texel after
-        // reprojection; look around it for one that saw the same surface.
-        if !prev_valid {
-            for (var dy = -1; dy <= 1 && !prev_valid; dy++) {
-                for (var dx = -1; dx <= 1 && !prev_valid; dx++) {
-                    let candidate = prev_px + vec2<i32>(dx, dy);
-                    if (dx != 0 || dy != 0) && history_matches(candidate, g.a, prev_ndc.z) {
-                        prev_px = candidate;
-                        prev_valid = true;
-                    }
-                }
-            }
-        }
-        for (var k = 0u; k <= NEIGHBOURS; k++) {
-            var q_px = prev_px;
-            if k > 0u {
-                let angle = pcg(&rng) * 6.2831853;
-                let radius = sqrt(pcg(&rng)) * NEIGHBOUR_RADIUS;
-                q_px += vec2<i32>(round(vec2(cos(angle), sin(angle)) * radius));
-            }
-            if !history_matches(q_px, g.a, prev_ndc.z) {
-                continue;
-            }
-            let q = reservoirs_in[u32(q_px.y) * params.width + u32(q_px.x)];
-            if q.light == NO_LIGHT || q.m <= 0.0 {
-                continue;
-            }
-            let m = min(q.m, HISTORY_CAP * max(r.m, 1.0));
-            let p = target_pdf(q.light, &input);
-            reservoir_update(&r, q.light, p * q.w * m, pcg(&rng));
-            r.m += m;
-        }
+    // The face's own history, resampled against today's target.
+    if history.light != NO_LIGHT && history.m > 0.0 {
+        let m = min(history.m, HISTORY_CAP * f32(CANDIDATES));
+        let p = target_pdf(history.light, &input);
+        reservoir_update(&r, history.light, p * history.w * m, pcg(&rng));
+        r.m += m;
     }
 
-    // Resolve the chosen light's weight. Visibility is applied only to this
-    // pixel's shading, never folded into the stored weight: reusing occluded
-    // picks with zero weight would darken everything they are merged into.
+    // Resolve the chosen light's weight. Visibility is applied only to the
+    // shading, never folded into the stored weight: reusing occluded picks
+    // with zero weight would darken everything they are merged into.
+    var radiance = vec3<f32>(0.0);
     if r.light != NO_LIGHT {
         let p = target_pdf(r.light, &input);
-        r.w = min(select(0.0, r.weight_sum / (r.m * p), p > 0.0 && r.m > 0.0), MAX_WEIGHT);
+        let max_weight = MAX_WEIGHT_PER_LIGHT * f32(max(count, 1u));
+        r.w = min(select(0.0, r.weight_sum / (r.m * p), p > 0.0 && r.m > 0.0), max_weight);
         if r.w > 0.0 {
             let position_radius = view_bindings::clustered_lights.data[r.light].position_radius;
             let to_light = position_radius.xyz - P;
@@ -491,19 +568,27 @@ fn fragment(in: FullscreenVertexOutput) -> Outputs {
             // a bulb modelled inside its own lamp still lights the scene.
             let skip = max(1.0, position_radius.w / voxel_view.voxel_size);
             if !ray_occluded(origin, to_light / dist, dist / voxel_view.voxel_size - skip) {
-                out.radiance = vec4(lighting::point_light(r.light, &input, true, true) * r.w, 1.0);
+                radiance = lighting::point_light(r.light, &input, true, true) * r.w;
             }
         }
     }
-    reservoirs_out[index] = r;
 
-    // Exponential average with last frame's radiance where the surface matches.
-    if prev_valid {
-        let prev = textureLoad(prev_radiance, prev_px, 0);
-        let frames = min(prev.a + 1.0, ACCUMULATION);
-        out.radiance = vec4(mix(prev.rgb, out.radiance.rgb, 1.0 / frames), frames);
-    } else {
-        out.radiance.a = 1.0;
+    // Exponential average over the face's recent samples; no lights in
+    // reach clears it outright.
+    var frames = 0.0;
+    var rgb = vec3<f32>(0.0);
+    if count > 0u {
+        frames = min(prev_frames + 1.0, ACCUMULATION);
+        rgb = mix(prev_rgb, radiance, 1.0 / frames);
     }
-    return out;
+    if idx != NO_ENTRY {
+        light_cache[idx].light = r.light;
+        light_cache[idx].weight_sum = r.weight_sum;
+        light_cache[idx].m = r.m;
+        light_cache[idx].w = r.w;
+        light_cache[idx].radiance_rg = pack2x16float(rgb.rg);
+        light_cache[idx].radiance_bn = pack2x16float(vec2(rgb.b, frames));
+        light_cache[idx].frame = params.frame;
+    }
+    return vec4(rgb, frames);
 }
