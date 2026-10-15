@@ -143,7 +143,8 @@ pub struct VoxelLighting {
     /// grow with resolution. Each sample traces two rays.
     pub light_samples_per_frame: u32,
     /// Voxel faces the light cache can hold at least; rounded up to a power
-    /// of two, 100 bytes each, and raised to half the largest view's pixel
+    /// of two, 100 bytes each (16 of them in a separate key array that every
+    /// probe touches), and raised to half the largest view's pixel
     /// count so a full screen of cells fits. Faces not seen for a while are
     /// recycled.
     pub light_cache_entries: u32,
@@ -855,6 +856,7 @@ fn init_voxel_pipelines(
                 storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
             ),
         ),
     );
@@ -864,6 +866,7 @@ fn init_voxel_pipelines(
             ShaderStages::COMPUTE,
             (
                 uniform_buffer_sized(false, None),
+                storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
@@ -993,13 +996,18 @@ struct RestirParams {
     sun_up: u32,
 }
 
-/// Matches `LightCacheEntry` in the shaders.
-const LIGHT_CACHE_ENTRY_BYTES: u64 = 100;
+/// Match `LightKey` and `LightCacheEntry` in the shaders: the hot half every
+/// probe touches, and the rest.
+const LIGHT_KEY_BYTES: u64 = 16;
+const LIGHT_CACHE_ENTRY_BYTES: u64 = 84;
 
 /// The world-space light cache: a hash grid of voxel faces with their ReSTIR
 /// reservoir and accumulated point light radiance, shared by all views.
 #[derive(Resource)]
 struct VoxelLightCache {
+    /// Keys and display values, 16 bytes per entry.
+    keys: Buffer,
+    /// Everything else, 84 bytes per entry.
     buffer: Buffer,
     entries: u32,
     /// Scene generation the cache was created for; a new scene starts empty.
@@ -1107,6 +1115,7 @@ fn prepare_light_cache(
         // Keep the snapshot current for the lights now in view.
         if cache.lights != lights {
             commands.insert_resource(VoxelLightCache {
+                keys: cache.keys.clone(),
                 buffer: cache.buffer.clone(),
                 entries,
                 generation: scene.generation,
@@ -1122,6 +1131,12 @@ fn prepare_light_cache(
         debug!("light cache flushed: the lights changed");
     }
     // Fresh buffers are zero-filled, which marks every entry free.
+    let keys = render_device.create_buffer(&BufferDescriptor {
+        label: Some("microvox_light_cache_keys"),
+        size: entries as u64 * LIGHT_KEY_BYTES,
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
     let buffer = render_device.create_buffer(&BufferDescriptor {
         label: Some("microvox_light_cache"),
         size: entries as u64 * LIGHT_CACHE_ENTRY_BYTES,
@@ -1129,6 +1144,7 @@ fn prepare_light_cache(
         mapped_at_creation: false,
     });
     commands.insert_resource(VoxelLightCache {
+        keys,
         buffer,
         entries,
         generation: scene.generation,
@@ -1771,6 +1787,7 @@ fn prepare_voxel_view_inputs(
                 trace_buffers.samples.as_entire_binding(),
                 trace_buffers.rays.as_entire_binding(),
                 trace_buffers.queue.as_entire_binding(),
+                light_cache.keys.as_entire_binding(),
             )),
         );
         let trace_inputs = render_device.create_bind_group(
@@ -1784,6 +1801,7 @@ fn prepare_voxel_view_inputs(
                 trace_buffers.queue.as_entire_binding(),
                 trace_buffers.sorted.as_entire_binding(),
                 trace_buffers.results.as_entire_binding(),
+                light_cache.keys.as_entire_binding(),
             )),
         );
         let shadow_inputs = render_device.create_bind_group(
@@ -1798,7 +1816,7 @@ fn prepare_voxel_view_inputs(
                 &gbuffer.default_view,
                 depth_view,
                 &shadow.default_view,
-                light_cache.buffer.as_entire_binding(),
+                light_cache.keys.as_entire_binding(),
                 params.as_entire_binding(),
             )),
         );

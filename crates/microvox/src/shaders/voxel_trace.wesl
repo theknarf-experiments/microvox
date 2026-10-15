@@ -105,10 +105,21 @@ struct RestirParams {
     sun_up: u32,
 }
 
-// One voxel face's lighting state. `key0` is zero while the entry is free.
-struct LightCacheEntry {
+// The hot half of a light cache entry: the key every probe compares and
+// what a pixel on the cell should see, so probes and lookups touch 16
+// bytes. `key0` is zero while the entry is free.
+struct LightKey {
     key0: atomic<u32>,
     key1: u32,
+    // Point and bounced light blended with the parent level by confidence,
+    // computed when the entry is merged. (r, g) and (b, valid).
+    display_rg: u32,
+    display_bn: u32,
+}
+
+// The cold half, indexed like the keys: everything the sampling and
+// resolve passes update.
+struct LightCacheEntry {
     // Frame the entry was last sampled in.
     frame: u32,
     light: u32,
@@ -141,11 +152,6 @@ struct LightCacheEntry {
     // same lights and would retrace the same ray every frame.
     vis_a: u32,
     vis_b: u32,
-    // What a pixel on this cell should see: point and bounced light blended
-    // with the parent level by confidence, computed when the entry is
-    // merged so the lighting pass reads one entry. (r, g) and (b, valid).
-    display_rg: u32,
-    display_bn: u32,
 }
 
 // Visibility tags: light index in the low 16 bits, a hash of the light's
@@ -229,6 +235,7 @@ const BINS: u32 = 6144u;
 @group(1) @binding(4) var<storage, read_write> queue: RayQueue;
 @group(1) @binding(5) var<storage, read_write> sorted: array<u32>;
 @group(1) @binding(6) var<storage, read_write> results: array<RayResult>;
+@group(1) @binding(7) var<storage, read_write> light_keys: array<LightKey>;
 
 const FACE_NORMALS = array<vec3<f32>, 6>(
     vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
@@ -495,11 +502,11 @@ fn surface_cell(P: vec3<f32>, N: vec3<f32>, level: i32) -> vec3<i32> {
 fn cache_find(key: vec2<u32>) -> u32 {
     for (var i = 0u; i < PROBES; i++) {
         let idx = (key.y + i) & params.cache_mask;
-        let k0 = atomicLoad(&light_cache[idx].key0);
+        let k0 = atomicLoad(&light_keys[idx].key0);
         if k0 == 0u {
             return NO_ENTRY;
         }
-        if k0 == key.x && light_cache[idx].key1 == key.y {
+        if k0 == key.x && light_keys[idx].key1 == key.y {
             return idx;
         }
     }
@@ -514,9 +521,9 @@ fn cache_add(idx: u32, sample: vec3<f32>) {
     if unpack2x16float(light_cache[idx].radiance_bn).y == 0.0 {
         light_cache[idx].radiance_rg = pack2x16float(sample.rg);
         light_cache[idx].radiance_bn = pack2x16float(vec2(sample.b, 1.0));
-        if unpack2x16float(light_cache[idx].display_bn).y == 0.0 {
-            light_cache[idx].display_rg = pack2x16float(sample.rg);
-            light_cache[idx].display_bn = pack2x16float(vec2(sample.b, 1.0));
+        if unpack2x16float(light_keys[idx].display_bn).y == 0.0 {
+            light_keys[idx].display_rg = pack2x16float(sample.rg);
+            light_keys[idx].display_bn = pack2x16float(vec2(sample.b, 1.0));
         }
     }
     let s = vec3<u32>(clamp(sample, vec3<f32>(0.0), vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
@@ -546,9 +553,9 @@ fn cached_incoming(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f3
     // lighting pass uses: one probe.
     let direct = cache_find(face_key(surface_cell(P, N, level), face, level));
     if direct != NO_ENTRY {
-        let bn = unpack2x16float(light_cache[direct].display_bn);
+        let bn = unpack2x16float(light_keys[direct].display_bn);
         if bn.y > 0.0 {
-            return vec3(unpack2x16float(light_cache[direct].display_rg), bn.x);
+            return vec3(unpack2x16float(light_keys[direct].display_rg), bn.x);
         }
     }
     var point_sum = vec3<f32>(0.0);

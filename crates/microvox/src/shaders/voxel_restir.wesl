@@ -148,10 +148,21 @@ struct RestirParams {
     sun_up: u32,
 }
 
-// One voxel face's lighting state. `key0` is zero while the entry is free.
-struct LightCacheEntry {
+// The hot half of a light cache entry: the key every probe compares and
+// what a pixel on the cell should see, so probes and lookups touch 16
+// bytes. `key0` is zero while the entry is free.
+struct LightKey {
     key0: atomic<u32>,
     key1: u32,
+    // Point and bounced light blended with the parent level by confidence,
+    // computed when the entry is merged. (r, g) and (b, valid).
+    display_rg: u32,
+    display_bn: u32,
+}
+
+// The cold half, indexed like the keys: everything the sampling and
+// resolve passes update.
+struct LightCacheEntry {
     // Frame the entry was last sampled in.
     frame: u32,
     light: u32,
@@ -184,11 +195,6 @@ struct LightCacheEntry {
     // same lights and would retrace the same ray every frame.
     vis_a: u32,
     vis_b: u32,
-    // What a pixel on this cell should see: point and bounced light blended
-    // with the parent level by confidence, computed when the entry is
-    // merged so the lighting pass reads one entry. (r, g) and (b, valid).
-    display_rg: u32,
-    display_bn: u32,
 }
 
 // Visibility tags: light index in the low 16 bits, a hash of the light's
@@ -269,6 +275,7 @@ const BINS: u32 = 6144u;
 @group(3) @binding(1) var depth_texture: texture_depth_2d;
 @group(3) @binding(2) var<storage, read_write> light_cache: array<LightCacheEntry>;
 @group(3) @binding(3) var<uniform> params: RestirParams;
+@group(3) @binding(7) var<storage, read_write> light_keys: array<LightKey>;
 // Hand-off to the trace shader: per-sample state, the rays to trace and
 // their bin counts.
 @group(3) @binding(4) var<storage, read_write> samples: array<SampleState>;
@@ -584,9 +591,9 @@ fn surface_cell(P: vec3<f32>, N: vec3<f32>, level: i32) -> vec3<i32> {
 
 // Takes over a slot for `key` if it still holds `expected`, emptying it.
 fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
-    let r = atomicCompareExchangeWeak(&light_cache[idx].key0, expected, key.x);
+    let r = atomicCompareExchangeWeak(&light_keys[idx].key0, expected, key.x);
     if r.exchanged {
-        light_cache[idx].key1 = key.y;
+        light_keys[idx].key1 = key.y;
         light_cache[idx].frame = params.frame;
         light_cache[idx].light = NO_LIGHT;
         light_cache[idx].weight_sum = 0.0;
@@ -600,8 +607,8 @@ fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
         light_cache[idx].indirect_stats = 0u;
         light_cache[idx].vis_a = 0u;
         light_cache[idx].vis_b = 0u;
-        light_cache[idx].display_rg = 0u;
-        light_cache[idx].display_bn = 0u;
+        light_keys[idx].display_rg = 0u;
+        light_keys[idx].display_bn = 0u;
         atomicStore(&light_cache[idx].acc_r, 0u);
         atomicStore(&light_cache[idx].acc_g, 0u);
         atomicStore(&light_cache[idx].acc_b, 0u);
@@ -613,7 +620,7 @@ fn cache_claim(idx: u32, expected: u32, key: vec2<u32>) -> bool {
         return true;
     }
     // Someone else claimed it meanwhile; it may even have been for us.
-    return r.old_value == key.x && light_cache[idx].key1 == key.y;
+    return r.old_value == key.x && light_keys[idx].key1 == key.y;
 }
 
 // One running average step: the mean of a frame's samples moves the
@@ -702,8 +709,8 @@ fn cache_display(idx: u32, parent: u32) {
     if total > 0.0 {
         value = (own.rgb * own_w + up.rgb * up_w) / total;
     }
-    light_cache[idx].display_rg = pack2x16float(value.rg);
-    light_cache[idx].display_bn = pack2x16float(vec2(value.b, 1.0));
+    light_keys[idx].display_rg = pack2x16float(value.rg);
+    light_keys[idx].display_bn = pack2x16float(vec2(value.b, 1.0));
 }
 
 // The cache entry of a face, claiming a free or stale slot (and emptying
@@ -715,8 +722,8 @@ fn cache_acquire(key: vec2<u32>) -> u32 {
     var oldest_age = 1u;
     for (var i = 0u; i < PROBES; i++) {
         let idx = (key.y + i) & params.cache_mask;
-        let k0 = atomicLoad(&light_cache[idx].key0);
-        if k0 == key.x && light_cache[idx].key1 == key.y {
+        let k0 = atomicLoad(&light_keys[idx].key0);
+        if k0 == key.x && light_keys[idx].key1 == key.y {
             return idx;
         }
         let age = params.frame - light_cache[idx].frame;

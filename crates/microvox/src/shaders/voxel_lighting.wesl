@@ -19,7 +19,7 @@ import bevy_pbr::render::{
 @group(2) @binding(2) var shadow_mask: texture_2d<f32>;
 // Point light radiance per voxel face, kept by the ReSTIR pass. Layout and
 // hashing match `voxel_restir.wesl`.
-@group(2) @binding(3) var<storage, read> light_cache: array<LightCacheEntry>;
+@group(2) @binding(3) var<storage, read> light_keys: array<LightKey>;
 @group(2) @binding(4) var<uniform> params: RestirParams;
 
 struct RestirParams {
@@ -33,33 +33,9 @@ struct RestirParams {
     sun_up: u32,
 }
 
-struct LightCacheEntry {
+struct LightKey {
     key0: u32,
     key1: u32,
-    frame: u32,
-    light: u32,
-    weight_sum: f32,
-    m: f32,
-    w: f32,
-    radiance_rg: u32,
-    radiance_bn: u32,
-    radiance_stats: u32,
-    indirect_rg: u32,
-    indirect_bn: u32,
-    indirect_stats: u32,
-    acc_r: u32,
-    acc_g: u32,
-    acc_b: u32,
-    acc_n: u32,
-    iacc_r: u32,
-    iacc_g: u32,
-    iacc_b: u32,
-    iacc_n: u32,
-    vis_a: u32,
-    vis_b: u32,
-    // What a pixel on this cell should see: point and bounced light blended
-    // with the parent level by confidence, computed when the entry is
-    // merged so the lighting pass reads one entry. (r, g) and (b, valid).
     display_rg: u32,
     display_bn: u32,
 }
@@ -117,62 +93,17 @@ const NO_ENTRY: u32 = 0xffffffffu;
 fn cache_find(key: vec2<u32>) -> u32 {
     for (var i = 0u; i < PROBES; i++) {
         let idx = (key.y + i) & params.cache_mask;
-        let k0 = light_cache[idx].key0;
+        let k0 = light_keys[idx].key0;
         if k0 == 0u {
             return NO_ENTRY;
         }
-        if k0 == key.x && light_cache[idx].key1 == key.y {
+        if k0 == key.x && light_keys[idx].key1 == key.y {
             return idx;
         }
     }
     return NO_ENTRY;
 }
 
-// The cached light of a face, point and bounced, shaded for a white
-// surface, from the pixel's level blended with the coarser levels: always
-// a little, and more while an entry has few samples. Black where nothing
-// has been sampled yet.
-fn cached_light(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32, found: ptr<function, bool>) -> vec3<f32> {
-    var point_sum = vec3<f32>(0.0);
-    var point_left = 1.0;
-    var indirect_sum = vec3<f32>(0.0);
-    var indirect_left = 1.0;
-    *found = false;
-    for (var k = level; k <= MAX_LEVEL && (point_left > 0.001 || indirect_left > 0.001); k++) {
-        let idx = cache_find(face_key(surface_cell(P, N, k), face, k));
-        if idx == NO_ENTRY {
-            continue;
-        }
-        *found = true;
-        let own = k == level;
-        let rg = unpack2x16float(light_cache[idx].radiance_rg);
-        let bn = unpack2x16float(light_cache[idx].radiance_bn);
-        var share = min(bn.y / CONFIDENCE, 1.0);
-        if own {
-            share = min(share, 1.0 - PARENT_SHARE);
-        }
-        let w = point_left * share;
-        point_sum += w * vec3(rg, bn.x);
-        point_left -= w;
-        let irg = unpack2x16float(light_cache[idx].indirect_rg);
-        let ibn = unpack2x16float(light_cache[idx].indirect_bn);
-        var ishare = min(ibn.y / CONFIDENCE, 1.0);
-        if own {
-            ishare = min(ishare, 1.0 - PARENT_SHARE);
-        }
-        let iw = indirect_left * ishare;
-        indirect_sum += iw * vec3(irg, ibn.x);
-        indirect_left -= iw;
-    }
-    var result = vec3<f32>(0.0);
-    if point_left < 0.999 {
-        result += point_sum / (1.0 - point_left);
-    }
-    if indirect_left < 0.999 {
-        result += indirect_sum / (1.0 - indirect_left);
-    }
-    return result;
-}
 
 const FACE_NORMALS = array<vec3<f32>, 6>(
     vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
@@ -367,20 +298,20 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         view.view_from_world[3].z
     ), vec4(world_position, 1.0));
     let level = cache_level(view_z, pbr_input.is_orthographic);
+    // The cell's display value: one probe. A cell not yet displayed (just
+    // revealed) falls back to the parent levels, then to unshadowed lights.
     var found = false;
     var point_radiance = vec3<f32>(0.0);
-    let direct = cache_find(face_key(surface_cell(world_position, normal, level), face, level));
-    var displayed = false;
-    if direct != NO_ENTRY {
-        let bn = unpack2x16float(light_cache[direct].display_bn);
+    for (var k = level; k <= MAX_LEVEL && !found; k++) {
+        let idx = cache_find(face_key(surface_cell(world_position, normal, k), face, k));
+        if idx == NO_ENTRY {
+            continue;
+        }
+        let bn = unpack2x16float(light_keys[idx].display_bn);
         if bn.y > 0.0 {
-            point_radiance = vec3(unpack2x16float(light_cache[direct].display_rg), bn.x) * g.rgb;
-            displayed = true;
+            point_radiance = vec3(unpack2x16float(light_keys[idx].display_rg), bn.x) * g.rgb;
             found = true;
         }
-    }
-    if !displayed {
-        point_radiance = cached_light(world_position, normal, face, level, &found) * g.rgb;
     }
     if !found {
         // Nothing cached for this face yet (it was just revealed): shade the
