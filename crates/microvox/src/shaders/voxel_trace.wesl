@@ -102,7 +102,7 @@ struct RestirParams {
     voxel_size: f32,
     // Non-zero: shade every light in reach instead of resampling.
     reference: u32,
-    _pad: u32,
+    sun_up: u32,
 }
 
 // One voxel face's lighting state. `key0` is zero while the entry is free.
@@ -739,10 +739,5 @@ fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
             light_cache[state.entry].indirect_stats = round + 1u;
         }
     }
-    if state.parent != NO_ENTRY {
-        cache_add(state.parent, point);
-        if bounced {
-            cache_add_indirect(state.parent, bounce);
-        }
-    }
+    // The parent is fed from the entry's frame mean when it merges.
 }

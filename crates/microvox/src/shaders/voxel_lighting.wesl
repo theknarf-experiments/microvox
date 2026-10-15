@@ -30,7 +30,7 @@ struct RestirParams {
     cache_mask: u32,
     voxel_size: f32,
     reference: u32,
-    _pad: u32,
+    sun_up: u32,
 }
 
 struct LightCacheEntry {
@@ -232,8 +232,11 @@ fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>, emis
         let light_id = clustering::get_clusterable_object_id(i);
         direct += lighting::spot_light(light_id, &lighting_input, true);
     }
-    for (var i = 0u; i < view_bindings::lights.n_directional_lights; i++) {
-        direct += lighting::directional_light(i, &lighting_input, true) * sun_shadow;
+    // Below the horizon the sun contributes nothing; skip its shading.
+    if params.sun_up != 0u {
+        for (var i = 0u; i < view_bindings::lights.n_directional_lights; i++) {
+            direct += lighting::directional_light(i, &lighting_input, true) * sun_shadow;
+        }
     }
 
     var indirect = vec3<f32>(0.0);
@@ -353,7 +356,9 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 
     var sun_shadow = 1.0;
     @if(SUN_SHADOWS) {
-        sun_shadow = upsample(shadow_mask, px, depth, g.a).r;
+        if params.sun_up != 0u {
+            sun_shadow = upsample(shadow_mask, px, depth, g.a).r;
+        }
     }
     let view_z = dot(vec4<f32>(
         view.view_from_world[0].z,

@@ -990,7 +990,7 @@ struct RestirParams {
     cache_mask: u32,
     voxel_size: f32,
     reference: u32,
-    _pad: u32,
+    sun_up: u32,
 }
 
 /// Matches `LightCacheEntry` in the shaders.
@@ -1686,8 +1686,13 @@ fn prepare_voxel_view_inputs(
     lighting: Res<VoxelLighting>,
     light_cache: Res<VoxelLightCache>,
     voxel_world: Res<VoxelWorld>,
+    suns: Query<&ExtractedDirectionalLight>,
     mut texture_cache: ResMut<TextureCache>,
 ) {
+    let sun_up = suns
+        .iter()
+        .next()
+        .is_some_and(|sun| sun.transform.back().y > 0.0);
     for (entity, camera, depth, frame, trace_buffers) in &mut views {
         let Some(size) = camera.physical_target_size else {
             continue;
@@ -1720,7 +1725,7 @@ fn prepare_voxel_view_inputs(
                 cache_mask: light_cache.entries - 1,
                 voxel_size: voxel_world.voxel_size,
                 reference: lighting.reference_point_lights as u32,
-                _pad: 0,
+                sun_up: sun_up as u32,
             }),
             usage: BufferUsages::UNIFORM,
         });

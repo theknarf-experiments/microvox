@@ -144,7 +144,8 @@ struct RestirParams {
     voxel_size: f32,
     // Non-zero: shade every light in reach instead of resampling.
     reference: u32,
-    _pad: u32,
+    // Non-zero while the sun is above the horizon.
+    sun_up: u32,
 }
 
 // One voxel face's lighting state. `key0` is zero while the entry is free.
@@ -517,9 +518,17 @@ fn luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
-// Unshadowed contribution of a light at this pixel, the resampling target.
+// The resampling target: how much a light would contribute here, up to a
+// constant. Resampling is unbiased for any target, so this is a cheap
+// proxy (output, falloff, cosine) rather than the full shading, which runs
+// once for the chosen light.
 fn target_pdf(light: u32, input: ptr<function, lighting::LightingInput>) -> f32 {
-    return luminance(lighting::point_light(light, input, true, true));
+    let l = &view_bindings::clustered_lights.data[light];
+    let to_light = (*l).position_radius.xyz - (*input).P;
+    let d2 = dot(to_light, to_light);
+    let ndotl = max(dot((*input).layers[LAYER_BASE].N, to_light * inverseSqrt(max(d2, 1e-6))), 0.0);
+    let attenuation = lighting::getDistanceAttenuation(d2, (*l).color_inverse_square_range.w);
+    return luminance((*l).color_inverse_square_range.rgb) * attenuation * ndotl;
 }
 
 fn reservoir_update(r: ptr<function, Reservoir>, light: u32, weight: f32, rand: f32) {
@@ -620,7 +629,9 @@ fn average_step(rg: u32, bn: u32, frame_mean: vec3<f32>) -> vec2<u32> {
 // Folds the samples the resolve pass summed into an entry last frame into
 // its averages, once per frame: the first sample to touch the entry this
 // frame takes the sums.
-fn cache_merge(idx: u32) -> bool {
+// The frame's mean also goes into the parent entry's sums, so the parent
+// pools its children once per child per frame rather than per sample.
+fn cache_merge(idx: u32, parent: u32) -> bool {
     if light_cache[idx].frame == params.frame {
         return false;
     }
@@ -637,6 +648,13 @@ fn cache_merge(idx: u32) -> bool {
         light_cache[idx].radiance_bn = packed.y;
         // Frames sampled so far: the index into the cell's sample sequence.
         light_cache[idx].radiance_stats += 1u;
+        if parent != NO_ENTRY {
+            let s = vec3<u32>(min(sum, vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
+            atomicAdd(&light_cache[parent].acc_r, s.r);
+            atomicAdd(&light_cache[parent].acc_g, s.g);
+            atomicAdd(&light_cache[parent].acc_b, s.b);
+            atomicAdd(&light_cache[parent].acc_n, 1u);
+        }
     }
     let m = atomicExchange(&light_cache[idx].iacc_n, 0u);
     if m > 0u {
@@ -648,6 +666,13 @@ fn cache_merge(idx: u32) -> bool {
         let packed = average_step(light_cache[idx].indirect_rg, light_cache[idx].indirect_bn, sum);
         light_cache[idx].indirect_rg = packed.x;
         light_cache[idx].indirect_bn = packed.y;
+        if parent != NO_ENTRY {
+            let s = vec3<u32>(min(sum, vec3<f32>(ACC_MAX_SAMPLE)) * ACC_SCALE);
+            atomicAdd(&light_cache[parent].iacc_r, s.r);
+            atomicAdd(&light_cache[parent].iacc_g, s.g);
+            atomicAdd(&light_cache[parent].iacc_b, s.b);
+            atomicAdd(&light_cache[parent].iacc_n, 1u);
+        }
     }
     return true;
 }
@@ -683,16 +708,8 @@ fn cache_display(idx: u32, parent: u32) {
 
 // The cache entry of a face, claiming a free or stale slot (and emptying
 // it) when it has none, or recycling the oldest probed entry when the
-// cache is full there. Last frame's samples are folded in on the way.
+// cache is full there.
 fn cache_acquire(key: vec2<u32>) -> u32 {
-    let idx = cache_acquire_slot(key);
-    if idx != NO_ENTRY {
-        let _merged = cache_merge(idx);
-    }
-    return idx;
-}
-
-fn cache_acquire_slot(key: vec2<u32>) -> u32 {
     var oldest = NO_ENTRY;
     var oldest_key = 0u;
     var oldest_age = 1u;
@@ -904,9 +921,13 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     if level < MAX_LEVEL {
         parent = cache_acquire(face_key(surface_cell(P, N, level + 1), face, level + 1));
     }
-    if idx != NO_ENTRY && light_cache[idx].frame == params.frame {
-        // Once per frame per entry (the first sample to merge it does this
-        // too, so a just-merged entry shows the frame's new value).
+    // Fold last frame's samples in, once per entry per frame, and refresh
+    // what pixels on the cell see.
+    if parent != NO_ENTRY {
+        let _merged = cache_merge(parent, NO_ENTRY);
+    }
+    if idx != NO_ENTRY {
+        let _merged = cache_merge(idx, parent);
         cache_display(idx, parent);
     }
     var history = Reservoir(NO_LIGHT, 0.0, 0.0, 0.0);
