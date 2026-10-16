@@ -895,6 +895,8 @@ const CONFIDENCE_SAMPLES: f32 = 128.0;
 // the shade on the stand-in, and before its colour is trusted outright.
 const RATIO_SAMPLES: f32 = 32.0;
 const FULL_SAMPLES: f32 = 512.0;
+// Point light ratio and sky visibility of a cell nothing around has sampled.
+const NEUTRAL_GUESS: f32 = 0.5;
 
 // Blends a quantity up the chain by confidence: each level takes what the
 // ones below could not vouch for, the cell itself leaving at least
@@ -999,27 +1001,33 @@ fn cache_display(chain: array<u32, CHAIN>, P: vec3<f32>, face: u32) {
     // fractions of CONFIDENCE_SAMPLES.
     let point_samples = point.a * CONFIDENCE_SAMPLES;
     let ratio = clamp(luminance(point.rgb) / max(luminance(standin), 1e-4), 0.0, 1.0);
-    // Without any samples behind the cell's levels, start from what the
-    // faces around it know rather than from an unshadowed, unoccluded
-    // guess, so the cell does not flash bright and then darken.
+    // While few samples stand behind the cell's levels, start from what
+    // the faces around it know rather than from an unshadowed, unoccluded
+    // guess, so the cell does not flash bright and then darken (with one
+    // or two samples the chain's own ratio barely counts yet).
     var prior = vec3(1.0, 1.0, 0.0);
-    if point.a <= 0.0 || sky.a <= 0.0 {
+    if point_samples < RATIO_SAMPLES || sky.a <= 0.0 {
         prior = neighbour_prior(P, face);
     }
-    let prior_ratio = select(1.0, prior.y, prior.z > 0.0);
+    // With nothing known anywhere around, a neutral guess halves the
+    // correction either way, where unshadowed lamps and a clear sky would
+    // flash bright on every face that turns out shadowed.
+    let prior_ratio = select(NEUTRAL_GUESS, prior.y, prior.z > 0.0);
     let shaded = standin * mix(prior_ratio, ratio, min(point_samples / RATIO_SAMPLES, 1.0));
     let full = min(point_samples / FULL_SAMPLES, 1.0);
     let point_value = mix(shaded, min(point.rgb, standin), full);
     let indirect_value = indirect.rgb * min(indirect.a * CONFIDENCE_SAMPLES / RATIO_SAMPLES, 1.0);
     let value = point_value + indirect_value;
-    var sky_value = 1.0;
+    var sky_value = NEUTRAL_GUESS;
     if sky.a > 0.0 {
         sky_value = sky.x;
     } else if prior.z > 0.0 {
         sky_value = prior.x;
     }
     light_keys[idx].display_rg = pack2x16float(value.rg);
-    light_keys[idx].display_bn = pack_display_bn(value.b, sky_value, full);
+    // The confidence bits carry the samples behind the blend, so a pixel
+    // can pass over a cell that barely has any for a better level above.
+    light_keys[idx].display_bn = pack_display_bn(value.b, sky_value, point.a);
 }
 
 // The cache entry of a face, claiming a free or stale slot (and emptying

@@ -68,6 +68,9 @@ fn display_valid(w: u32) -> bool {
 fn display_sky(w: u32) -> f32 {
     return f32((w >> 24u) & 0xffu) / 255.0;
 }
+// Share of CONFIDENCE_SAMPLES behind a display value above which a pixel
+// takes it rather than looking at coarser levels.
+const TRUSTED_DISPLAY: f32 = 0.25;
 fn display_confidence(w: u32) -> f32 {
     return f32((w >> 17u) & 0x7fu) / 127.0;
 }
@@ -337,18 +340,23 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let level = cache_level(view_z, pbr_input.is_orthographic);
     // The cell's display value: one probe. A cell not yet displayed (just
     // revealed) falls back to the parent levels, then to unshadowed lights.
+    // A cell with only a few samples behind its blend (one the lighting
+    // view's jittered rays happened to land on) gives way to the first
+    // level above it that has more.
     var found = false;
     var point_radiance = vec3<f32>(0.0);
     var sky_visibility = 1.0;
-    for (var k = level; k <= MAX_LEVEL && !found; k++) {
+    var best_confidence = -1.0;
+    for (var k = level; k <= MAX_LEVEL && best_confidence < TRUSTED_DISPLAY; k++) {
         let idx = cache_find(face_key(surface_cell(world_position, normal, k), face, k));
         if idx == NO_ENTRY {
             continue;
         }
         let bn = light_keys[idx].display_bn;
-        if display_valid(bn) {
+        if display_valid(bn) && display_confidence(bn) > best_confidence {
             point_radiance = vec3(unpack2x16float(light_keys[idx].display_rg), display_b(bn)) * g.rgb;
             sky_visibility = display_sky(bn);
+            best_confidence = display_confidence(bn);
             found = true;
         }
     }
@@ -375,8 +383,12 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     }
     if !found {
         // Nothing around has been sampled either: every point light in
-        // reach, unshadowed, until the sampling pass gets to it.
-        point_radiance = unshadowed_point_lights(pbr_input) * g.rgb;
+        // reach, unshadowed and halved, with half the sky, until the
+        // sampling pass gets to it (the sampling pass guesses the same
+        // for a cell nothing around has sampled), so the correction can
+        // go either way rather than always darken.
+        point_radiance = unshadowed_point_lights(pbr_input) * g.rgb * 0.5;
+        sky_visibility = 0.5;
     }
     let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission, sky_visibility);
     return main_pass_post_lighting_processing(pbr_input, lit);

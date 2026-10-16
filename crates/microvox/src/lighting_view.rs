@@ -23,6 +23,7 @@ use bevy::light::EnvironmentMapLight;
 use bevy::light::cluster::{ClusterConfig, ClusterFarZMode, ClusterZConfig, GlobalClusterSettings};
 use bevy::prelude::*;
 use bevy::render::RenderApp;
+use bevy::render::camera::TemporalJitter;
 use bevy::render::extract_component::ExtractComponent;
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bevy::render::view::DebandDither;
@@ -88,6 +89,7 @@ pub(crate) fn sync_lighting_views(
         &mut VoxelLightingView,
         &mut Transform,
         &mut Camera,
+        &mut TemporalJitter,
         Option<&EnvironmentMapLight>,
     )>,
     mut frame: Local<u32>,
@@ -102,7 +104,17 @@ pub(crate) fn sync_lighting_views(
     let direction = turn % LIGHTING_VIEW_DIRECTIONS;
     let yaw = YAW_OFFSETS_DEGREES[direction].to_radians();
     let mut served = Vec::new();
-    for (entity, mut view, mut transform, mut camera, environment) in &mut views {
+    // Each turn shifts the view's pixel grid (R2 sequence), so over a few
+    // turns its rays land on every cell around the player rather than on
+    // the same few under its pixel centres.
+    let jitter = {
+        let n = turn as f32;
+        Vec2::new((n * 0.754_877_7).fract(), (n * 0.569_840_3).fract()) - 0.5
+    };
+    for (entity, mut view, mut transform, mut camera, mut temporal_jitter, environment) in
+        &mut views
+    {
+        temporal_jitter.offset = jitter;
         let Ok((owner, owner_transform, owner_camera, owner_environment)) = owners.get(view.owner)
         else {
             commands.entity(entity).despawn();
@@ -169,6 +181,7 @@ pub(crate) fn sync_lighting_views(
                 },
                 dynamic_resizing: true,
             },
+            TemporalJitter { offset: jitter },
             Msaa::Off,
             Tonemapping::None,
             DebandDither::Disabled,
