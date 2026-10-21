@@ -52,6 +52,9 @@ struct ChunkMeta {
     // (-X,+X), (-Y,+Y), (-Z,+Z); 192 words for level 0, then the same for
     // mip levels 1 and 2 (counted over their coarser voxels).
     brick_faces: array<u32, 576>,
+    // Glass faces (a glass voxel next to an empty one) per brick and
+    // direction at level 0, packed like `brick_faces`, for the glass pass.
+    glass_brick_faces: array<u32, 192>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as
@@ -161,6 +164,17 @@ fn masked_faces(chunk_index: u32, brick: u32, level: u32, mask: u32) -> u32 {
     return faces;
 }
 
+// Total glass faces of a brick in the given directions (level 0 only).
+fn masked_glass_faces(chunk_index: u32, brick: u32, mask: u32) -> u32 {
+    var faces = 0u;
+    for (var pair = 0u; pair < 3u; pair++) {
+        let word = chunks[chunk_index].glass_brick_faces[3u * brick + pair];
+        faces += select(0u, word & 0xffffu, (mask & (1u << (2u * pair))) != 0u);
+        faces += select(0u, word >> 16u, (mask & (1u << (2u * pair + 1u))) != 0u);
+    }
+    return faces;
+}
+
 // True when the box is hidden behind what the depth pyramid already holds.
 // Mirrors Bevy's mesh occlusion test: project the box to a screen-space
 // rectangle, pick the pyramid mip whose texels cover it with a 2x2 quad,
@@ -243,7 +257,12 @@ fn task(
     let mask = visible_directions(brick_min, brick_max);
     let level = brick_level(brick_min, brick_max);
     dir_masks[brick] = mask | (level << 6u);
-    let faces = masked_faces(chunk_index, brick, level, mask);
+    var faces = masked_faces(chunk_index, brick, level, mask);
+    @if(GLASS) {
+        // The glass pass draws panes at full detail only; a brick at a mip
+        // level has its glass folded into the opaque faces drawn there.
+        faces = select(0u, masked_glass_faces(chunk_index, brick, mask), level == 0u);
+    }
     var slices = (faces + FACES_PER_SLICE - 1u) / FACES_PER_SLICE;
     let in_view = slices > 0u && box_visible(brick_min, brick_max);
 
@@ -263,6 +282,12 @@ fn task(
         // The color pass: everything the early and late passes drew, which
         // the late pass has just recorded.
         draw = in_view && was_visible;
+    }
+    @if(GLASS) {
+        // Glass is drawn after the opaque passes, so the depth pyramid
+        // (built from last frame's visible bricks, which are still there)
+        // can hide what is behind opaque walls; nothing is recorded.
+        draw = in_view && !box_occluded(brick_min, brick_max);
     }
     if !draw {
         slices = 0u;

@@ -48,7 +48,9 @@
 //! voxelizer from the glTF's lights),
 //! `--no-glass` chunks a scene's glass voxels (windows, bottles; glass
 //! materials of the glTF the voxelizer wrote as `_glass`) as ordinary
-//! opaque voxels instead of see-through ones (for A/B),
+//! opaque voxels instead of see-through ones, and `--no-glass-pass` keeps
+//! them see-through but skips the pass that draws the panes' tint and
+//! reflection over the lit image (both for A/B),
 //! `--no-atmosphere` drops the sky and its environment lighting,
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
 //! `--no-bloom` drops bloom, `--tonemapping aces|agx|tony|filmic|reinhard|none`
@@ -140,6 +142,8 @@ struct Options {
     record_fps: f32,
     /// Keep glass voxels see-through.
     glass: bool,
+    /// Draw the glass panes over the lit image.
+    glass_pass: bool,
 }
 
 /// What the example shows.
@@ -212,6 +216,7 @@ fn parse_args() -> (bool, Scene, Options) {
         },
         low_dpi: args.iter().any(|a| a == "--low-dpi"),
         glass: !args.iter().any(|a| a == "--no-glass"),
+        glass_pass: !args.iter().any(|a| a == "--no-glass-pass"),
         record_fps: value_of("--record-fps")
             .and_then(|v| v.parse().ok())
             .unwrap_or(10.0),
@@ -364,6 +369,7 @@ fn main() {
         settled_skip: options.settled_skip,
         lod_pixels: options.lod_pixels,
         lighting_view_size: options.lighting_view_size,
+        glass_pass: options.glass_pass,
         ..default()
     })
     .insert_resource(options)

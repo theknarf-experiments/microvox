@@ -28,18 +28,27 @@
 //! brick's bounds against that pyramid, draws the ones that are not hidden,
 //! and records this frame's visibility, which the color pass then draws.
 //! Other cameras draw one frustum-culled depth pass and the color pass.
+//!
+//! Glass is drawn last, after Bevy's main passes have put the sky behind
+//! the lit voxels: a task/mesh pass over the chunks' glass faces, depth
+//! tested against the opaque depth without writing it, that filters what
+//! is behind each pane through its tint and adds a Fresnel reflection of
+//! the environment map and the point lights (dual-source blending, so one
+//! order-independent draw does both).
 
 use std::sync::Arc;
 
 use bevy::asset::{AssetEvent, embedded_asset, load_embedded_asset};
 use bevy::camera::{MainPassResolutionOverride, Viewport};
 use bevy::color::LinearRgba;
-use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, main_opaque_pass_3d};
+use bevy::core_pipeline::core_3d::{
+    CORE_3D_DEPTH_FORMAT, main_opaque_pass_3d, main_transparent_pass_3d,
+};
 use bevy::core_pipeline::mip_generation::experimental::depth::{
     ViewDepthPyramid, early_downsample_depth,
 };
 use bevy::core_pipeline::prepass::node::early_prepass;
-use bevy::core_pipeline::{Core3d, FullscreenShader};
+use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::ecs::message::MessageReader;
 use bevy::material::descriptor::{MeshPipelineDescriptor, MeshState, TaskState};
 use bevy::pbr::{
@@ -55,20 +64,22 @@ use bevy::render::extract_component::ExtractComponentPlugin;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::render_resource::{
-    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
-    BufferDescriptor, BufferInitDescriptor, BufferUsages, CachedComputePipelineId,
-    CachedRenderPipelineId, ColorTargetState, ColorWrites, CompareFunction, ComputePassDescriptor,
-    ComputePipelineDescriptor, DepthBiasState, DepthStencilState, Extent3d, Face, FragmentState,
-    LoadOp, MultisampleState, Operations, PipelineCache, PrimitiveState, RenderPassColorAttachment,
-    RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages, StencilState, StoreOp,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-    TextureView, TextureViewDescriptor,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BlendComponent,
+    BlendFactor, BlendOperation, BlendState, Buffer, BufferDescriptor, BufferInitDescriptor,
+    BufferUsages, CachedComputePipelineId, CachedRenderPipelineId, ColorTargetState, ColorWrites,
+    CompareFunction, ComputePassDescriptor, ComputePipelineDescriptor, DepthBiasState,
+    DepthStencilState, Extent3d, Face, FragmentState, LoadOp, MultisampleState, Operations,
+    PipelineCache, PrimitiveState, RenderPassColorAttachment, RenderPassDescriptor,
+    RenderPipelineDescriptor, ShaderStages, StencilState, StoreOp, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
+    TextureViewDescriptor,
     binding_types::{
         storage_buffer_read_only_sized, storage_buffer_sized, texture_2d, texture_depth_2d,
         uniform_buffer_sized,
     },
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
+use bevy::render::settings::WgpuFeatures;
 use bevy::render::texture::{CachedTexture, TextureCache};
 use bevy::render::view::{ExtractedView, ViewDepthStencilTexture, ViewTarget};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
@@ -184,6 +195,9 @@ pub struct VoxelLighting {
     /// Frames per lighting view frame: the view renders one frame in this
     /// many, so its cost is spread out.
     pub lighting_view_period: u32,
+    /// Draw the glass faces over the lit image (each pane's tint and
+    /// reflection). Off leaves see-through glass as open holes, for A/B.
+    pub glass_pass: bool,
 }
 
 impl Default for VoxelLighting {
@@ -199,6 +213,7 @@ impl Default for VoxelLighting {
             lod_pixels: 2.0,
             lighting_view_size: 128,
             lighting_view_period: 2,
+            glass_pass: true,
         }
     }
 }
@@ -210,6 +225,10 @@ const VOXEL_FLAG_SUN_SHADOWS: u32 = 1;
 /// into. Chunk coordinates are relative to the volume's chunk base.
 struct ChunkedModel {
     chunks: Vec<ChunkData>,
+    /// Linear colour per entry; the fourth component is the emission
+    /// strength for opaque entries and minus the transmittance for glass
+    /// entries (negative, so the opaque passes read no emission from a
+    /// glass value that reached a mip level).
     palette: [[f32; 4]; 256],
 }
 
@@ -296,6 +315,7 @@ impl Plugin for VoxelRenderPlugin {
         embedded_asset!(app, "shaders/voxel_trace.wesl");
         embedded_asset!(app, "shaders/voxel_lighting.wesl");
         embedded_asset!(app, "shaders/voxel_probe.wesl");
+        embedded_asset!(app, "shaders/voxel_glass.wesl");
 
         app.init_resource::<ChunkedModels>()
             .init_resource::<VoxelWorld>()
@@ -361,6 +381,12 @@ impl Plugin for VoxelRenderPlugin {
                         .after(draw_voxel_shadow_mask)
                         .after(draw_voxel_restir)
                         .before(main_opaque_pass_3d),
+                    // Glass goes over the finished opaque image, after the
+                    // sky pass (between Bevy's opaque and transparent
+                    // passes) has filled in what lies behind the panes.
+                    draw_voxel_glass
+                        .after(main_transparent_pass_3d)
+                        .before(Core3dSystems::PostProcess),
                 ),
             );
     }
@@ -409,6 +435,12 @@ fn chunk_volumes(
         for (dst, src) in palette.iter_mut().zip(&model.palette) {
             *dst = *src;
         }
+        if voxel_world.glass {
+            let first = (model.glass_start as usize).saturating_sub(1);
+            for (entry, &t) in palette.iter_mut().zip(&model.transmittance).skip(first) {
+                entry[3] = -t;
+            }
+        }
         chunked
             .0
             .insert(key, Arc::new(ChunkedModel { chunks, palette }));
@@ -450,7 +482,7 @@ fn extract_volumes(
 
 // --- GPU data --------------------------------------------------------------
 
-/// Matches `ChunkMeta` in the shaders (2352 bytes, 16-byte aligned).
+/// Matches `ChunkMeta` in the shaders (3120 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ChunkMetaGpu {
@@ -467,7 +499,11 @@ struct ChunkMetaGpu {
     /// Three words per brick: face counts for directions (0,1), (2,3), (4,5)
     /// packed as 16-bit pairs; level 0 first, then each mip level.
     brick_faces: [u32; 3 * BRICKS_PER_CHUNK * (1 + MIP_LEVELS)],
+    /// Glass faces per brick at level 0, packed like `brick_faces`.
+    glass_brick_faces: [u32; 3 * BRICKS_PER_CHUNK],
 }
+
+const _: () = assert!(size_of::<ChunkMetaGpu>() == 3120);
 
 /// Words of voxel occupancy bits per chunk slot (16 per brick).
 const BITS_WORDS: usize = 16 * BRICKS_PER_CHUNK;
@@ -526,6 +562,9 @@ struct VoxelGpuScene {
     capacity: u32,
     /// Occupied slots; the task shader runs one workgroup per entry.
     chunk_count: u32,
+    /// Whether any resident chunk has glass faces (the glass pass is
+    /// skipped otherwise).
+    has_glass: bool,
     chunks: Option<Buffer>,
     voxels: Option<Buffer>,
     /// Per slot, one bit per voxel for ray traversal.
@@ -690,6 +729,7 @@ fn prepare_voxel_scene(
                 lod_offset: data_offset + PADDED_WORDS as u32,
                 glass_start: chunk.glass_start,
                 brick_faces: pack_brick_faces(chunk),
+                glass_brick_faces: pack_faces(&chunk.glass_brick_faces),
             };
             metas.extend_from_slice(bytemuck::bytes_of(&meta));
             words.extend_from_slice(&chunk.words);
@@ -741,6 +781,9 @@ fn prepare_voxel_scene(
     }
     let mut active: Vec<u32> = active.iter().map(|(_, s)| *s).collect();
     scene.chunk_count = active.len() as u32;
+    scene.has_glass = desired
+        .values()
+        .any(|(_, chunk)| chunk.glass_face_count > 0);
 
     // Keep bindings valid when there is nothing to draw.
     if active.is_empty() {
@@ -779,15 +822,24 @@ fn prepare_voxel_scene(
     );
 }
 
+/// Packs the opaque face counts of every level, level 0 first.
 fn pack_brick_faces(chunk: &ChunkData) -> [u32; 3 * BRICKS_PER_CHUNK * (1 + MIP_LEVELS)] {
     let mut packed = [0u32; 3 * BRICKS_PER_CHUNK * (1 + MIP_LEVELS)];
     let levels = std::iter::once(&chunk.brick_faces).chain(chunk.mip_faces.iter());
     for (level, faces) in levels.enumerate() {
-        for (b, dirs) in faces.iter().enumerate() {
-            for pair in 0..3 {
-                packed[3 * (BRICKS_PER_CHUNK * level + b) + pair] =
-                    dirs[2 * pair] as u32 | ((dirs[2 * pair + 1] as u32) << 16);
-            }
+        packed[3 * BRICKS_PER_CHUNK * level..][..3 * BRICKS_PER_CHUNK]
+            .copy_from_slice(&pack_faces(faces));
+    }
+    packed
+}
+
+/// Packs one level's per-brick face counts as the shaders read them: three
+/// words per brick, each holding a pair of directions as 16-bit counts.
+fn pack_faces(faces: &[[u16; 6]; BRICKS_PER_CHUNK]) -> [u32; 3 * BRICKS_PER_CHUNK] {
+    let mut packed = [0u32; 3 * BRICKS_PER_CHUNK];
+    for (b, dirs) in faces.iter().enumerate() {
+        for pair in 0..3 {
+            packed[3 * b + pair] = dirs[2 * pair] as u32 | ((dirs[2 * pair + 1] as u32) << 16);
         }
     }
     packed
@@ -829,6 +881,8 @@ enum CameraPipeline {
     Lighting(bool),
     /// Fullscreen pass tracing a lighting view's depth and G-buffer.
     Probe,
+    /// Mesh pipeline drawing the glass faces over the lit image.
+    Glass,
 }
 
 #[derive(Resource)]
@@ -853,6 +907,7 @@ struct VoxelPipelines {
     restir: Handle<Shader>,
     lighting: Handle<Shader>,
     probe: Handle<Shader>,
+    glass: Handle<Shader>,
     /// Compute passes over the queued rays: bin scan, scatter into bins,
     /// trace in bin order, resolve samples into the cache.
     scan: CachedComputePipelineId,
@@ -987,6 +1042,8 @@ fn init_voxel_pipelines(
         load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_trace.wesl");
     let probe: Handle<Shader> =
         load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_probe.wesl");
+    let glass: Handle<Shader> =
+        load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_glass.wesl");
     let compute = |label: &'static str, entry_point: &'static str| {
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some(label.into()),
@@ -1014,6 +1071,7 @@ fn init_voxel_pipelines(
         restir,
         lighting,
         probe,
+        glass,
         scan,
         scatter,
         trace,
@@ -1034,6 +1092,29 @@ fn depth_stencil_state() -> DepthStencilState {
     }
 }
 
+/// How a glass fragment lands on the lit image: `reflection + behind *
+/// filter`, with the per-channel filter as the second blend source. Without
+/// dual-source blending the filter collapses to a scalar in the alpha
+/// channel.
+fn glass_blend_state(dual_source_blending: bool) -> BlendState {
+    BlendState {
+        color: BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: if dual_source_blending {
+                BlendFactor::Src1
+            } else {
+                BlendFactor::SrcAlpha
+            },
+            operation: BlendOperation::Add,
+        },
+        alpha: BlendComponent {
+            src_factor: BlendFactor::Zero,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::Add,
+        },
+    }
+}
+
 /// The pipelines a camera view draws voxels with this frame.
 #[derive(Component)]
 struct VoxelViewPipelines {
@@ -1051,6 +1132,9 @@ struct VoxelViewPipelines {
     /// Traced depth and G-buffer, drawn instead of the mesh passes by
     /// lighting views.
     probe: Option<CachedRenderPipelineId>,
+    /// Glass faces over the lit image, for camera views of a world with
+    /// see-through glass.
+    glass: Option<CachedRenderPipelineId>,
 }
 
 /// G-buffer format: palette colour in rgb, `(face + 1) / 255` in alpha.
@@ -1290,7 +1374,12 @@ fn queue_voxel_pipelines(
     mut pipelines: ResMut<VoxelPipelines>,
     pipeline_cache: Res<PipelineCache>,
     lighting: Res<VoxelLighting>,
+    voxel_world: Res<VoxelWorld>,
+    render_device: Res<RenderDevice>,
 ) {
+    let dual_source_blending = render_device
+        .features()
+        .contains(WgpuFeatures::DUAL_SOURCE_BLENDING);
     for (entity, view, occlusion_culling, lighting_view) in &views {
         let Some(&key) = view_key_cache.get(&view.retained_view_entity) else {
             continue;
@@ -1308,6 +1397,7 @@ fn queue_voxel_pipelines(
                 restir,
                 lighting,
                 probe,
+                glass,
                 by_key,
                 ..
             } = &mut *pipelines;
@@ -1444,6 +1534,56 @@ fn queue_voxel_pipelines(
                             ..default()
                         })
                     }
+                    CameraPipeline::Glass => {
+                        shader_defs.push("GLASS".into());
+                        if dual_source_blending {
+                            shader_defs.push("DUAL_SOURCE_BLENDING".into());
+                        }
+                        pipeline_cache.queue_mesh_pipeline(MeshPipelineDescriptor {
+                            label: Some("microvox_glass_pipeline".into()),
+                            layout: vec![
+                                view_layout.main_layout.clone(),
+                                view_layout.binding_array_layout.clone(),
+                                layout.clone(),
+                            ],
+                            immediate_size: 0,
+                            task: Some(TaskState {
+                                shader: task.clone(),
+                                shader_defs: shader_defs.clone(),
+                                entry_point: Some("task".into()),
+                                ..default()
+                            }),
+                            mesh: MeshState {
+                                shader: mesh.clone(),
+                                shader_defs: shader_defs.clone(),
+                                entry_point: Some("mesh".into()),
+                                ..default()
+                            },
+                            primitive: PrimitiveState {
+                                cull_mode: Some(Face::Back),
+                                ..default()
+                            },
+                            // Tested against the opaque depth, never
+                            // written: panes do not hide each other.
+                            depth_stencil: Some(DepthStencilState {
+                                depth_write_enabled: Some(false),
+                                ..depth_stencil_state()
+                            }),
+                            multisample,
+                            fragment: Some(FragmentState {
+                                shader: glass.clone(),
+                                shader_defs,
+                                entry_point: Some("fragment".into()),
+                                targets: vec![Some(ColorTargetState {
+                                    format: key.target_format(),
+                                    blend: Some(glass_blend_state(dual_source_blending)),
+                                    write_mask: ColorWrites::COLOR,
+                                })],
+                                ..default()
+                            }),
+                            zero_initialize_workgroup_memory: false,
+                        })
+                    }
                     CameraPipeline::Lighting(sun_shadows) => {
                         if sun_shadows {
                             shader_defs.push("SUN_SHADOWS".into());
@@ -1491,6 +1631,8 @@ fn queue_voxel_pipelines(
             restir: pipeline_for(CameraPipeline::Restir),
             lighting: pipeline_for(CameraPipeline::Lighting(lighting.sun_shadows)),
             probe: lighting_view.then(|| pipeline_for(CameraPipeline::Probe)),
+            glass: (voxel_world.glass && lighting.glass_pass && !lighting_view)
+                .then(|| pipeline_for(CameraPipeline::Glass)),
         };
         commands.entity(entity).insert(view_pipelines);
     }
@@ -2388,4 +2530,76 @@ fn draw_voxel_lighting(
     }
     pass.draw(0..3, 0..1);
     span.end(&mut pass);
+}
+
+/// Draws the glass faces over the lit image: each pane filters what is
+/// behind it and adds its reflection. Bricks drawn at a mip level (far away)
+/// are left to the opaque passes, which fold glass in as solid there.
+fn draw_voxel_glass(
+    view: ViewQuery<VoxelViewQuery, Without<VoxelLightingView>>,
+    mut render_context: RenderContext,
+    pipeline_cache: Res<PipelineCache>,
+    scene: Res<VoxelGpuScene>,
+) {
+    let (camera, target, depth, mesh_view, voxel_view, pipelines, _, resolution_override) =
+        view.into_inner();
+    if !scene.has_glass {
+        return;
+    }
+    let Some(pipeline) = pipelines
+        .glass
+        .and_then(|id| pipeline_cache.get_render_pipeline(id))
+    else {
+        return;
+    };
+    let diagnostics = render_context.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+        label: Some("microvox_glass_pass"),
+        color_attachments: &[Some(target.get_color_attachment())],
+        depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    let span = diagnostics.pass_span(&mut pass, "microvox_glass_pass");
+    pass.set_render_pipeline(pipeline);
+    pass.set_bind_group(0, &mesh_view.main, &mesh_view.main_offsets);
+    pass.set_bind_group(1, &mesh_view.binding_array, &[]);
+    pass.set_bind_group(2, &voxel_view.0, &[]);
+    if let Some(viewport) =
+        Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
+    {
+        pass.set_camera_viewport(&viewport);
+    }
+    pass.draw_mesh_tasks(scene.chunk_count, 1, 1);
+    span.end(&mut pass);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faces_pack_as_sixteen_bit_direction_pairs() {
+        let mut faces = [[0u16; 6]; BRICKS_PER_CHUNK];
+        faces[0] = [1, 2, 3, 4, 5, 6];
+        faces[63] = [0, 0, 0, 0, 0, 65535];
+        let packed = pack_faces(&faces);
+        assert_eq!(&packed[..3], &[1 | (2 << 16), 3 | (4 << 16), 5 | (6 << 16)]);
+        assert!(packed[3..3 * 63].iter().all(|w| *w == 0));
+        assert_eq!(&packed[3 * 63..], &[0, 0, 65535 << 16]);
+    }
+
+    #[test]
+    fn chunk_meta_matches_the_shader_layout() {
+        // Offsets the WESL `ChunkMeta` copies rely on.
+        assert_eq!(std::mem::offset_of!(ChunkMetaGpu, glass_start), 44);
+        assert_eq!(std::mem::offset_of!(ChunkMetaGpu, brick_faces), 48);
+        assert_eq!(
+            std::mem::offset_of!(ChunkMetaGpu, glass_brick_faces),
+            48 + 576 * 4
+        );
+        assert_eq!(size_of::<ChunkMetaGpu>(), 3120);
+    }
 }

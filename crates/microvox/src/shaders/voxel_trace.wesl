@@ -57,6 +57,9 @@ struct ChunkMeta {
     // (-X,+X), (-Y,+Y), (-Z,+Z); 192 words for level 0, then the same for
     // mip levels 1 and 2 (counted over their coarser voxels).
     brick_faces: array<u32, 576>,
+    // Glass faces (a glass voxel next to an empty one) per brick and
+    // direction at level 0, packed like `brick_faces`, for the glass pass.
+    glass_brick_faces: array<u32, 192>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as

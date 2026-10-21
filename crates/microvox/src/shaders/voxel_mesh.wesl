@@ -52,6 +52,9 @@ struct ChunkMeta {
     // (-X,+X), (-Y,+Y), (-Z,+Z); 192 words for level 0, then the same for
     // mip levels 1 and 2 (counted over their coarser voxels).
     brick_faces: array<u32, 576>,
+    // Glass faces (a glass voxel next to an empty one) per brick and
+    // direction at level 0, packed like `brick_faces`, for the glass pass.
+    glass_brick_faces: array<u32, 192>,
 }
 
 // Cumulative mesh-workgroup (64-face slice) offsets per brick, packed as
@@ -154,6 +157,17 @@ fn is_solid(v: u32, glass_start: u32) -> bool {
     return v != 0u && v < glass_start;
 }
 
+// Whether voxel `v` shows a face toward its neighbour `n`: an opaque voxel
+// toward anything not opaque, or, in the glass pass, a glass voxel toward
+// an empty one. Matches `count_faces` in chunk.rs.
+fn face_visible(v: u32, n: u32, glass_start: u32) -> bool {
+    var visible = is_solid(v, glass_start) && !is_solid(n, glass_start);
+    @if(GLASS) {
+        visible = v >= glass_start && n == 0u;
+    }
+    return visible;
+}
+
 // Fills `brick_cache` cooperatively, one row of `cache_size` voxels per
 // thread pass: four contiguous words cover the row at any byte alignment.
 // `cache_origin` is the coordinate of the cache's corner in the level's
@@ -217,6 +231,18 @@ fn exclusive_scan(t: u32) -> vec2<u32> {
 // protrudes a fraction of a voxel at convex ones.
 const EDGE_PAD: f32 = 1.0 / 256.0;
 
+// Whether quads may merge along x and grow by EDGE_PAD. The glass pass
+// blends, so overlapping quads would tint and reflect twice along every
+// seam; its quads stay one voxel each, which share exact edges with their
+// neighbours and need no overlap to be watertight.
+fn quads_overlap() -> bool {
+    var overlap = true;
+    @if(GLASS) {
+        overlap = false;
+    }
+    return overlap;
+}
+
 // Emission strength quantized for the G-buffer: level 0 is none, otherwise
 // strength 2^(level / 2). Matches the lighting shader and the voxelizer.
 fn emission_level(strength: f32) -> u32 {
@@ -245,7 +271,7 @@ fn emit_face(slot: u32, origin: vec3<f32>, size: f32, voxel_min: vec3<i32>, run:
     } else {
         hi[axis] = lo[axis];
     }
-    var pad = vec3<f32>(EDGE_PAD);
+    var pad = vec3<f32>(select(0.0, EDGE_PAD, quads_overlap()));
     pad[axis] = 0.0;
     let p_lo = origin + (vec3<f32>(lo) - pad) * size;
     let p_hi = origin + (vec3<f32>(hi) + pad) * size;
@@ -341,12 +367,12 @@ fn mesh(
         if (dir_mask & (1u << f)) == 0u || !owns_row {
             continue;
         }
-        let mergeable = f >= 2u;
+        let mergeable = f >= 2u && quads_overlap();
         var run_color = 0u;
         for (var k = 0; k < i32(edge); k++) {
             let p = row + vec3<i32>(k, 0, 0) + vec3<i32>(1);
             let v = cached_voxel(p, cache_size);
-            let visible = is_solid(v, glass_start) && !is_solid(cached_voxel(p + FACE_NORMALS[f], cache_size), glass_start);
+            let visible = face_visible(v, cached_voxel(p + FACE_NORMALS[f], cache_size), glass_start);
             let key = select(0u, v, visible);
             if visible && !(mergeable && key == run_color) {
                 my_count += 1u;
@@ -376,7 +402,7 @@ fn mesh(
         if (dir_mask & (1u << f)) == 0u {
             continue;
         }
-        let mergeable = f >= 2u;
+        let mergeable = f >= 2u && quads_overlap();
         var run_color = 0u;
         var run_start = 0;
         var run_len = 0u;
@@ -388,7 +414,7 @@ fn mesh(
             if k < i32(edge) {
                 let p = row + vec3<i32>(k, 0, 0) + vec3<i32>(1);
                 v = cached_voxel(p, cache_size);
-                visible = is_solid(v, glass_start) && !is_solid(cached_voxel(p + FACE_NORMALS[f], cache_size), glass_start);
+                visible = face_visible(v, cached_voxel(p + FACE_NORMALS[f], cache_size), glass_start);
                 key = select(0u, v, visible);
             }
             let continues = visible && mergeable && key == run_color && run_len > 0u;
@@ -401,7 +427,9 @@ fn mesh(
                 if g >= face_begin && g < face_end {
                     let voxel_min = brick_origin + row + vec3<i32>(run_start, 0, 0);
                     let entry = palette[palette_offset + run_voxel - 1u];
-                    let color = pack4x8unorm(vec4(entry.rgb, 1.0));
+                    // A glass entry's fourth component is minus its
+                    // transmittance; the glass pass carries it in alpha.
+                    let color = pack4x8unorm(vec4(entry.rgb, clamp(-entry.a, 0.0, 1.0)));
                     emit_face(g - face_begin, origin, voxel_size, voxel_min, run_len, f, color, emission_level(entry.a));
                 }
                 g += 1u;
