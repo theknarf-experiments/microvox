@@ -20,16 +20,26 @@ enable wgpu_mesh_shader;
 // the glass voxels the refracted ray crosses) shifts it, so a bottle bends
 // its background and a window shifts it a little at grazing angles.
 //
-// The reflection is one ray per glass pixel through the voxel world, shaded
-// from the light cache the way the GI bounce shades its hits (the hit
-// voxel's colour times the cached light arriving at its face, plus its
-// emission), and the environment map where the ray finds nothing. Lamp
-// highlights are a bare GGX lobe per point light in reach; the brightest
-// one gets a visibility ray so a lamp behind a wall leaves no highlight.
-// Bevy's environment map and point light functions (light probe iteration,
-// two cubemap samples, sphere lights, multiscatter) cost a few milliseconds
-// over a pane-filled frame, so they are not used here. Without
-// GLASS_REFLECTIONS the pane mirrors the sky map alone.
+// Two passes over the glass faces: the reflection pass, `reflect_fragment`,
+// rasterized at half resolution into a texture holding the traced radiance
+// and the lamp the block cannot see, depth-tested among the panes so a
+// pane behind a nearer one drawn before it is not traced; and the colour
+// pass, `fragment`, depth-tested and written against a copy of the opaque
+// depth, so the nearest pane at a pixel is what survives, whatever order
+// the chunks are drawn in (a bottle behind a shopfront pane is seen as
+// part of the lit image, untinted by its own glass). The opaque depth
+// itself is never written by the glass passes.
+//
+// The reflection is one ray through the voxel world per 2x2 block of glass
+// pixels, shaded from the light cache the way the GI bounce shades its hits
+// (the hit voxel's colour times the cached light arriving at its face, plus
+// its emission), and the environment map where the ray finds nothing. Lamp
+// highlights are a bare GGX lobe per point light in reach, per pixel; the
+// brightest one gets a visibility ray (per block) so a lamp behind a wall
+// leaves no highlight. Bevy's environment map and point light functions
+// (light probe iteration, two cubemap samples, sphere lights, multiscatter)
+// cost a few milliseconds over a pane-filled frame, so they are not used
+// here. Without GLASS_REFLECTIONS the pane mirrors the sky map alone.
 
 // Shared bindings. Duplicated verbatim in every microvox shader; keep in sync
 // with `VoxelViewUniform` and `ChunkMetaGpu` in render.rs.
@@ -445,16 +455,24 @@ struct RayQueue {
     sky: array<vec4<f32>, 6>,
 }
 
+// The reflection pass binds 0-4, the colour pass 4-7 (see
+// `glass_reflect_layout` and `glass_inputs_layout` in render.rs).
 @group(3) @binding(0) var<storage, read> light_keys: array<LightKey>;
 @group(3) @binding(1) var<storage, read> light_cache: array<LightCacheEntry>;
 @group(3) @binding(2) var<storage, read> queue: RayQueue;
 @group(3) @binding(3) var<uniform> params: RestirParams;
-// The lit image before this pass (a copy of the colour target: the opaque
-// voxels and the sky, no glass), and the opaque depth, which the panes do
-// not write, so at a glass pixel it holds what lies behind the pane.
-@group(3) @binding(4) var behind_texture: texture_2d<f32>;
-@group(3) @binding(5) var behind_sampler: sampler;
-@group(3) @binding(6) var depth_texture: texture_depth_2d;
+// The opaque depth, which the panes do not write, so at a glass pixel it
+// holds what lies behind the pane.
+@group(3) @binding(4) var depth_texture: texture_depth_2d;
+// The lit image before the glass passes (a copy of the colour target: the
+// opaque voxels and the sky, no glass).
+@group(3) @binding(5) var behind_texture: texture_2d<f32>;
+@group(3) @binding(6) var behind_sampler: sampler;
+// What the reflection pass wrote, one texel per 2x2 pixels: the radiance
+// along the reflected ray in rgb and, in alpha, REFLECT_CLEAR (no block
+// traced here), REFLECT_LIT (every lamp in view) or the clustered id plus
+// one of the brightest lamp the block cannot see.
+@group(3) @binding(7) var reflection_texture: texture_2d<f32>;
 
 const PROBES: u32 = 16u;
 const MIN_LEVEL: i32 = -1;
@@ -577,15 +595,22 @@ fn cached_incoming(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f3
     return incoming + sun + queue.sky[face].rgb * sky_visibility;
 }
 
-// Where a glass pixel's reflection ray goes: at most this many voxels,
-// then the sky map stands in.
-const MAX_REFLECT_T: f32 = 1024.0;
+// Where a glass pixel's reflection ray goes: at most this many voxels
+// (25 m at 0.1 m voxels: the street and the buildings opposite a window,
+// which is what a pane shows), then the sky map stands in. Long rays down
+// a street are what the reflection pass's time goes on.
+const MAX_REFLECT_T: f32 = 256.0;
 // How far above its face a ray starts, in voxels, so it does not find the
 // pane's own voxel or its neighbours' edges first.
 const RAY_OFFSET: f32 = 0.05;
-// Lamp highlights below this (after exposure) are invisible, so their
-// visibility ray is skipped.
-const HIGHLIGHT_MIN: f32 = 0.002;
+// Lamp highlights below this (after exposure) are too faint to show
+// through a wall, so their visibility ray is skipped.
+const HIGHLIGHT_MIN: f32 = 0.005;
+// How far (voxels) the visibility ray toward a lamp goes: a wall hiding a
+// lamp from a pane stands near the pane (the pane's own wall, the room's),
+// and a lamp farther off than this is taken to be in view. The ray costs
+// as much as the reflection ray, so it is kept short.
+const MAX_VISIBILITY_T: f32 = 64.0;
 
 // Light leaving the voxel face the reflection ray stopped in, like the GI
 // bounce shades its hits, with the voxel's emission added; the sky map
@@ -621,6 +646,13 @@ struct FragmentInput {
 struct FragmentOutput {
     @location(0) color: vec4<f32>,
 }
+
+// Alpha of a reflection texel: nothing written (the pass's clear), or a
+// block whose brightest lamp is in view; a lamp it cannot see is its
+// clustered id plus one (f16 holds ids below REFLECT_MAX_LAMP exactly).
+const REFLECT_CLEAR: f32 = 0.0;
+const REFLECT_LIT: f32 = -1.0;
+const REFLECT_MAX_LAMP: u32 = 2047u;
 
 // Glass is smooth but a voxel pane is not a polished sheet: a little
 // roughness keeps lamp highlights from being single bright pixels.
@@ -791,6 +823,88 @@ fn lamp_highlight(light_id: u32, P: vec3<f32>, N: vec3<f32>, V: vec3<f32>, NdotV
     return (*light).color_inverse_square_range.rgb * (D * Vis * F * NdotL * attenuation);
 }
 
+// The glass pixel at full resolution a half-resolution fragment stands for
+// (its block's first pixel).
+fn block_pixel(half_position: vec2<f32>) -> vec2<i32> {
+    let size = vec2<i32>(textureDimensions(depth_texture));
+    return min(vec2<i32>(half_position) * 2, size - vec2<i32>(1));
+}
+
+// Whether a pane rasterized at half resolution at `half_position` (depth
+// `z`) is in front of the opaque voxels at any pixel of its 2x2 block: on
+// a plane the depth at the block's centre lies between its corners', so
+// the pane shows somewhere in the block when its depth reaches the opaque
+// depth of the block's farthest corner.
+fn block_in_front(half_position: vec2<f32>, z: f32) -> bool {
+    let size = vec2<i32>(textureDimensions(depth_texture));
+    let base = vec2<i32>(half_position) * 2;
+    var farthest = 1e30;
+    for (var i = 0; i < 4; i++) {
+        let p = min(base + vec2<i32>(i & 1, i >> 1), size - vec2<i32>(1));
+        farthest = min(farthest, textureLoad(depth_texture, p, 0));
+    }
+    return z >= farthest * (1.0 - 1e-4);
+}
+
+// The reflection pass, at half resolution: the radiance the pane's block
+// mirrors, and which lamp's highlight it must not show.
+@if(GLASS_REFLECTIONS)
+@fragment
+fn reflect_fragment(in: FragmentInput) -> FragmentOutput {
+    if !block_in_front(in.position.xy, in.position.z) {
+        discard;
+    }
+    // The block's first pixel as a full-resolution fragment.
+    let pixel = vec2<f32>(block_pixel(in.position.xy)) + vec2<f32>(0.5);
+    let world_position = position_ndc_to_world(frag_coord_to_ndc(vec4(pixel, in.position.z, 1.0)));
+    let N = FACE_NORMALS[in.face & 7u];
+    let to_camera = view.world_position - world_position;
+    let camera_distance = length(to_camera);
+    let V = to_camera / max(camera_distance, 1e-4);
+    let NdotV = max(dot(N, V), 0.0001);
+    let roughness = lighting::perceptualRoughnessToRoughness(GLASS_ROUGHNESS);
+    // Rays start just off the pane, in voxel units.
+    let ray_origin = world_position / voxel_view.voxel_size + N * RAY_OFFSET;
+    let radiance = reflected_radiance(ray_origin, reflect(-V, N), camera_distance);
+
+    // The brightest lamp highlight at the block, traced for visibility: a
+    // pane reflecting a lamp it cannot see is a small, sharp error, and
+    // one lobe usually dominates a pixel.
+    let view_z = dot(vec4<f32>(
+        view.view_from_world[0].z,
+        view.view_from_world[1].z,
+        view.view_from_world[2].z,
+        view.view_from_world[3].z
+    ), vec4(world_position, 1.0));
+    let is_orthographic = view.clip_from_view[3].w == 1.0;
+    let cluster_index = clustering::view_fragment_cluster_index(pixel, view_z, is_orthographic);
+    var ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
+    var brightest_luminance = 0.0;
+    var brightest_light = 0u;
+    for (var i = ranges.first_point_light_index_offset; i < ranges.first_spot_light_index_offset; i++) {
+        let light_id = clustering::get_clusterable_object_id(i);
+        let highlight = lamp_highlight(light_id, world_position, N, V, NdotV, roughness);
+        let luminance = dot(highlight, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if luminance > brightest_luminance {
+            brightest_luminance = luminance;
+            brightest_light = light_id;
+        }
+    }
+    var hidden = REFLECT_LIT;
+    if brightest_luminance * view.exposure > HIGHLIGHT_MIN && brightest_light < REFLECT_MAX_LAMP {
+        let position_radius = view_bindings::clustered_lights.data[brightest_light].position_radius;
+        let to_light = position_radius.xyz - world_position;
+        let distance = length(to_light);
+        // Stop short of the bulb's own voxels, like the ReSTIR pass.
+        let skip = max(1.0, position_radius.w / voxel_view.voxel_size);
+        let max_t = min(distance / voxel_view.voxel_size - skip, MAX_VISIBILITY_T);
+        if ray_occluded(ray_origin, to_light / distance, max_t) {
+            hidden = f32(brightest_light + 1u);
+        }
+    }
+    return FragmentOutput(vec4(radiance, hidden));
+}
+
 @fragment
 fn fragment(in: FragmentInput) -> FragmentOutput {
     let c = unpack4x8unorm(in.color);
@@ -807,8 +921,6 @@ fn fragment(in: FragmentInput) -> FragmentOutput {
     let NdotV = max(dot(N, V), 0.0001);
     let roughness = lighting::perceptualRoughnessToRoughness(GLASS_ROUGHNESS);
     let fresnel = lighting::F_Schlick(GLASS_F0, 1.0, NdotV);
-    // Rays start just off the pane, in voxel units.
-    let ray_origin = world_position / voxel_view.voxel_size + N * RAY_OFFSET;
 
     let view_z = dot(vec4<f32>(
         view.view_from_world[0].z,
@@ -821,41 +933,31 @@ fn fragment(in: FragmentInput) -> FragmentOutput {
     var ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
 
     var reflection = vec3<f32>(0.0);
+    // The lamp whose highlight the block cannot see, if any.
+    var hidden_light = 0xffffffffu;
     // What the pane mirrors, behind a Schlick Fresnel: the world along the
-    // reflected ray, or the sky alone.
+    // reflected ray as the reflection pass traced it for this pixel's
+    // block (the sky alone where it wrote nothing: a pane edge the
+    // half-resolution raster missed), or the sky alone.
     @if(GLASS_REFLECTIONS) {
-        reflection += reflected_radiance(ray_origin, reflect(-V, N), camera_distance) * fresnel;
+        let texel = textureLoad(reflection_texture, vec2<i32>(in.position.xy) / 2, 0);
+        if texel.a == REFLECT_CLEAR {
+            reflection += sky_radiance(reflect(-V, N)) * (SKY_SHARE * fresnel);
+        } else {
+            reflection += texel.rgb * fresnel;
+            if texel.a > 0.0 {
+                hidden_light = u32(texel.a) - 1u;
+            }
+        }
     }
     @if(!GLASS_REFLECTIONS) {
         reflection += sky_radiance(reflect(-V, N)) * (SKY_SHARE * fresnel);
     }
-    // Highlights of the point lights in reach. The brightest one is traced
-    // for visibility: a pane reflecting a lamp it cannot see is a small,
-    // sharp error, and one lobe usually dominates a pixel.
-    var brightest = vec3<f32>(0.0);
-    var brightest_luminance = 0.0;
-    var brightest_light = 0u;
+    // Highlights of the point lights in reach.
     for (var i = ranges.first_point_light_index_offset; i < ranges.first_spot_light_index_offset; i++) {
         let light_id = clustering::get_clusterable_object_id(i);
-        let highlight = lamp_highlight(light_id, world_position, N, V, NdotV, roughness);
-        reflection += highlight;
-        let luminance = dot(highlight, vec3<f32>(0.2126, 0.7152, 0.0722));
-        if luminance > brightest_luminance {
-            brightest = highlight;
-            brightest_luminance = luminance;
-            brightest_light = light_id;
-        }
-    }
-    @if(GLASS_REFLECTIONS) {
-        if brightest_luminance * view.exposure > HIGHLIGHT_MIN {
-            let position_radius = view_bindings::clustered_lights.data[brightest_light].position_radius;
-            let to_light = position_radius.xyz - world_position;
-            let distance = length(to_light);
-            // Stop short of the bulb's own voxels, like the ReSTIR pass.
-            let skip = max(1.0, position_radius.w / voxel_view.voxel_size);
-            if ray_occluded(ray_origin, to_light / distance, distance / voxel_view.voxel_size - skip) {
-                reflection -= brightest;
-            }
+        if light_id != hidden_light {
+            reflection += lamp_highlight(light_id, world_position, N, V, NdotV, roughness);
         }
     }
     reflection *= view.exposure * mix(GRAZING_SHARE, 1.0, NdotV);
