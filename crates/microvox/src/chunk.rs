@@ -106,8 +106,6 @@ pub struct ChunkData {
     pub glass_brick_faces: [[u16; 6]; BRICKS_PER_CHUNK],
     /// Sum of `glass_brick_faces`.
     pub glass_face_count: u32,
-    /// Bricks holding at least one glass voxel, one bit per brick.
-    pub glass_brick_occupancy: [u32; 2],
 }
 
 /// Index of a padded-space voxel inside the chunk's byte array.
@@ -337,7 +335,6 @@ fn build_chunk(
         return None;
     }
     let (brick_occupancy, voxel_bits) = brick_masks(bytes, opaque);
-    let (glass_brick_occupancy, _) = brick_masks(bytes, glass);
 
     // Mip level 1: `half` covers the wide array at half resolution; its
     // padded 18³ volume is `half` minus one entry of margin. Level 2 halves
@@ -399,7 +396,6 @@ fn build_chunk(
         glass_start,
         glass_brick_faces,
         glass_face_count,
-        glass_brick_occupancy,
     })
 }
 
@@ -544,7 +540,6 @@ mod tests {
         // Only the opaque voxels are in the ray-traversal bits.
         assert_eq!(c.voxel_bits[0][0], 0b101);
         assert_eq!(c.brick_occupancy, [1, 0]);
-        assert_eq!(c.glass_brick_occupancy, [1, 0]);
         // The volume keeps the glass value for the glass pass.
         let i = padded_index(UVec3::new(2, 1, 1));
         assert_eq!((c.words[i / 4] >> (8 * (i % 4))) & 0xff, 9);
@@ -561,13 +556,11 @@ mod tests {
         assert_eq!(chunks[0].face_count, 0);
         assert_eq!(chunks[0].glass_face_count, 6);
         assert_eq!(chunks[0].brick_occupancy, [0, 0]);
-        assert_eq!(chunks[0].glass_brick_occupancy, [1, 0]);
         // Treating glass as opaque restores the old look.
         let opaque = chunk_model_with(&model, IVec3::ZERO, false);
         assert_eq!(opaque[0].face_count, 6);
         assert_eq!(opaque[0].glass_face_count, 0);
         assert_eq!(opaque[0].glass_start, NO_GLASS);
-        assert_eq!(opaque[0].glass_brick_occupancy, [0, 0]);
         assert_eq!(opaque[0].voxel_bits[0][0], 1);
     }
 

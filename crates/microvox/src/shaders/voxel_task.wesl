@@ -266,9 +266,14 @@ fn task(
     var slices = (faces + FACES_PER_SLICE - 1u) / FACES_PER_SLICE;
     let in_view = slices > 0u && box_visible(brick_min, brick_max);
 
-    let word = brick_visibility[2u * chunk_index + (brick >> 5u)];
-    let was_visible = ((word >> (brick & 31u)) & 1u) != 0u;
     var draw = in_view;
+    // Last frame's visibility of this brick; the glass pass neither reads
+    // nor records it.
+    var was_visible = false;
+    @if(!GLASS) {
+        let word = brick_visibility[2u * chunk_index + (brick >> 5u)];
+        was_visible = ((word >> (brick & 31u)) & 1u) != 0u;
+    }
     @if(OCCLUSION_EARLY) {
         // Only what was visible last frame; the late pass handles the rest.
         draw = in_view && was_visible;
