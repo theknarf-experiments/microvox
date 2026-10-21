@@ -32,9 +32,12 @@
 //! Glass is drawn last, after Bevy's main passes have put the sky behind
 //! the lit voxels: a task/mesh pass over the chunks' glass faces, depth
 //! tested against the opaque depth without writing it, that filters what
-//! is behind each pane through its tint and adds a Fresnel reflection of
-//! the environment map and the point lights (dual-source blending, so one
-//! order-independent draw does both).
+//! is behind each pane through its tint and adds a Fresnel reflection
+//! (dual-source blending, so one order-independent draw does both). The
+//! reflection is one ray per glass pixel through the voxel world, shaded
+//! from the light cache like the GI bounce, with the environment map where
+//! the ray finds nothing, plus the point lights' highlights, the brightest
+//! of them shadowed by a visibility ray.
 
 use std::sync::Arc;
 
@@ -198,6 +201,11 @@ pub struct VoxelLighting {
     /// Draw the glass faces over the lit image (each pane's tint and
     /// reflection). Off leaves see-through glass as open holes, for A/B.
     pub glass_pass: bool,
+    /// Mirror the voxel world in the glass: one reflection ray per glass
+    /// pixel, shaded from the light cache, and a visibility ray for the
+    /// brightest lamp highlight. Off mirrors the sky map alone and leaves
+    /// lamp highlights unshadowed, for A/B.
+    pub glass_reflections: bool,
 }
 
 impl Default for VoxelLighting {
@@ -214,6 +222,7 @@ impl Default for VoxelLighting {
             lighting_view_size: 128,
             lighting_view_period: 2,
             glass_pass: true,
+            glass_reflections: true,
         }
     }
 }
@@ -881,8 +890,9 @@ enum CameraPipeline {
     Lighting(bool),
     /// Fullscreen pass tracing a lighting view's depth and G-buffer.
     Probe,
-    /// Mesh pipeline drawing the glass faces over the lit image.
-    Glass,
+    /// Mesh pipeline drawing the glass faces over the lit image; the flag
+    /// traces reflections through the voxel world.
+    Glass(bool),
 }
 
 #[derive(Resource)]
@@ -900,6 +910,10 @@ struct VoxelPipelines {
     /// Parameters, the light cache and the ray buffers, for the trace
     /// compute passes (group 1; the voxel world is group 0).
     trace_layout: BindGroupLayoutDescriptor,
+    /// The light cache keys and entries, the ray queue (for its sky table)
+    /// and the parameters, read by the glass pass to shade what its
+    /// reflection rays hit (group 3).
+    glass_inputs_layout: BindGroupLayoutDescriptor,
     task: Handle<Shader>,
     mesh: Handle<Shader>,
     gbuffer: Handle<Shader>,
@@ -1004,6 +1018,18 @@ fn init_voxel_pipelines(
             ),
         ),
     );
+    let glass_inputs_layout = BindGroupLayoutDescriptor::new(
+        "microvox_glass_inputs_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                storage_buffer_read_only_sized(false, None),
+                storage_buffer_read_only_sized(false, None),
+                storage_buffer_read_only_sized(false, None),
+                uniform_buffer_sized(false, None),
+            ),
+        ),
+    );
     let dummy_pyramid = render_device
         .create_texture(&TextureDescriptor {
             label: Some("microvox_dummy_depth_pyramid"),
@@ -1064,6 +1090,7 @@ fn init_voxel_pipelines(
         lighting_inputs_layout,
         restir_inputs_layout,
         trace_layout,
+        glass_inputs_layout,
         task,
         mesh,
         gbuffer,
@@ -1390,6 +1417,7 @@ fn queue_voxel_pipelines(
                 shadow_inputs_layout,
                 lighting_inputs_layout,
                 restir_inputs_layout,
+                glass_inputs_layout,
                 task,
                 mesh,
                 gbuffer,
@@ -1534,10 +1562,13 @@ fn queue_voxel_pipelines(
                             ..default()
                         })
                     }
-                    CameraPipeline::Glass => {
+                    CameraPipeline::Glass(reflections) => {
                         shader_defs.push("GLASS".into());
                         if dual_source_blending {
                             shader_defs.push("DUAL_SOURCE_BLENDING".into());
+                        }
+                        if reflections {
+                            shader_defs.push("GLASS_REFLECTIONS".into());
                         }
                         pipeline_cache.queue_mesh_pipeline(MeshPipelineDescriptor {
                             label: Some("microvox_glass_pipeline".into()),
@@ -1545,6 +1576,7 @@ fn queue_voxel_pipelines(
                                 view_layout.main_layout.clone(),
                                 view_layout.binding_array_layout.clone(),
                                 layout.clone(),
+                                glass_inputs_layout.clone(),
                             ],
                             immediate_size: 0,
                             task: Some(TaskState {
@@ -1632,7 +1664,7 @@ fn queue_voxel_pipelines(
             lighting: pipeline_for(CameraPipeline::Lighting(lighting.sun_shadows)),
             probe: lighting_view.then(|| pipeline_for(CameraPipeline::Probe)),
             glass: (voxel_world.glass && lighting.glass_pass && !lighting_view)
-                .then(|| pipeline_for(CameraPipeline::Glass)),
+                .then(|| pipeline_for(CameraPipeline::Glass(lighting.glass_reflections))),
         };
         commands.entity(entity).insert(view_pipelines);
     }
@@ -1946,6 +1978,9 @@ struct VoxelViewInputs {
     lighting_inputs: BindGroup,
     restir_inputs: BindGroup,
     trace_inputs: BindGroup,
+    /// The light cache and sky table the glass pass shades its reflections
+    /// from.
+    glass_inputs: BindGroup,
     /// Samples the resolve pass folds in (the view's own and, for a view
     /// that traces for a lighting view, that view's), and the most rays
     /// the shared buffers hold.
@@ -2204,6 +2239,16 @@ fn prepare_voxel_view_inputs(
                 params.as_entire_binding(),
             )),
         );
+        let glass_inputs = render_device.create_bind_group(
+            "microvox_glass_inputs",
+            &pipeline_cache.get_bind_group_layout(&pipelines.glass_inputs_layout),
+            &BindGroupEntries::sequential((
+                light_cache.keys.as_entire_binding(),
+                light_cache.buffer.as_entire_binding(),
+                trace_buffers.queue.as_entire_binding(),
+                params.as_entire_binding(),
+            )),
+        );
         let mut entity_commands = commands.entity(entity);
         entity_commands.insert(VoxelViewInputs {
             gbuffer,
@@ -2213,6 +2258,7 @@ fn prepare_voxel_view_inputs(
             lighting_inputs,
             restir_inputs,
             trace_inputs,
+            glass_inputs,
             sample_count: resolve_count,
             max_rays,
             queue_only: is_lighting_view,
@@ -2541,7 +2587,7 @@ fn draw_voxel_glass(
     pipeline_cache: Res<PipelineCache>,
     scene: Res<VoxelGpuScene>,
 ) {
-    let (camera, target, depth, mesh_view, voxel_view, pipelines, _, resolution_override) =
+    let (camera, target, depth, mesh_view, voxel_view, pipelines, inputs, resolution_override) =
         view.into_inner();
     if !scene.has_glass {
         return;
@@ -2567,6 +2613,7 @@ fn draw_voxel_glass(
     pass.set_bind_group(0, &mesh_view.main, &mesh_view.main_offsets);
     pass.set_bind_group(1, &mesh_view.binding_array, &[]);
     pass.set_bind_group(2, &voxel_view.0, &[]);
+    pass.set_bind_group(3, &inputs.glass_inputs, &[]);
     if let Some(viewport) =
         Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
     {
