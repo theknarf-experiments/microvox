@@ -15,6 +15,14 @@
 //! square-root-of-two scale so one palette entry can serve a range of
 //! strengths. Emission below 1 is dropped.
 //!
+//! Glass materials (the `KHR_materials_transmission` extension, or a
+//! material name containing "glass") become glass palette entries
+//! (MagicaVoxel `_glass` materials): the voxel keeps the base colour as its
+//! tint and carries a transmittance, the extension's transmission factor or
+//! a guess from the name (`--glass-transmittance` for clear glass, less for
+//! frosted, frozen or dirty glass). The renderer draws such voxels
+//! see-through and lets light pass them.
+//!
 //! Point lights from the `KHR_lights_punctual` extension are written to a
 //! `<output>.lights.json` file next to the `.vox`, positioned in voxels of
 //! the written grid, since the `.vox` format has no lights.
@@ -65,6 +73,13 @@ struct Args {
     /// Multiplier on the glTF emissive values before they are quantized.
     #[arg(long, default_value_t = 1.0)]
     emissive_scale: f32,
+    /// Transmittance of glass materials that give none (the
+    /// `KHR_materials_transmission` factor is used when present).
+    #[arg(long, default_value_t = 0.85)]
+    glass_transmittance: f32,
+    /// Treat every material as opaque (no glass entries).
+    #[arg(long)]
+    no_glass: bool,
 }
 
 /// A point light from the glTF's `KHR_lights_punctual` extension.
@@ -93,6 +108,9 @@ struct Material {
     /// Linear emissive factor, already multiplied by `--emissive-scale`.
     emissive: [f32; 3],
     emissive_texture: Option<Arc<Texture>>,
+    /// Fraction of light the material lets through, for glass; `None` for
+    /// opaque materials.
+    transmittance: Option<f32>,
 }
 
 /// Emission strengths are stored as `level`, with strength 2^(level / 2);
@@ -109,6 +127,18 @@ fn emission_level(strength: f32) -> u32 {
 
 pub fn emission_strength(level: u32) -> f32 {
     2f32.powf(level as f32 / 2.0)
+}
+
+/// Glass is packed in the alpha byte as `GLASS_ALPHA_MAX * transmittance`
+/// (1..=100), below every emissive level (`255 - 31`), so one byte tells
+/// plain, emissive and glass samples apart.
+pub const GLASS_ALPHA_MAX: u8 = 100;
+
+/// Transmittance of a packed glass colour, or `None` for other samples.
+pub fn glass_transmittance(alpha: u8) -> Option<f32> {
+    (1..=GLASS_ALPHA_MAX)
+        .contains(&alpha)
+        .then(|| alpha as f32 / GLASS_ALPHA_MAX as f32)
 }
 
 /// Sparse voxel grid: 16³ blocks of packed RGBA (0 = empty).
@@ -236,7 +266,7 @@ fn main() -> Result<()> {
     let cache = TextureCache::new(base_dir, &texture_uris, args.max_texture_size);
     let materials: Vec<Material> = document
         .materials()
-        .map(|m| material_info(&m, &cache, args.emissive_scale))
+        .map(|m| material_info(&m, &cache, &args))
         .collect::<Result<_>>()?;
     let default_material = Material {
         factor: [1.0; 4],
@@ -244,8 +274,17 @@ fn main() -> Result<()> {
         tex_coord: 0,
         emissive: [0.0; 3],
         emissive_texture: None,
+        transmittance: None,
     };
-    println!("loaded {} textures in {:.1?}", cache.len(), start.elapsed());
+    let glass_materials = materials
+        .iter()
+        .filter(|m| m.transmittance.is_some())
+        .count();
+    println!(
+        "loaded {} textures in {:.1?}; {glass_materials} glass materials",
+        cache.len(),
+        start.elapsed()
+    );
 
     // Voxelize every primitive in parallel, then merge.
     let origin = min;
@@ -296,10 +335,15 @@ fn main() -> Result<()> {
             a
         });
     let voxel_count = grid.voxels().count();
+    let glass_count = grid
+        .voxels()
+        .filter(|(_, c)| glass_transmittance(c.to_le_bytes()[3]).is_some())
+        .count();
     println!(
-        "voxelized {} primitives into {} voxels ({} blocks) in {:.1?}",
+        "voxelized {} primitives into {} voxels ({} glass, {} blocks) in {:.1?}",
         instances.len(),
         voxel_count,
+        glass_count,
         grid.0.len(),
         start.elapsed()
     );
@@ -310,10 +354,11 @@ fn main() -> Result<()> {
     let stats = vox_writer::write(&grid, &args.output)
         .with_context(|| format!("writing {}", args.output.display()))?;
     println!(
-        "wrote {}: {} models, {} palette colors, {:.1?} total",
+        "wrote {}: {} models, {} palette colors ({} glass), {:.1?} total",
         args.output.display(),
         stats.models,
         stats.colors,
+        stats.glass_colors,
         start.elapsed()
     );
 
@@ -393,11 +438,7 @@ fn collect_lights(
     }
 }
 
-fn material_info(
-    material: &gltf::Material,
-    cache: &TextureCache,
-    emissive_scale: f32,
-) -> Result<Material> {
+fn material_info(material: &gltf::Material, cache: &TextureCache, args: &Args) -> Result<Material> {
     // Prefer the metallic-roughness base color; fall back to the
     // specular-glossiness diffuse color (used by the Bistro conversion).
     let (factor, info) = match material.pbr_specular_glossiness() {
@@ -418,10 +459,15 @@ fn material_info(
         Some(info) => (cache.get(info.texture().index())?, info.tex_coord()),
         None => (None, 0),
     };
-    let emissive = material.emissive_factor().map(|c| c * emissive_scale);
+    let emissive = material.emissive_factor().map(|c| c * args.emissive_scale);
     let emissive_texture = match material.emissive_texture() {
         Some(info) => cache.get(info.texture().index())?,
         None => None,
+    };
+    let transmittance = if args.no_glass {
+        None
+    } else {
+        glass_of(material, args.glass_transmittance)
     };
     Ok(Material {
         factor,
@@ -429,7 +475,29 @@ fn material_info(
         tex_coord,
         emissive,
         emissive_texture,
+        transmittance,
     })
+}
+
+/// The transmittance of a glass material: the `KHR_materials_transmission`
+/// factor when the material has one, otherwise a guess from the name for
+/// materials called glass (frosted, frozen and dirty glass let less
+/// through). `None` for everything else.
+fn glass_of(material: &gltf::Material, clear: f32) -> Option<f32> {
+    if let Some(t) = material.transmission() {
+        let factor = t.transmission_factor();
+        if factor > 0.0 {
+            return Some(factor.min(1.0));
+        }
+    }
+    let name = material.name().unwrap_or_default().to_ascii_lowercase();
+    if !name.contains("glass") {
+        return None;
+    }
+    let dim = ["frosted", "frozen", "dirty", "foam"]
+        .iter()
+        .any(|word| name.contains(word));
+    Some(if dim { clear * 0.5 } else { clear })
 }
 
 /// Samples the triangle at half-voxel spacing and marks the covered voxels.
@@ -461,8 +529,9 @@ fn voxelize_triangle(
 }
 
 /// The sRGB color of a material at `uv`, packed as `0xAABBGGRR` with the
-/// alpha byte holding `255 - emission level`, or `None` when the sample is
-/// cut out by alpha. Emissive samples take the emission's colour.
+/// alpha byte holding `255 - emission level` (see [`GLASS_ALPHA_MAX`] for
+/// glass), or `None` when the sample is cut out by alpha. Emissive samples
+/// take the emission's colour; glass keeps its base colour as the tint.
 fn sample_color(material: &Material, uv: Vec2, alpha_cutoff: f32) -> Option<u32> {
     // Emission first: its colour replaces the base colour where it is lit.
     let mut emission = material.emissive;
@@ -521,7 +590,11 @@ fn sample_color(material: &Material, uv: Vec2, alpha_cutoff: f32) -> Option<u32>
         }
     };
     let _ = a;
-    Some(u32::from_le_bytes([r, g, b, 255]))
+    let alpha = match material.transmittance {
+        Some(t) => ((t * GLASS_ALPHA_MAX as f32).round() as u8).clamp(1, GLASS_ALPHA_MAX),
+        None => 255,
+    };
+    Some(u32::from_le_bytes([r, g, b, alpha]))
 }
 
 fn apply_factor(srgb: u8, factor: f32) -> u8 {

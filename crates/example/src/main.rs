@@ -46,6 +46,9 @@
 //! 15, `--night` is midnight), `--no-scene-lights` leaves out the point
 //! lights a scene came with (`scenes/bistro.lights.json`, written by the
 //! voxelizer from the glTF's lights),
+//! `--no-glass` chunks a scene's glass voxels (windows, bottles; glass
+//! materials of the glTF the voxelizer wrote as `_glass`) as ordinary
+//! opaque voxels instead of see-through ones (for A/B),
 //! `--no-atmosphere` drops the sky and its environment lighting,
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
 //! `--no-bloom` drops bloom, `--tonemapping aces|agx|tony|filmic|reinhard|none`
@@ -135,6 +138,8 @@ struct Options {
     low_dpi: bool,
     /// Frames per second a recording captures.
     record_fps: f32,
+    /// Keep glass voxels see-through.
+    glass: bool,
 }
 
 /// What the example shows.
@@ -206,6 +211,7 @@ fn parse_args() -> (bool, Scene, Options) {
                 .unwrap_or(128)
         },
         low_dpi: args.iter().any(|a| a == "--low-dpi"),
+        glass: !args.iter().any(|a| a == "--no-glass"),
         record_fps: value_of("--record-fps")
             .and_then(|v| v.parse().ok())
             .unwrap_or(10.0),
@@ -347,6 +353,7 @@ fn main() {
     .insert_resource(scene)
     .insert_resource(VoxelWorld {
         voxel_size: options.voxel_size,
+        glass: options.glass,
     })
     .insert_resource(VoxelLighting {
         sun_shadows: options.shadows,

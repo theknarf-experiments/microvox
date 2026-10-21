@@ -78,7 +78,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::chunk::{
     BRICKS_PER_CHUNK, CHUNK_SIZE, ChunkData, FACES_PER_MESH_WORKGROUP, MIP_LEVELS, PADDED_WORDS,
-    SLOT_WORDS, chunk_model_at,
+    SLOT_WORDS, chunk_model_with,
 };
 use crate::lighting_view::{VoxelLightingView, raise_cluster_capacity, sync_lighting_views};
 use crate::vox::VoxModel;
@@ -110,12 +110,19 @@ impl VoxelVolume {
 pub struct VoxelWorld {
     /// Edge length of one voxel in world units.
     pub voxel_size: f32,
+    /// Keep the models' glass entries see-through (opaque faces behind a
+    /// pane are drawn and light passes it); off, glass is chunked as
+    /// ordinary opaque voxels.
+    pub glass: bool,
 }
 
 impl Default for VoxelWorld {
-    /// 0.1 m voxels, the "microvoxel" scale.
+    /// 0.1 m voxels, the "microvoxel" scale, with glass see-through.
     fn default() -> Self {
-        Self { voxel_size: 0.1 }
+        Self {
+            voxel_size: 0.1,
+            glass: true,
+        }
     }
 }
 
@@ -233,8 +240,10 @@ pub struct VolumeStats {
     pub ready_volumes: usize,
     /// Chunks across all ready volumes.
     pub chunks: usize,
-    /// Visible faces across all ready volumes.
+    /// Visible opaque faces across all ready volumes.
     pub faces: u64,
+    /// Glass faces across all ready volumes (drawn by the glass pass).
+    pub glass_faces: u64,
 }
 
 impl VolumeStats {
@@ -263,6 +272,11 @@ impl VolumeStats {
                     .chunks
                     .iter()
                     .map(|c| c.face_count as u64)
+                    .sum::<u64>();
+                stats.glass_faces += model
+                    .chunks
+                    .iter()
+                    .map(|c| c.glass_face_count as u64)
                     .sum::<u64>();
             }
         }
@@ -377,8 +391,12 @@ fn chunk_volumes(
         let Some(model) = models.get(key.0) else {
             continue;
         };
-        let chunks = chunk_model_at(model, key.1);
-        let max_faces = chunks.iter().map(|c| c.face_count).max().unwrap_or(0);
+        let chunks = chunk_model_with(model, key.1, voxel_world.glass);
+        let max_faces = chunks
+            .iter()
+            .map(|c| c.face_count.max(c.glass_face_count))
+            .max()
+            .unwrap_or(0);
         let limit = 1024 * FACES_PER_MESH_WORKGROUP;
         if max_faces > limit {
             warn!(
@@ -444,7 +462,8 @@ struct ChunkMetaGpu {
     /// Offset of the level-1 mip volume into `voxels`, in words; level 2
     /// follows it.
     lod_offset: u32,
-    _pad: u32,
+    /// First palette value that is glass (`NO_GLASS` when none).
+    glass_start: u32,
     /// Three words per brick: face counts for directions (0,1), (2,3), (4,5)
     /// packed as 16-bit pairs; level 0 first, then each mip level.
     brick_faces: [u32; 3 * BRICKS_PER_CHUNK * (1 + MIP_LEVELS)],
@@ -669,7 +688,7 @@ fn prepare_voxel_scene(
                 palette_offset: slot_key.palette_offset,
                 brick_occupancy: chunk.brick_occupancy,
                 lod_offset: data_offset + PADDED_WORDS as u32,
-                _pad: 0,
+                glass_start: chunk.glass_start,
                 brick_faces: pack_brick_faces(chunk),
             };
             metas.extend_from_slice(bytemuck::bytes_of(&meta));

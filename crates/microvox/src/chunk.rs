@@ -16,10 +16,18 @@
 //! of its solid children. Both levels keep a one-voxel padding ring and
 //! per-brick face counts of their own, so the task and mesh shaders treat a
 //! level exactly like level 0 at a different scale.
+//!
+//! Glass voxels (palette values from the model's `glass_start` up) stay in
+//! the level-0 volume but count as empty for the opaque set: the opaque
+//! face counts, the brick occupancy and the per-voxel bits leave them out,
+//! so opaque faces behind a pane are generated and rays pass through it.
+//! Each chunk also carries the glass faces (a glass voxel next to an empty
+//! one) and glass brick occupancy for a separate glass pass. The mip levels
+//! fold glass in as solid, so distant panes stay closed.
 
 use bevy::prelude::*;
 
-use crate::vox::VoxModel;
+use crate::vox::{NO_GLASS, VoxModel};
 
 /// Voxels per chunk edge.
 pub const CHUNK_SIZE: u32 = 32;
@@ -90,6 +98,16 @@ pub struct ChunkData {
     /// Per brick, one bit per voxel (bit `x + 8 * (y + 8 * z)`, sixteen
     /// words), for ray traversal.
     pub voxel_bits: [[u32; 16]; BRICKS_PER_CHUNK],
+    /// First palette value that is glass in this chunk's volume
+    /// (`NO_GLASS` when none is).
+    pub glass_start: u32,
+    /// Glass faces (a glass voxel next to an empty one) per brick and
+    /// direction, at level 0 only.
+    pub glass_brick_faces: [[u16; 6]; BRICKS_PER_CHUNK],
+    /// Sum of `glass_brick_faces`.
+    pub glass_face_count: u32,
+    /// Bricks holding at least one glass voxel, one bit per brick.
+    pub glass_brick_occupancy: [u32; 2],
 }
 
 /// Index of a padded-space voxel inside the chunk's byte array.
@@ -109,7 +127,14 @@ pub fn chunk_model(model: &VoxModel) -> Vec<ChunkData> {
 /// Only world chunks overlapping the model's occupied 32³ blocks are visited;
 /// a model that is not chunk-aligned straddles up to eight chunks per block.
 pub fn chunk_model_at(model: &VoxModel, offset: IVec3) -> Vec<ChunkData> {
+    chunk_model_with(model, offset, true)
+}
+
+/// [`chunk_model_at`] with the choice of keeping the model's glass entries
+/// see-through (`glass`) or treating them as opaque voxels.
+pub fn chunk_model_with(model: &VoxModel, offset: IVec3, glass: bool) -> Vec<ChunkData> {
     const _: () = assert!(CHUNK_SIZE == crate::vox::BLOCK_SIZE);
+    let glass_start = if glass { model.glass_start } else { NO_GLASS };
     let size = IVec3::splat(CHUNK_SIZE as i32);
     let mut coords: Vec<IVec3> = Vec::new();
     for block in model.block_coords() {
@@ -128,7 +153,13 @@ pub fn chunk_model_at(model: &VoxModel, offset: IVec3) -> Vec<ChunkData> {
     let mut chunks = Vec::new();
     let mut scratch = Scratch::new();
     for coord in coords {
-        if let Some(chunk) = build_chunk(model, coord, coord * size - offset, &mut scratch) {
+        if let Some(chunk) = build_chunk(
+            model,
+            coord,
+            coord * size - offset,
+            glass_start,
+            &mut scratch,
+        ) {
             chunks.push(chunk);
         }
     }
@@ -191,8 +222,15 @@ fn mip_value(src: &[u8], size: u32, base: UVec3) -> u8 {
 
 /// Counts visible faces per brick and direction in a padded volume whose
 /// interior is `size`³ voxels and whose bricks are `size / 4` voxels wide.
-/// Returns the counts and their sum.
-fn count_faces(bytes: &[u8], size: u32) -> ([[u16; 6]; BRICKS_PER_CHUNK], u32) {
+/// A voxel `v` is part of the set when `solid(v)`, and emits a face toward
+/// every neighbour for which `open(n)` holds. Returns the counts and their
+/// sum.
+fn count_faces(
+    bytes: &[u8],
+    size: u32,
+    solid: impl Fn(u8) -> bool,
+    open: impl Fn(u8) -> bool,
+) -> ([[u16; 6]; BRICKS_PER_CHUNK], u32) {
     let padded = size + 2;
     let index = |p: IVec3| (p.x + padded as i32 * (p.y + padded as i32 * p.z)) as usize;
     let brick_size = size / BRICKS_PER_AXIS;
@@ -202,14 +240,14 @@ fn count_faces(bytes: &[u8], size: u32) -> ([[u16; 6]; BRICKS_PER_CHUNK], u32) {
         for y in 0..size {
             for x in 0..size {
                 let p = IVec3::new(x as i32, y as i32, z as i32) + IVec3::ONE;
-                if bytes[index(p)] == 0 {
+                if !solid(bytes[index(p)]) {
                     continue;
                 }
                 let b = UVec3::new(x, y, z) / brick_size;
                 let brick = &mut brick_faces
                     [(b.x + BRICKS_PER_AXIS * (b.y + BRICKS_PER_AXIS * b.z)) as usize];
                 for (dir, n) in FACE_DIRECTIONS.iter().enumerate() {
-                    if bytes[index(p + *n)] == 0 {
+                    if open(bytes[index(p + *n)]) {
                         brick[dir] += 1;
                         face_count += 1;
                     }
@@ -218,6 +256,33 @@ fn count_faces(bytes: &[u8], size: u32) -> ([[u16; 6]; BRICKS_PER_CHUNK], u32) {
         }
     }
     (brick_faces, face_count)
+}
+
+/// Brick occupancy and per-voxel bits of the level-0 voxels for which
+/// `solid` holds.
+fn brick_masks(
+    bytes: &[u8],
+    solid: impl Fn(u8) -> bool,
+) -> ([u32; 2], [[u32; 16]; BRICKS_PER_CHUNK]) {
+    let mut brick_occupancy = [0u32; 2];
+    let mut voxel_bits = [[0u32; 16]; BRICKS_PER_CHUNK];
+    for z in 0..CHUNK_SIZE {
+        for y in 0..CHUNK_SIZE {
+            for x in 0..CHUNK_SIZE {
+                let p = UVec3::new(x, y, z) + UVec3::ONE;
+                if !solid(bytes[padded_index(p)]) {
+                    continue;
+                }
+                let b = UVec3::new(x, y, z) / BRICK_SIZE;
+                let brick_index = (b.x + BRICKS_PER_AXIS * (b.y + BRICKS_PER_AXIS * b.z)) as usize;
+                brick_occupancy[brick_index / 32] |= 1 << (brick_index % 32);
+                let l = UVec3::new(x, y, z) % BRICK_SIZE;
+                let bit = (l.x + BRICK_SIZE * (l.y + BRICK_SIZE * l.z)) as usize;
+                voxel_bits[brick_index][bit / 32] |= 1 << (bit % 32);
+            }
+        }
+    }
+    (brick_occupancy, voxel_bits)
 }
 
 /// Packs bytes four to a word, little-endian.
@@ -235,6 +300,7 @@ fn build_chunk(
     model: &VoxModel,
     coord: IVec3,
     local_origin: IVec3,
+    glass_start: u32,
     scratch: &mut Scratch,
 ) -> Option<ChunkData> {
     // Fetch the chunk and its margin from the model once; everything else
@@ -260,30 +326,18 @@ fn build_chunk(
         }
     }
 
-    // Count visible faces per brick with the same rule the mesh shader uses:
-    // a non-empty interior voxel emits a face toward every empty neighbor.
-    let (brick_faces, face_count) = count_faces(bytes, CHUNK_SIZE);
-    if face_count == 0 {
+    // Count visible faces per brick with the same rules the mesh shaders
+    // use: an opaque interior voxel emits a face toward every neighbour that
+    // is not opaque (empty or glass), a glass voxel toward every empty one.
+    let opaque = |v: u8| v != 0 && (v as u32) < glass_start;
+    let glass = |v: u8| v as u32 >= glass_start;
+    let (brick_faces, face_count) = count_faces(bytes, CHUNK_SIZE, opaque, |v| !opaque(v));
+    let (glass_brick_faces, glass_face_count) = count_faces(bytes, CHUNK_SIZE, glass, |v| v == 0);
+    if face_count == 0 && glass_face_count == 0 {
         return None;
     }
-    let mut brick_occupancy = [0u32; 2];
-    let mut voxel_bits = [[0u32; 16]; BRICKS_PER_CHUNK];
-    for z in 0..CHUNK_SIZE {
-        for y in 0..CHUNK_SIZE {
-            for x in 0..CHUNK_SIZE {
-                let p = UVec3::new(x, y, z) + UVec3::ONE;
-                if bytes[padded_index(p)] == 0 {
-                    continue;
-                }
-                let b = UVec3::new(x, y, z) / BRICK_SIZE;
-                let brick_index = (b.x + BRICKS_PER_AXIS * (b.y + BRICKS_PER_AXIS * b.z)) as usize;
-                brick_occupancy[brick_index / 32] |= 1 << (brick_index % 32);
-                let l = UVec3::new(x, y, z) % BRICK_SIZE;
-                let bit = (l.x + BRICK_SIZE * (l.y + BRICK_SIZE * l.z)) as usize;
-                voxel_bits[brick_index][bit / 32] |= 1 << (bit % 32);
-            }
-        }
-    }
+    let (brick_occupancy, voxel_bits) = brick_masks(bytes, opaque);
+    let (glass_brick_occupancy, _) = brick_masks(bytes, glass);
 
     // Mip level 1: `half` covers the wide array at half resolution; its
     // padded 18³ volume is `half` minus one entry of margin. Level 2 halves
@@ -319,8 +373,10 @@ fn build_chunk(
             }
         }
     }
-    let (faces1, _) = count_faces(&mip1, CHUNK_SIZE >> 1);
-    let (faces2, _) = count_faces(&mip2, CHUNK_SIZE >> 2);
+    // The mips fold glass in as solid.
+    let any = |v: u8| v != 0;
+    let (faces1, _) = count_faces(&mip1, CHUNK_SIZE >> 1, any, |v| v == 0);
+    let (faces2, _) = count_faces(&mip2, CHUNK_SIZE >> 2, any, |v| v == 0);
 
     let mut words = Vec::with_capacity(PADDED_WORDS);
     pack_words(bytes, &mut words);
@@ -340,6 +396,10 @@ fn build_chunk(
         face_count,
         brick_occupancy,
         voxel_bits,
+        glass_start,
+        glass_brick_faces,
+        glass_face_count,
+        glass_brick_occupancy,
     })
 }
 
@@ -461,6 +521,54 @@ mod tests {
             (chunks[0].mip_words[(i / 4) as usize] >> (8 * (i % 4))) & 0xff,
             5
         );
+    }
+
+    #[test]
+    fn glass_leaves_the_opaque_set() {
+        // A 3-wide bar: opaque, glass, opaque along x. The glass voxel is
+        // empty to the opaque set (so the two opaque voxels show their inner
+        // faces, 12 opaque faces in all) and emits glass faces only toward
+        // empty neighbours (its four sides).
+        let size = UVec3::new(3, 1, 1);
+        let voxels = [1u8, 9, 2];
+        let model = VoxModel::from_dense_with_glass(size, &voxels, vec![[1.0; 4]; 256], 9);
+        assert_eq!(model.glass_count(), 1);
+        let chunks = chunk_model(&model);
+        assert_eq!(chunks.len(), 1);
+        let c = &chunks[0];
+        assert_eq!(c.face_count, 12);
+        assert_eq!(c.brick_faces[0], [2; 6]);
+        assert_eq!(c.glass_face_count, 4);
+        assert_eq!(c.glass_brick_faces[0], [0, 0, 1, 1, 1, 1]);
+        assert_eq!(c.glass_start, 9);
+        // Only the opaque voxels are in the ray-traversal bits.
+        assert_eq!(c.voxel_bits[0][0], 0b101);
+        assert_eq!(c.brick_occupancy, [1, 0]);
+        assert_eq!(c.glass_brick_occupancy, [1, 0]);
+        // The volume keeps the glass value for the glass pass.
+        let i = padded_index(UVec3::new(2, 1, 1));
+        assert_eq!((c.words[i / 4] >> (8 * (i % 4))) & 0xff, 9);
+        // Level 1 folds all three into one solid mip voxel (2 wide at x,
+        // the third voxel spills into a second), so the far look is closed.
+        assert_eq!(c.mip_faces[0][0], [1, 1, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn glass_only_chunks_are_kept() {
+        let model = VoxModel::from_dense_with_glass(UVec3::ONE, &[200], vec![[1.0; 4]; 256], 100);
+        let chunks = chunk_model(&model);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].face_count, 0);
+        assert_eq!(chunks[0].glass_face_count, 6);
+        assert_eq!(chunks[0].brick_occupancy, [0, 0]);
+        assert_eq!(chunks[0].glass_brick_occupancy, [1, 0]);
+        // Treating glass as opaque restores the old look.
+        let opaque = chunk_model_with(&model, IVec3::ZERO, false);
+        assert_eq!(opaque[0].face_count, 6);
+        assert_eq!(opaque[0].glass_face_count, 0);
+        assert_eq!(opaque[0].glass_start, NO_GLASS);
+        assert_eq!(opaque[0].glass_brick_occupancy, [0, 0]);
+        assert_eq!(opaque[0].voxel_bits[0][0], 1);
     }
 
     #[test]

@@ -5,9 +5,12 @@
 //! MagicaVoxel itself saves large scenes. Coordinates are converted from
 //! glTF's Y-up to MagicaVoxel's Z-up.
 //!
-//! Emissive voxels (a non-255 alpha byte in the packed colour, see
-//! `sample_color`) get their own palette entries, written as `_emit`
-//! materials whose `_emit` x 10^`_flux` is the emission strength.
+//! Emissive and glass voxels (a non-255 alpha byte in the packed colour, see
+//! `sample_color`) get their own palette entries: emissive ones are written
+//! as `_emit` materials whose `_emit` x 10^`_flux` is the emission strength,
+//! glass ones as `_glass` materials whose `_alpha` (and `_trans`) is the
+//! transmittance. Glass entries come last in the palette, which is how the
+//! microvox loader orders them anyway.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -17,17 +20,20 @@ use color_quant::NeuQuant;
 use dot_vox::{Color, DotVoxData, Frame, Material, Model, SceneNode, ShapeModel, Size, Voxel};
 use glam::IVec3;
 
-use crate::{SparseGrid, emission_strength};
+use crate::{SparseGrid, emission_strength, glass_transmittance};
 
 const MODEL_SIZE: i32 = 256;
 /// MagicaVoxel indices are 1-based with 0 meaning empty, so 255 colors fit.
 const MAX_COLORS: usize = 255;
 /// Palette entries emissive colours may take before being quantized.
 const MAX_EMISSIVE_COLORS: usize = 64;
+/// Palette entries glass colours may take before being quantized.
+const MAX_GLASS_COLORS: usize = 32;
 
 pub struct Stats {
     pub models: usize,
     pub colors: usize,
+    pub glass_colors: usize,
 }
 
 pub fn write(grid: &SparseGrid, path: &Path) -> Result<Stats> {
@@ -38,49 +44,72 @@ pub fn write(grid: &SparseGrid, path: &Path) -> Result<Stats> {
         .collect();
 
     // Palette: the emissive colours first (there are few), then the plain
-    // colours quantized into what is left.
+    // colours quantized into what is left, then the glass colours.
     let mut counts: HashMap<u32, u32> = HashMap::new();
     for (_, c) in &voxels {
         *counts.entry(*c).or_default() += 1;
     }
-    let (emissive, plain): (HashMap<u32, u32>, HashMap<u32, u32>) =
-        counts.into_iter().partition(|(c, _)| level_of(*c) > 0);
+    let mut emissive: HashMap<u32, u32> = HashMap::new();
+    let mut glass: HashMap<u32, u32> = HashMap::new();
+    let mut plain: HashMap<u32, u32> = HashMap::new();
+    for (c, n) in counts {
+        match kind_of(c) {
+            Kind::Emissive(_) => emissive.insert(c, n),
+            Kind::Glass(_) => glass.insert(c, n),
+            Kind::Plain => plain.insert(c, n),
+        };
+    }
     let mut palette: Vec<Color> = Vec::new();
-    let mut levels: Vec<u8> = Vec::new();
+    let mut tags: Vec<u8> = Vec::new();
     let mut index_of: HashMap<u32, u8> = HashMap::new();
     assign_palette(
         &emissive,
         MAX_EMISSIVE_COLORS,
         &mut palette,
-        &mut levels,
+        &mut tags,
         &mut index_of,
     );
+    let glass_budget = MAX_GLASS_COLORS.min(glass.len());
     assign_palette(
         &plain,
-        MAX_COLORS - palette.len(),
+        MAX_COLORS - palette.len() - glass_budget,
         &mut palette,
-        &mut levels,
+        &mut tags,
         &mut index_of,
     );
+    assign_palette(&glass, glass_budget, &mut palette, &mut tags, &mut index_of);
     let colors = palette.len();
-    let materials: Vec<Material> = levels
+    let glass_colors = tags
+        .iter()
+        .filter(|tag| matches!(kind_of_alpha(**tag), Kind::Glass(_)))
+        .count();
+    let materials: Vec<Material> = tags
         .iter()
         .enumerate()
-        .filter(|(_, level)| **level > 0)
-        .map(|(i, level)| {
-            // MagicaVoxel stores strength as `_emit` (0..1) x 10^`_flux`.
-            let strength = emission_strength(*level as u32);
-            let flux = strength.log10().ceil().clamp(0.0, 4.0);
-            let emit = strength / 10f32.powf(flux);
+        .filter_map(|(i, tag)| {
             let mut properties = dot_vox::Dict::new();
-            properties.insert("_type".into(), "_emit".into());
-            properties.insert("_emit".into(), format!("{emit:.4}"));
-            properties.insert("_flux".into(), format!("{flux}"));
-            Material {
+            match kind_of_alpha(*tag) {
+                Kind::Plain => return None,
+                Kind::Emissive(level) => {
+                    // MagicaVoxel stores strength as `_emit` (0..1) x 10^`_flux`.
+                    let strength = emission_strength(level as u32);
+                    let flux = strength.log10().ceil().clamp(0.0, 4.0);
+                    let emit = strength / 10f32.powf(flux);
+                    properties.insert("_type".into(), "_emit".into());
+                    properties.insert("_emit".into(), format!("{emit:.4}"));
+                    properties.insert("_flux".into(), format!("{flux}"));
+                }
+                Kind::Glass(transmittance) => {
+                    properties.insert("_type".into(), "_glass".into());
+                    properties.insert("_alpha".into(), format!("{transmittance:.2}"));
+                    properties.insert("_trans".into(), format!("{transmittance:.2}"));
+                }
+            }
+            Some(Material {
                 // Material ids are the 1-based colour indices.
                 id: i as u32 + 1,
                 properties,
-            }
+            })
         })
         .collect();
     let mut full_palette = palette;
@@ -173,17 +202,19 @@ pub fn write(grid: &SparseGrid, path: &Path) -> Result<Stats> {
     Ok(Stats {
         models: data.models.len(),
         colors,
+        glass_colors,
     })
 }
 
 /// Adds palette entries for `counts`' colours, quantizing when they exceed
-/// `budget`, and records each entry's emission level (the most common one
-/// among the colours an entry stands for).
+/// `budget`, and records each entry's tag (the alpha byte: emission level
+/// or glass transmittance; the most common one among the colours an entry
+/// stands for).
 fn assign_palette(
     counts: &HashMap<u32, u32>,
     budget: usize,
     palette: &mut Vec<Color>,
-    levels: &mut Vec<u8>,
+    tags: &mut Vec<u8>,
     index_of: &mut HashMap<u32, u8>,
 ) {
     if counts.is_empty() || budget == 0 {
@@ -196,7 +227,7 @@ fn assign_palette(
         for (i, c) in colors.iter().enumerate() {
             index_of.insert(*c, (base + i) as u8);
             palette.push(to_color(*c));
-            levels.push(level_of(*c));
+            tags.push(tag_of(*c));
         }
         return;
     }
@@ -215,11 +246,11 @@ fn assign_palette(
     let quant = NeuQuant::new(10, budget, &samples);
     let map = quant.color_map_rgba();
     let entries = map.as_chunks::<4>().0.len().min(budget);
-    let mut level_votes: Vec<HashMap<u8, u32>> = vec![HashMap::new(); entries];
+    let mut tag_votes: Vec<HashMap<u8, u32>> = vec![HashMap::new(); entries];
     for (c, n) in counts {
         let q = quant.index_of(&to_rgb_opaque(*c)).min(entries - 1);
         index_of.insert(*c, (base + q) as u8);
-        *level_votes[q].entry(level_of(*c)).or_default() += n;
+        *tag_votes[q].entry(tag_of(*c)).or_default() += n;
     }
     for (q, c) in map.as_chunks::<4>().0.iter().take(entries).enumerate() {
         palette.push(Color {
@@ -228,12 +259,41 @@ fn assign_palette(
             b: c[2],
             a: 255,
         });
-        let level = level_votes[q]
+        let tag = tag_votes[q]
             .iter()
-            .max_by_key(|(level, n)| (**n, **level))
-            .map_or(0, |(level, _)| *level);
-        levels.push(level);
+            .max_by_key(|(tag, n)| (**n, **tag))
+            .map_or(255, |(tag, _)| *tag);
+        tags.push(tag);
     }
+}
+
+/// What a packed colour's alpha byte says about the voxel.
+#[derive(Clone, Copy)]
+enum Kind {
+    Plain,
+    /// Emission level (1..=31), packed as `255 - level`.
+    Emissive(u8),
+    /// Transmittance, packed as `GLASS_ALPHA_MAX * transmittance`.
+    Glass(f32),
+}
+
+fn kind_of_alpha(alpha: u8) -> Kind {
+    if alpha == 255 {
+        Kind::Plain
+    } else if let Some(t) = glass_transmittance(alpha) {
+        Kind::Glass(t)
+    } else {
+        Kind::Emissive(255 - alpha)
+    }
+}
+
+fn kind_of(c: u32) -> Kind {
+    kind_of_alpha(tag_of(c))
+}
+
+/// The alpha byte: emission level or glass transmittance tag.
+fn tag_of(c: u32) -> u8 {
+    to_rgba(c)[3]
 }
 
 fn to_rgba(c: u32) -> [u8; 4] {
@@ -244,11 +304,6 @@ fn to_rgba(c: u32) -> [u8; 4] {
 fn to_rgb_opaque(c: u32) -> [u8; 4] {
     let [r, g, b, _] = to_rgba(c);
     [r, g, b, 255]
-}
-
-/// Emission level packed in the alpha byte as `255 - level`.
-fn level_of(c: u32) -> u8 {
-    255 - to_rgba(c)[3]
 }
 
 fn to_color(c: u32) -> Color {

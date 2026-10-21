@@ -14,12 +14,17 @@ use core::fmt;
 /// Edge length of the sparse storage blocks. Equal to the render chunk size so
 /// chunks map 1:1 onto blocks.
 pub const BLOCK_SIZE: u32 = 32;
+/// `VoxModel::glass_start` of a model without glass: above every value.
+pub const NO_GLASS: u32 = 256;
 const BLOCK_VOXELS: usize = (BLOCK_SIZE * BLOCK_SIZE * BLOCK_SIZE) as usize;
 
 /// A voxel grid loaded from a MagicaVoxel file, converted to Bevy's Y-up
 /// coordinate system with its minimum corner at the origin.
 ///
 /// A value of `0` is empty; any other value `v` refers to `palette[v - 1]`.
+/// Glass entries (MagicaVoxel `_glass` materials) are moved to the end of
+/// the palette, so every value from `glass_start` up is glass: see-through
+/// geometry the renderer draws separately and lets light pass.
 #[derive(Asset, TypePath, Debug, Clone)]
 pub struct VoxModel {
     /// Grid dimensions in voxels, Y up.
@@ -27,8 +32,16 @@ pub struct VoxModel {
     /// Linear RGB palette, 255 usable entries (`voxel value - 1`). The
     /// fourth component is the emission strength: radiance emitted is the
     /// colour times that, zero for ordinary voxels. MagicaVoxel `_emit`
-    /// materials give `_emit` x 10^`_flux`.
+    /// materials give `_emit` x 10^`_flux`. For glass entries the colour is
+    /// the tint.
     pub palette: Vec<[f32; 4]>,
+    /// Per palette entry, the fraction of light a glass voxel lets through
+    /// (`_alpha`, or `_trans`, of a `_glass` material); zero for opaque
+    /// entries.
+    pub transmittance: Vec<f32>,
+    /// First voxel value that is glass; `NO_GLASS` (256) when the model has
+    /// no glass entries, since values stop at 255.
+    pub glass_start: u32,
     /// Number of non-empty voxels.
     pub voxel_count: usize,
     /// Occupied 32³ blocks keyed by block coordinate (`voxel >> 5`).
@@ -53,9 +66,37 @@ impl VoxModel {
         self.blocks.keys().copied()
     }
 
+    /// Whether voxel value `value` is a glass entry.
+    #[inline]
+    pub fn is_glass(&self, value: u8) -> bool {
+        value as u32 >= self.glass_start
+    }
+
+    /// Number of glass voxels.
+    pub fn glass_count(&self) -> usize {
+        if self.glass_start >= NO_GLASS {
+            return 0;
+        }
+        self.blocks
+            .values()
+            .map(|block| block.iter().filter(|v| self.is_glass(**v)).count())
+            .sum()
+    }
+
     /// Builds a model from a dense Y-up grid laid out as
-    /// `x + size.x * (y + size.y * z)`.
+    /// `x + size.x * (y + size.y * z)`, with no glass entries.
     pub fn from_dense(size: UVec3, voxels: &[u8], palette: Vec<[f32; 4]>) -> Self {
+        Self::from_dense_with_glass(size, voxels, palette, NO_GLASS)
+    }
+
+    /// Like [`from_dense`](Self::from_dense), with every value from
+    /// `glass_start` up a glass entry of transmittance 1.
+    pub fn from_dense_with_glass(
+        size: UVec3,
+        voxels: &[u8],
+        palette: Vec<[f32; 4]>,
+        glass_start: u32,
+    ) -> Self {
         let mut builder = Builder::default();
         for z in 0..size.z {
             for y in 0..size.y {
@@ -67,7 +108,10 @@ impl VoxModel {
                 }
             }
         }
-        builder.finish(palette)
+        let transmittance = (0..256u32)
+            .map(|i| if i + 1 >= glass_start { 1.0 } else { 0.0 })
+            .collect();
+        builder.finish(palette, transmittance, glass_start)
     }
 
     /// Builds a model from parsed `.vox` data.
@@ -119,12 +163,8 @@ impl VoxModel {
             max = max.max(*p);
         }
 
-        let mut builder = Builder::default();
-        for (p, v) in &world {
-            // Z-up to Y-up: bevy = (x, z, -y), shifted so the grid starts at 0.
-            builder.set(IVec3::new(p.x - min.x, p.z - min.z, max.y - p.y), *v);
-        }
-
+        // Palette entries in file order (entry `i` is voxel value `i + 1`),
+        // with the materials' emission and transmittance.
         let mut palette: Vec<[f32; 4]> = data
             .palette
             .iter()
@@ -134,19 +174,66 @@ impl VoxModel {
             })
             .collect();
         palette.resize(256, [0.0; 4]);
+        let mut transmittance = vec![0.0f32; 256];
         for material in &data.materials {
-            if material.material_type() != Some("_emit") {
-                continue;
-            }
-            let strength = material.emission().unwrap_or(0.0)
-                * 10f32.powf(material.radiant_flux().unwrap_or(0.0));
             // Material ids are 1-based colour indices; dot_vox's palette and
             // voxel indices are both shifted down by one.
-            if let Some(entry) = palette.get_mut((material.id as usize).wrapping_sub(1)) {
-                entry[3] = strength;
+            let index = (material.id as usize).wrapping_sub(1);
+            match material.material_type() {
+                Some("_emit") => {
+                    let strength = material.emission().unwrap_or(0.0)
+                        * 10f32.powf(material.radiant_flux().unwrap_or(0.0));
+                    if let Some(entry) = palette.get_mut(index) {
+                        entry[3] = strength;
+                    }
+                }
+                Some("_glass") => {
+                    let t = material
+                        .opacity()
+                        .or_else(|| material.transparency())
+                        .unwrap_or(1.0)
+                        .clamp(0.0, 1.0);
+                    if let Some(entry) = transmittance.get_mut(index)
+                        && t > 0.0
+                    {
+                        *entry = t;
+                    }
+                }
+                _ => {}
             }
         }
-        Ok(builder.finish(palette))
+
+        // Move the glass entries to the end of the palette so a single
+        // threshold on the voxel value tells glass from opaque. Only the
+        // first 255 entries can be referenced (values 1..=255); the last
+        // stays last, out of reach.
+        let (opaque, glass): (Vec<usize>, Vec<usize>) =
+            (0..255usize).partition(|i| transmittance[*i] == 0.0);
+        let glass_start = if glass.is_empty() {
+            NO_GLASS
+        } else {
+            opaque.len() as u32 + 1
+        };
+        let mut remap = [0u8; 256];
+        let mut ordered_palette = Vec::with_capacity(256);
+        let mut ordered_transmittance = Vec::with_capacity(256);
+        let order = opaque
+            .iter()
+            .chain(glass.iter())
+            .chain(std::iter::once(&255));
+        for (new, old) in order.enumerate() {
+            remap[*old] = new as u8;
+            ordered_palette.push(palette[*old]);
+            ordered_transmittance.push(transmittance[*old]);
+        }
+
+        let mut builder = Builder::default();
+        for (p, v) in &world {
+            // Z-up to Y-up: bevy = (x, z, -y), shifted so the grid starts at 0.
+            let value = remap[(*v - 1) as usize] + 1;
+            builder.set(IVec3::new(p.x - min.x, p.z - min.z, max.y - p.y), value);
+        }
+        Ok(builder.finish(ordered_palette, ordered_transmittance, glass_start))
     }
 }
 
@@ -172,7 +259,7 @@ impl Builder {
             .or_insert_with(|| Box::new([0; BLOCK_VOXELS]))[block_index(pos)] = value;
     }
 
-    fn finish(self, palette: Vec<[f32; 4]>) -> VoxModel {
+    fn finish(self, palette: Vec<[f32; 4]>, transmittance: Vec<f32>, glass_start: u32) -> VoxModel {
         VoxModel {
             size: if self.count == 0 {
                 UVec3::ZERO
@@ -180,6 +267,8 @@ impl Builder {
                 (self.max + IVec3::ONE).as_uvec3()
             },
             palette,
+            transmittance,
+            glass_start,
             voxel_count: self.count,
             blocks: self.blocks,
         }
@@ -345,6 +434,55 @@ mod tests {
         assert_eq!(model.get(IVec3::new(0, 0, 0)), 2);
         assert_eq!(model.get(IVec3::new(-1, 0, 0)), 0);
         assert_eq!(model.palette.len(), 256);
+        assert_eq!(model.glass_start, NO_GLASS);
+        assert_eq!(model.glass_count(), 0);
+        assert!(!model.is_glass(255));
+    }
+
+    #[test]
+    fn glass_materials_move_to_the_end_of_the_palette() {
+        // Palette index 2 is glass (voxel value 3 in the file); index 0 is
+        // emissive. The glass entry becomes the last value, everything
+        // else keeps its order.
+        let mut d = data(
+            vec![Model {
+                size: Size { x: 3, y: 1, z: 1 },
+                voxels: vec![voxel(0, 0, 0, 0), voxel(1, 0, 0, 2), voxel(2, 0, 0, 5)],
+            }],
+            vec![],
+        );
+        let mut glass = Dict::new();
+        glass.insert("_type".into(), "_glass".into());
+        glass.insert("_alpha".into(), "0.85".into());
+        let mut emit = Dict::new();
+        emit.insert("_type".into(), "_emit".into());
+        emit.insert("_emit".into(), "0.5".into());
+        emit.insert("_flux".into(), "1".into());
+        d.materials = vec![
+            dot_vox::Material {
+                id: 3,
+                properties: glass,
+            },
+            dot_vox::Material {
+                id: 1,
+                properties: emit,
+            },
+        ];
+        let model = VoxModel::from_dot_vox(&d).unwrap();
+        assert_eq!(model.glass_start, 255);
+        assert_eq!(model.get(IVec3::new(0, 0, 0)), 1);
+        assert_eq!(model.get(IVec3::new(1, 0, 0)), 255);
+        // Value 6 (index 5) slides down by one past the removed glass entry.
+        assert_eq!(model.get(IVec3::new(2, 0, 0)), 5);
+        assert!(model.is_glass(255));
+        assert!(!model.is_glass(254));
+        assert_eq!(model.glass_count(), 1);
+        assert_eq!(model.transmittance[254], 0.85);
+        assert_eq!(model.transmittance[0], 0.0);
+        assert_eq!(model.palette[0][3], 5.0);
+        let c = dot_vox::DEFAULT_PALETTE[2];
+        let linear = Color::srgba_u8(c.r, c.g, c.b, c.a).to_linear();
+        assert_eq!(model.palette[254][0], linear.red);
     }
 
     #[test]

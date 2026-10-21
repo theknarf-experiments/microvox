@@ -31,7 +31,7 @@ use bevy::prelude::*;
 use bevy::render::RenderPlugin;
 use bevy::render::settings::{RenderCreation, WgpuFeatures, WgpuSettings};
 
-pub use chunk::{BRICK_SIZE, CHUNK_SIZE, ChunkData, chunk_model, chunk_model_at};
+pub use chunk::{BRICK_SIZE, CHUNK_SIZE, ChunkData, chunk_model, chunk_model_at, chunk_model_with};
 pub use day::{DayCyclePlugin, SunCycle, SunExposure, TimeOfDay};
 pub use lighting_view::VoxelLightingView;
 pub use lights::{VoxLights, VoxLightsLoader, VoxPointLight, VoxelVolumeLights};
@@ -43,7 +43,7 @@ pub use recording::{Recorder, RecordingPlugin, start_recording, stop_recording};
 pub use remote::RemoteControlPlugin;
 pub use render::{VolumeStats, VoxelLighting, VoxelVolume, VoxelWorld};
 pub use sky::{StaticSkyLight, StaticSkyLightPlugin};
-pub use vox::{BLOCK_SIZE, VoxLoadError, VoxLoader, VoxModel};
+pub use vox::{BLOCK_SIZE, NO_GLASS, VoxLoadError, VoxLoader, VoxModel};
 
 /// Adds Microvox functionality to a Bevy application.
 ///

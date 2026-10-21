@@ -43,7 +43,10 @@ struct ChunkMeta {
     // Offset into `voxels` of the level-1 mip volume (18³ padded, 2³ voxels
     // per entry), in words; the level-2 volume (10³ padded) follows it.
     lod_offset: u32,
-    _pad1: u32,
+    // First palette value that is glass (256 when none): such voxels are
+    // see-through at level 0 and are left out of `brick_bits`, so rays
+    // pass them; the mip levels fold them in as solid.
+    glass_start: u32,
     // Visible faces per 8³ brick (bx + 4 * (by + 4 * bz)) and direction:
     // three words per brick holding 16-bit counts for directions
     // (-X,+X), (-Y,+Y), (-Z,+Z); 192 words for level 0, then the same for
@@ -143,6 +146,12 @@ fn cached_voxel(p: vec3<i32>, cache_size: u32) -> u32 {
     let row = u32(p.y) + cache_size * u32(p.z);
     let word = brick_cache[CACHE_ROW_WORDS * row + (u32(p.x) >> 2u)];
     return (word >> (8u * (u32(p.x) & 3u))) & 0xffu;
+}
+
+// Whether a voxel value is part of the opaque set: non-empty and below the
+// chunk's first glass value. Matches `count_faces` in chunk.rs.
+fn is_solid(v: u32, glass_start: u32) -> bool {
+    return v != 0u && v < glass_start;
 }
 
 // Fills `brick_cache` cooperatively, one row of `cache_size` voxels per
@@ -309,6 +318,9 @@ fn mesh(
     let edge = BRICK_SIZE >> level;
     let cache_size = edge + 2u;
     let palette_offset = chunks[chunk_index].palette_offset;
+    // Glass values count as empty at level 0 (the glass pass draws them);
+    // the mip levels have them folded in as solid.
+    let glass_start = select(256u, chunks[chunk_index].glass_start, level == 0u);
     let origin = chunks[chunk_index].origin;
     let voxel_size = voxel_view.voxel_size * f32(1u << level);
     let brick_origin = vec3<i32>(i32(brick & 3u), i32((brick >> 2u) & 3u), i32(brick >> 4u)) * i32(edge);
@@ -334,7 +346,7 @@ fn mesh(
         for (var k = 0; k < i32(edge); k++) {
             let p = row + vec3<i32>(k, 0, 0) + vec3<i32>(1);
             let v = cached_voxel(p, cache_size);
-            let visible = v != 0u && cached_voxel(p + FACE_NORMALS[f], cache_size) == 0u;
+            let visible = is_solid(v, glass_start) && !is_solid(cached_voxel(p + FACE_NORMALS[f], cache_size), glass_start);
             let key = select(0u, v, visible);
             if visible && !(mergeable && key == run_color) {
                 my_count += 1u;
@@ -376,7 +388,7 @@ fn mesh(
             if k < i32(edge) {
                 let p = row + vec3<i32>(k, 0, 0) + vec3<i32>(1);
                 v = cached_voxel(p, cache_size);
-                visible = v != 0u && cached_voxel(p + FACE_NORMALS[f], cache_size) == 0u;
+                visible = is_solid(v, glass_start) && !is_solid(cached_voxel(p + FACE_NORMALS[f], cache_size), glass_start);
                 key = select(0u, v, visible);
             }
             let continues = visible && mergeable && key == run_color && run_len > 0u;

@@ -48,7 +48,10 @@ struct ChunkMeta {
     // Offset into `voxels` of the level-1 mip volume (18³ padded, 2³ voxels
     // per entry), in words; the level-2 volume (10³ padded) follows it.
     lod_offset: u32,
-    _pad1: u32,
+    // First palette value that is glass (256 when none): such voxels are
+    // see-through at level 0 and are left out of `brick_bits`, so rays
+    // pass them; the mip levels fold them in as solid.
+    glass_start: u32,
     // Visible faces per 8³ brick (bx + 4 * (by + 4 * bz)) and direction:
     // three words per brick holding 16-bit counts for directions
     // (-X,+X), (-Y,+Y), (-Z,+Z); 192 words for level 0, then the same for

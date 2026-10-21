@@ -73,6 +73,7 @@ fn status(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
         "ready_volumes": stats.ready_volumes,
         "chunks": stats.chunks,
         "faces": stats.faces,
+        "glass_faces": stats.glass_faces,
     });
     let mut sky_lights = world.query::<&crate::sky::StaticSkyLight>();
     let frozen: Vec<bool> = sky_lights.iter(world).map(|s| s.is_frozen()).collect();
