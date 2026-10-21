@@ -31,13 +31,14 @@
 //!
 //! Glass is drawn last, after Bevy's main passes have put the sky behind
 //! the lit voxels: a task/mesh pass over the chunks' glass faces, depth
-//! tested against the opaque depth without writing it, that filters what
-//! is behind each pane through its tint and adds a Fresnel reflection
-//! (dual-source blending, so one order-independent draw does both). The
-//! reflection is one ray per glass pixel through the voxel world, shaded
-//! from the light cache like the GI bounce, with the environment map where
-//! the ray finds nothing, plus the point lights' highlights, the brightest
-//! of them shadowed by a visibility ray.
+//! tested against the opaque depth without writing it, that writes each
+//! pane's finished colour: what is behind it, read from a copy of the lit
+//! image taken just before the pass where the pane's refraction shifts it,
+//! filtered through its tint, plus a Fresnel reflection. The reflection is
+//! one ray per glass pixel through the voxel world, shaded from the light
+//! cache like the GI bounce, with the environment map where the ray finds
+//! nothing, plus the point lights' highlights, the brightest of them
+//! shadowed by a visibility ray.
 
 use std::sync::Arc;
 
@@ -67,22 +68,21 @@ use bevy::render::extract_component::ExtractComponentPlugin;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::render_resource::{
-    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BlendComponent,
-    BlendFactor, BlendOperation, BlendState, Buffer, BufferDescriptor, BufferInitDescriptor,
-    BufferUsages, CachedComputePipelineId, CachedRenderPipelineId, ColorTargetState, ColorWrites,
-    CompareFunction, ComputePassDescriptor, ComputePipelineDescriptor, DepthBiasState,
-    DepthStencilState, Extent3d, Face, FragmentState, LoadOp, MultisampleState, Operations,
-    PipelineCache, PrimitiveState, RenderPassColorAttachment, RenderPassDescriptor,
-    RenderPipelineDescriptor, ShaderStages, StencilState, StoreOp, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-    TextureViewDescriptor,
+    AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
+    Buffer, BufferDescriptor, BufferInitDescriptor, BufferUsages, CachedComputePipelineId,
+    CachedRenderPipelineId, ColorTargetState, ColorWrites, CompareFunction, ComputePassDescriptor,
+    ComputePipelineDescriptor, DepthBiasState, DepthStencilState, Extent3d, Face, FilterMode,
+    FragmentState, LoadOp, MultisampleState, Operations, PipelineCache, PrimitiveState,
+    RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
+    RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
+    StencilState, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
+    TextureUsages, TextureView, TextureViewDescriptor,
     binding_types::{
-        storage_buffer_read_only_sized, storage_buffer_sized, texture_2d, texture_depth_2d,
-        uniform_buffer_sized,
+        sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d,
+        texture_depth_2d, uniform_buffer_sized,
     },
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
-use bevy::render::settings::WgpuFeatures;
 use bevy::render::texture::{CachedTexture, TextureCache};
 use bevy::render::view::{ExtractedView, ViewDepthStencilTexture, ViewTarget};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
@@ -206,6 +206,11 @@ pub struct VoxelLighting {
     /// brightest lamp highlight. Off mirrors the sky map alone and leaves
     /// lamp highlights unshadowed, for A/B.
     pub glass_reflections: bool,
+    /// Refract what is seen through the glass: the lit image behind a pane
+    /// is read where a ray bent through the glass (IOR 1.5) lands, so
+    /// bottles bend their background and windows shift it at grazing
+    /// angles. Off reads straight behind each pixel, for A/B.
+    pub refraction: bool,
 }
 
 impl Default for VoxelLighting {
@@ -223,6 +228,7 @@ impl Default for VoxelLighting {
             lighting_view_period: 2,
             glass_pass: true,
             glass_reflections: true,
+            refraction: true,
         }
     }
 }
@@ -890,9 +896,10 @@ enum CameraPipeline {
     Lighting(bool),
     /// Fullscreen pass tracing a lighting view's depth and G-buffer.
     Probe,
-    /// Mesh pipeline drawing the glass faces over the lit image; the flag
-    /// traces reflections through the voxel world.
-    Glass(bool),
+    /// Mesh pipeline drawing the glass faces over the lit image, tracing
+    /// reflections through the voxel world and refracting what shows
+    /// through the panes when the flags say so.
+    Glass { reflections: bool, refraction: bool },
 }
 
 #[derive(Resource)]
@@ -912,7 +919,8 @@ struct VoxelPipelines {
     trace_layout: BindGroupLayoutDescriptor,
     /// The light cache keys and entries, the ray queue (for its sky table)
     /// and the parameters, read by the glass pass to shade what its
-    /// reflection rays hit (group 3).
+    /// reflection rays hit, plus the copy of the lit image and the opaque
+    /// depth it reads what shows through the panes from (group 3).
     glass_inputs_layout: BindGroupLayoutDescriptor,
     task: Handle<Shader>,
     mesh: Handle<Shader>,
@@ -934,6 +942,9 @@ struct VoxelPipelines {
     dummy_pyramid: TextureView,
     /// Placeholder visibility buffer for views that do not track visibility.
     dummy_visibility: Buffer,
+    /// Bilinear sampler the glass pass reads the lit image with, so a
+    /// refracted sample lands between pixels smoothly.
+    glass_sampler: Sampler,
 }
 
 fn init_voxel_pipelines(
@@ -1027,9 +1038,20 @@ fn init_voxel_pipelines(
                 storage_buffer_read_only_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
                 uniform_buffer_sized(false, None),
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+                texture_depth_2d(),
             ),
         ),
     );
+    let glass_sampler = render_device.create_sampler(&SamplerDescriptor {
+        label: Some("microvox_glass_sampler"),
+        address_mode_u: AddressMode::ClampToEdge,
+        address_mode_v: AddressMode::ClampToEdge,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        ..default()
+    });
     let dummy_pyramid = render_device
         .create_texture(&TextureDescriptor {
             label: Some("microvox_dummy_depth_pyramid"),
@@ -1106,6 +1128,7 @@ fn init_voxel_pipelines(
         by_key: HashMap::default(),
         dummy_pyramid,
         dummy_visibility,
+        glass_sampler,
     });
 }
 
@@ -1116,29 +1139,6 @@ fn depth_stencil_state() -> DepthStencilState {
         depth_compare: Some(CompareFunction::GreaterEqual),
         stencil: StencilState::default(),
         bias: DepthBiasState::default(),
-    }
-}
-
-/// How a glass fragment lands on the lit image: `reflection + behind *
-/// filter`, with the per-channel filter as the second blend source. Without
-/// dual-source blending the filter collapses to a scalar in the alpha
-/// channel.
-fn glass_blend_state(dual_source_blending: bool) -> BlendState {
-    BlendState {
-        color: BlendComponent {
-            src_factor: BlendFactor::One,
-            dst_factor: if dual_source_blending {
-                BlendFactor::Src1
-            } else {
-                BlendFactor::SrcAlpha
-            },
-            operation: BlendOperation::Add,
-        },
-        alpha: BlendComponent {
-            src_factor: BlendFactor::Zero,
-            dst_factor: BlendFactor::One,
-            operation: BlendOperation::Add,
-        },
     }
 }
 
@@ -1402,11 +1402,7 @@ fn queue_voxel_pipelines(
     pipeline_cache: Res<PipelineCache>,
     lighting: Res<VoxelLighting>,
     voxel_world: Res<VoxelWorld>,
-    render_device: Res<RenderDevice>,
 ) {
-    let dual_source_blending = render_device
-        .features()
-        .contains(WgpuFeatures::DUAL_SOURCE_BLENDING);
     for (entity, view, occlusion_culling, lighting_view) in &views {
         let Some(&key) = view_key_cache.get(&view.retained_view_entity) else {
             continue;
@@ -1562,13 +1558,16 @@ fn queue_voxel_pipelines(
                             ..default()
                         })
                     }
-                    CameraPipeline::Glass(reflections) => {
+                    CameraPipeline::Glass {
+                        reflections,
+                        refraction,
+                    } => {
                         shader_defs.push("GLASS".into());
-                        if dual_source_blending {
-                            shader_defs.push("DUAL_SOURCE_BLENDING".into());
-                        }
                         if reflections {
                             shader_defs.push("GLASS_REFLECTIONS".into());
+                        }
+                        if refraction {
+                            shader_defs.push("REFRACTION".into());
                         }
                         pipeline_cache.queue_mesh_pipeline(MeshPipelineDescriptor {
                             label: Some("microvox_glass_pipeline".into()),
@@ -1606,9 +1605,11 @@ fn queue_voxel_pipelines(
                                 shader: glass.clone(),
                                 shader_defs,
                                 entry_point: Some("fragment".into()),
+                                // The finished colour, composited in the
+                                // shader from the copy of the lit image.
                                 targets: vec![Some(ColorTargetState {
                                     format: key.target_format(),
-                                    blend: Some(glass_blend_state(dual_source_blending)),
+                                    blend: None,
                                     write_mask: ColorWrites::COLOR,
                                 })],
                                 ..default()
@@ -1663,8 +1664,12 @@ fn queue_voxel_pipelines(
             restir: pipeline_for(CameraPipeline::Restir),
             lighting: pipeline_for(CameraPipeline::Lighting(lighting.sun_shadows)),
             probe: lighting_view.then(|| pipeline_for(CameraPipeline::Probe)),
-            glass: (voxel_world.glass && lighting.glass_pass && !lighting_view)
-                .then(|| pipeline_for(CameraPipeline::Glass(lighting.glass_reflections))),
+            glass: (voxel_world.glass && lighting.glass_pass && !lighting_view).then(|| {
+                pipeline_for(CameraPipeline::Glass {
+                    reflections: lighting.glass_reflections,
+                    refraction: lighting.refraction,
+                })
+            }),
         };
         commands.entity(entity).insert(view_pipelines);
     }
@@ -1978,8 +1983,11 @@ struct VoxelViewInputs {
     lighting_inputs: BindGroup,
     restir_inputs: BindGroup,
     trace_inputs: BindGroup,
+    /// The lit image as it stands before the glass pass, copied there for
+    /// the panes to read what shows through them.
+    behind: CachedTexture,
     /// The light cache and sky table the glass pass shades its reflections
-    /// from.
+    /// from, with the lit image copy and the opaque depth.
     glass_inputs: BindGroup,
     /// Samples the resolve pass folds in (the view's own and, for a view
     /// that traces for a lighting view, that view's), and the most rays
@@ -2048,6 +2056,7 @@ type ViewInputsQuery = (
     Option<&'static VoxelLightingView>,
     &'static ExtractedCamera,
     &'static ViewDepthStencilTexture,
+    &'static ViewTarget,
     Option<&'static VoxelTraceBuffers>,
 );
 
@@ -2092,7 +2101,7 @@ fn prepare_voxel_view_inputs(
         .iter()
         .filter(|v| v.2.is_none())
         .chain(views.iter().filter(|v| v.2.is_some()));
-    for (entity, view, lighting_view, camera, depth, trace_buffers) in order {
+    for (entity, view, lighting_view, camera, depth, target, trace_buffers) in order {
         let Some(size) = camera.physical_target_size else {
             continue;
         };
@@ -2164,35 +2173,52 @@ fn prepare_voxel_view_inputs(
             }),
             usage: BufferUsages::UNIFORM,
         });
-        let mut texture = |label, format, size: UVec2| {
+        let mut texture = |label, format, size: Extent3d, usage| {
             texture_cache.get(
                 &render_device,
                 TextureDescriptor {
                     label: Some(label),
-                    size: Extent3d {
-                        width: size.x,
-                        height: size.y,
-                        depth_or_array_layers: 1,
-                    },
+                    size,
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: TextureDimension::D2,
                     format,
-                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    usage: usage | TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 },
             )
         };
-        let gbuffer = texture("microvox_gbuffer", GBUFFER_FORMAT, size);
+        let extent = |size: UVec2| Extent3d {
+            width: size.x,
+            height: size.y,
+            depth_or_array_layers: 1,
+        };
+        let gbuffer = texture(
+            "microvox_gbuffer",
+            GBUFFER_FORMAT,
+            extent(size),
+            TextureUsages::RENDER_ATTACHMENT,
+        );
         let shadow = texture(
             "microvox_shadow_mask",
             SHADOW_MASK_FORMAT,
-            (size + scale - 1) / scale,
+            extent((size + scale - 1) / scale),
+            TextureUsages::RENDER_ATTACHMENT,
         );
         let restir_radiance = texture(
             "microvox_restir_radiance",
             RESTIR_RADIANCE_FORMAT,
-            restir_size,
+            extent(restir_size),
+            TextureUsages::RENDER_ATTACHMENT,
+        );
+        // Sized and formatted like the colour target it is copied from
+        // (whole, so it never needs clearing), and renewed with it on
+        // resize.
+        let behind = texture(
+            "microvox_glass_behind",
+            target.main_texture_format(),
+            target.main_texture().size(),
+            TextureUsages::COPY_DST,
         );
         let depth_view = &depth.attachment.texture.default_view;
         let restir_inputs = render_device.create_bind_group(
@@ -2247,6 +2273,9 @@ fn prepare_voxel_view_inputs(
                 light_cache.buffer.as_entire_binding(),
                 trace_buffers.queue.as_entire_binding(),
                 params.as_entire_binding(),
+                &behind.default_view,
+                &pipelines.glass_sampler,
+                depth_view,
             )),
         );
         let mut entity_commands = commands.entity(entity);
@@ -2254,6 +2283,7 @@ fn prepare_voxel_view_inputs(
             gbuffer,
             shadow,
             restir_radiance,
+            behind,
             shadow_inputs,
             lighting_inputs,
             restir_inputs,
@@ -2579,8 +2609,10 @@ fn draw_voxel_lighting(
 }
 
 /// Draws the glass faces over the lit image: each pane filters what is
-/// behind it and adds its reflection. Bricks drawn at a mip level (far away)
-/// are left to the opaque passes, which fold glass in as solid there.
+/// behind it (read from a copy of the image taken here, where its
+/// refraction lands) and adds its reflection. Bricks drawn at a mip level
+/// (far away) are left to the opaque passes, which fold glass in as solid
+/// there.
 fn draw_voxel_glass(
     view: ViewQuery<VoxelViewQuery, Without<VoxelLightingView>>,
     mut render_context: RenderContext,
@@ -2598,12 +2630,26 @@ fn draw_voxel_glass(
     else {
         return;
     };
+    // The panes read the lit image they are drawn over, so it is copied
+    // first (a blit, not a render pass; the whole texture, so the copy is
+    // never lazily cleared).
+    render_context.command_encoder().copy_texture_to_texture(
+        target.main_texture().as_image_copy(),
+        inputs.behind.texture.as_image_copy(),
+        target.main_texture().size(),
+    );
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("microvox_glass_pass"),
         color_attachments: &[Some(target.get_color_attachment())],
-        depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+        // Read-only depth (no ops), so the same texture can be bound for
+        // the shader to read what lies behind each pane.
+        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+            view: &depth.attachment.texture.default_view,
+            depth_ops: None,
+            stencil_ops: None,
+        }),
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,

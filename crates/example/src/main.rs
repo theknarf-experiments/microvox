@@ -50,9 +50,10 @@
 //! materials of the glTF the voxelizer wrote as `_glass`) as ordinary
 //! opaque voxels instead of see-through ones, `--no-glass-pass` keeps
 //! them see-through but skips the pass that draws the panes' tint and
-//! reflection over the lit image, and `--no-glass-reflections` keeps the
-//! pass but mirrors the sky map instead of tracing the voxel world (all
-//! for A/B),
+//! reflection over the lit image, `--no-glass-reflections` keeps the
+//! pass but mirrors the sky map instead of tracing the voxel world, and
+//! `--no-refraction` reads what shows through a pane straight behind it
+//! instead of where the glass bends it (all for A/B),
 //! `--no-atmosphere` drops the sky and its environment lighting,
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
 //! `--no-bloom` drops bloom, `--tonemapping aces|agx|tony|filmic|reinhard|none`
@@ -148,6 +149,8 @@ struct Options {
     glass_pass: bool,
     /// Trace the panes' reflections through the voxel world.
     glass_reflections: bool,
+    /// Refract what shows through the glass.
+    refraction: bool,
 }
 
 /// What the example shows.
@@ -222,6 +225,7 @@ fn parse_args() -> (bool, Scene, Options) {
         glass: !args.iter().any(|a| a == "--no-glass"),
         glass_pass: !args.iter().any(|a| a == "--no-glass-pass"),
         glass_reflections: !args.iter().any(|a| a == "--no-glass-reflections"),
+        refraction: !args.iter().any(|a| a == "--no-refraction"),
         record_fps: value_of("--record-fps")
             .and_then(|v| v.parse().ok())
             .unwrap_or(10.0),
@@ -376,6 +380,7 @@ fn main() {
         lighting_view_size: options.lighting_view_size,
         glass_pass: options.glass_pass,
         glass_reflections: options.glass_reflections,
+        refraction: options.refraction,
         ..default()
     })
     .insert_resource(options)

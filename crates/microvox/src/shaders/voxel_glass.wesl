@@ -3,19 +3,22 @@ import bevy_pbr::render::{
     mesh_view_bindings as view_bindings,
     mesh_view_bindings::view,
     pbr_lighting as lighting,
-    view_transformations::{frag_coord_to_ndc, position_ndc_to_world},
+    view_transformations::{
+        depth_ndc_to_view_z, frag_coord_to_ndc, ndc_to_frag_coord, position_ndc_to_world,
+        position_world_to_ndc,
+    },
 };
 import bevy_render::maths::{PI, quat_rotate};
 
 enable wgpu_mesh_shader;
-@if(DUAL_SOURCE_BLENDING)
-enable dual_source_blending;
 
 // Fragment stage of the glass pass, drawn over the lit image: what lies
 // behind the pane is filtered through its tint, and a Fresnel reflection of
-// the world in front of it is added on top. With dual-source blending the
-// pipeline blends `reflection + behind * pass_through` per channel; without
-// it the pass-through is averaged into alpha.
+// the world in front of it is added on top. The pass writes the finished
+// colour: what is behind the pane comes from a copy of the lit image taken
+// before the pass, sampled where the pane's refraction (IOR 1.5, through
+// the glass voxels the refracted ray crosses) shifts it, so a bottle bends
+// its background and a window shifts it a little at grazing angles.
 //
 // The reflection is one ray per glass pixel through the voxel world, shaded
 // from the light cache the way the GI bounce shades its hits (the hit
@@ -446,6 +449,12 @@ struct RayQueue {
 @group(3) @binding(1) var<storage, read> light_cache: array<LightCacheEntry>;
 @group(3) @binding(2) var<storage, read> queue: RayQueue;
 @group(3) @binding(3) var<uniform> params: RestirParams;
+// The lit image before this pass (a copy of the colour target: the opaque
+// voxels and the sky, no glass), and the opaque depth, which the panes do
+// not write, so at a glass pixel it holds what lies behind the pane.
+@group(3) @binding(4) var behind_texture: texture_2d<f32>;
+@group(3) @binding(5) var behind_sampler: sampler;
+@group(3) @binding(6) var depth_texture: texture_depth_2d;
 
 const PROBES: u32 = 16u;
 const MIN_LEVEL: i32 = -1;
@@ -610,12 +619,7 @@ struct FragmentInput {
 }
 
 struct FragmentOutput {
-    @if(DUAL_SOURCE_BLENDING)
-    @location(0) @blend_src(0) reflection: vec4<f32>,
-    @if(DUAL_SOURCE_BLENDING)
-    @location(0) @blend_src(1) pass_through: vec4<f32>,
-    @else
-    @location(0) reflection: vec4<f32>,
+    @location(0) color: vec4<f32>,
 }
 
 // Glass is smooth but a voxel pane is not a polished sheet: a little
@@ -633,6 +637,100 @@ const SKY_SHARE: f32 = 0.7;
 // edge-on, where Fresnel reflects nearly everything: left alone they draw
 // bright streaks across the pane, so the grazing end is damped.
 const GRAZING_SHARE: f32 = 0.25;
+// Refractive index of glass.
+const GLASS_IOR: f32 = 1.5;
+// Most glass voxels the refracted ray walks for the glass's thickness; a
+// window pane is one, a bottle a few.
+const MAX_GLASS_STEPS: u32 = 16u;
+// Largest shift of what is seen through the glass, as a share of the
+// viewport height: a bottle an arm's length away would otherwise pull in
+// pixels from across the screen.
+const MAX_REFRACT_SHIFT: f32 = 0.1;
+// How far behind the glass the background is taken to be at most (world
+// units): the sky, and anything far away, shifts as if at this distance.
+const MAX_BEHIND: f32 = 100.0;
+// A sample whose surface is nearer than the pane by more than this many
+// voxels belongs to something in front of the glass, not behind it.
+const FRONT_TOLERANCE: f32 = 2.0;
+
+// Whether the voxel at `cell` is glass (see-through, the values from the
+// chunk's `glass_start` up).
+fn voxel_is_glass(cell: vec3<i32>) -> bool {
+    let slot = chunk_slot(cell >> vec3<u32>(5u));
+    if slot == NO_CHUNK {
+        return false;
+    }
+    let local = vec3<u32>(cell & vec3<i32>(31)) + vec3<u32>(1u);
+    let index = local.x + PADDED_SIZE * (local.y + PADDED_SIZE * local.z);
+    let word = voxels[chunks[slot].data_offset + (index >> 2u)];
+    let value = (word >> (8u * (index & 3u))) & 0xffu;
+    return value != 0u && value >= chunks[slot].glass_start;
+}
+
+// How far (voxels) a ray from `origin` (on a glass face with normal `N`,
+// in voxel units) along `dir` travels through glass before leaving it: the
+// contiguous glass voxels it crosses, at least the one behind the face.
+fn glass_thickness(origin: vec3<f32>, N: vec3<f32>, dir: vec3<f32>) -> f32 {
+    let inv = select(vec3<f32>(1e30), 1.0 / dir, dir != vec3<f32>(0.0));
+    let step = vec3<i32>(sign(dir));
+    // The voxel behind the face, whatever rounding the reconstructed
+    // position carries along the normal.
+    var cell = vec3<i32>(floor(origin - N * 0.5));
+    var t = 0.0;
+    for (var i = 0u; i < MAX_GLASS_STEPS; i++) {
+        let tmax = boundary_t(vec3<f32>(cell), 1.0, origin, inv, step);
+        t = advance(&cell, tmax, step);
+        if !voxel_is_glass(cell) {
+            break;
+        }
+    }
+    return t;
+}
+
+// Where the lit image is read for what shows through the glass at `pixel`:
+// the pane's refraction shifts the ray sideways by the time it leaves the
+// glass (bent toward the normal inside, back to its course on the way out,
+// as through a slab), so the background is seen displaced by that shift.
+// The background's distance comes from the opaque depth under the pixel;
+// the shift is clamped, and a sample that lands on something in front of
+// the pane, or off screen, falls back to the pixel itself.
+fn refracted_pixel(
+    pixel: vec2<f32>, pane_depth: f32, world_position: vec3<f32>, N: vec3<f32>, V: vec3<f32>,
+) -> vec2<f32> {
+    let I = -V;
+    let T = refract(I, N, 1.0 / GLASS_IOR);
+    let origin = world_position / voxel_view.voxel_size;
+    // The refracted ray's length through the glass, and where the straight
+    // ray would have left a slab of the same thickness.
+    let thickness = glass_thickness(origin, N, T);
+    let depth_in = thickness * max(dot(T, -N), 1e-3);
+    let shift = (T * thickness - I * (depth_in / max(dot(I, -N), 1e-3))) * voxel_view.voxel_size;
+    // The background along the straight ray, from the opaque depth.
+    let depth_behind = textureLoad(depth_texture, vec2<i32>(pixel), 0);
+    let view_z_pane = depth_ndc_to_view_z(pane_depth);
+    let view_z_behind = depth_ndc_to_view_z(max(depth_behind, 1e-7));
+    let forward = -view.world_from_view[2].xyz;
+    let behind = clamp((view_z_pane - view_z_behind) / max(dot(I, forward), 1e-3), 0.0, MAX_BEHIND);
+    let ndc = position_world_to_ndc(world_position + I * behind + shift);
+    var sample = ndc_to_frag_coord(ndc.xy) + view.viewport.xy;
+    let offset = sample - pixel;
+    let max_shift = MAX_REFRACT_SHIFT * view.viewport.w;
+    let offset_length = length(offset);
+    if offset_length > max_shift {
+        sample = pixel + offset * (max_shift / offset_length);
+    }
+    if any(sample < view.viewport.xy) || any(sample >= view.viewport.xy + view.viewport.zw) {
+        return pixel;
+    }
+    // Something nearer than the pane at the sample: its pixels are not
+    // behind the glass.
+    let depth_sample = textureLoad(depth_texture, vec2<i32>(sample), 0);
+    let view_z_sample = depth_ndc_to_view_z(max(depth_sample, 1e-7));
+    if view_z_sample > view_z_pane + FRONT_TOLERANCE * voxel_view.voxel_size {
+        return pixel;
+    }
+    return sample;
+}
 
 @if(!ENVIRONMENT_MAP)
 fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
@@ -762,8 +860,14 @@ fn fragment(in: FragmentInput) -> FragmentOutput {
     }
     reflection *= view.exposure * mix(GRAZING_SHARE, 1.0, NdotV);
 
-    @if(DUAL_SOURCE_BLENDING)
-    return FragmentOutput(vec4(reflection, 0.0), vec4(pass_through, 1.0));
-    @if(!DUAL_SOURCE_BLENDING)
-    return FragmentOutput(vec4(reflection, (pass_through.r + pass_through.g + pass_through.b) / 3.0));
+    // What shows through the pane: the lit image where the refracted ray
+    // lands, or straight behind the pixel.
+    var sample_pixel = in.position.xy;
+    @if(REFRACTION) {
+        sample_pixel = refracted_pixel(in.position.xy, in.position.z, world_position, N, V);
+    }
+    let behind = textureSampleLevel(
+        behind_texture, behind_sampler,
+        sample_pixel / vec2<f32>(textureDimensions(behind_texture)), 0.0).rgb;
+    return FragmentOutput(vec4(reflection + behind * pass_through, 1.0));
 }
