@@ -4,8 +4,9 @@
 //!
 //! Windowed (default): right click to capture the mouse, Escape to release.
 //! WASD walks, Space jumps, Shift runs, F toggles fly mode (E/Q up/down),
-//! and R returns to the spawn. `--fly` starts in fly mode. Number keys toggle the expensive
-//! parts of the frame to see what they cost: `1` shadow maps, `2` the
+//! and R returns to the spawn. `--fly` starts in fly mode. Hold the left mouse
+//! button to carve voxels (1.5 m radius).
+//! Number keys show what rendering features cost: `1` shadow maps, `2` the
 //! atmosphere's environment-map lighting, `3` bloom. The slider under the
 //! overlay sets the time of day, which moves the sun and fades the exposure
 //! between day and night. `F9` starts and stops a recording: frames and the
@@ -572,6 +573,17 @@ struct ToggleText;
 
 fn spawn_toggle_text(mut commands: Commands) {
     commands.spawn((
+        Text::new("+"),
+        TextFont::from_font_size(20.0),
+        UiTransform::from_translation(Val2::percent(-50, -50)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: percent(50),
+            left: percent(50),
+            ..default()
+        },
+    ));
+    commands.spawn((
         ToggleText,
         Text::new(""),
         TextFont::from_font_size(16.0),
@@ -600,7 +612,7 @@ fn spawn_time_slider(mut commands: Commands, time: Res<TimeOfDay>) {
     let row = commands
         .spawn(Node {
             position_type: PositionType::Absolute,
-            top: px(120),
+            top: px(145),
             left: px(10),
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
@@ -764,7 +776,7 @@ fn update_toggle_text(
         None => "off".to_string(),
     };
     let line = format!(
-        "[1] shadows: {}   [2] sky light: {}   [3] bloom: {}   [F9] recording: {recording}{size}\nRight click: capture mouse | Esc: release | WASD: move | Space: jump | Shift: run | F: walk/fly | R: respawn",
+        "[1] shadows: {}   [2] sky light: {}   [3] bloom: {}   [F9] recording: {recording}{size}\nRight click: capture mouse | Esc: release | WASD: move | Space: jump | Shift: run | F: walk/fly | R: respawn\nLeft mouse: carve voxels (1.5 m radius, 30 m range)",
         on_off(shadows),
         on_off(env_map),
         on_off(bloom)

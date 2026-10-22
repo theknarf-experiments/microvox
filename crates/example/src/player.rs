@@ -12,7 +12,51 @@ pub struct PlayerPlugin;
 
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, update_player);
+        app.init_resource::<DestructionTool>()
+            .add_systems(Update, (update_player, shoot_voxels).chain());
+    }
+}
+
+#[derive(Resource, Default)]
+struct DestructionTool {
+    cooldown: f32,
+}
+
+/// Runs after mouse look and movement so the shot follows the current view.
+fn shoot_voxels(world: &mut World) {
+    let dt = world.resource::<Time>().delta_secs();
+    let cooldown = {
+        let mut tool = world.resource_mut::<DestructionTool>();
+        tool.cooldown = (tool.cooldown - dt).max(0.0);
+        tool.cooldown
+    };
+    if cooldown > 0.0
+        || !world
+            .resource::<ButtonInput<MouseButton>>()
+            .pressed(MouseButton::Left)
+    {
+        return;
+    }
+    let captured = world
+        .query_filtered::<(&Window, &CursorOptions), With<PrimaryWindow>>()
+        .iter(world)
+        .any(|(w, c)| w.focused && c.grab_mode != CursorGrabMode::None);
+    if !captured {
+        return;
+    }
+    let Some(camera) = world
+        .query_filtered::<&Transform, With<Player>>()
+        .iter(world)
+        .next()
+        .copied()
+    else {
+        return;
+    };
+    let (_, removed) =
+        microvox::edit::carve_ray(world, camera.translation, *camera.forward(), 30.0, 1.5);
+    world.resource_mut::<DestructionTool>().cooldown = 0.2;
+    if removed > 0 {
+        debug!("removed {removed} voxels");
     }
 }
 
@@ -262,5 +306,41 @@ mod tests {
             .press(KeyCode::KeyF);
         app.update();
         assert!(app.world().get::<Player>(camera).unwrap().fly);
+        // A click over the UI must not edit the world. Capturing the mouse
+        // then holding fire must run the same carve API as headless commands.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        *app.world_mut().get_mut::<Transform>(camera).unwrap() =
+            Transform::from_xyz(5.0, 3.0, 5.0).looking_at(Vec3::new(5.0, 0.0, 5.0), Vec3::Z);
+        let count = |app: &mut App| {
+            let handle = app
+                .world_mut()
+                .query::<&VoxelVolume>()
+                .iter(app.world())
+                .next()
+                .unwrap()
+                .model
+                .clone();
+            app.world()
+                .resource::<Assets<VoxModel>>()
+                .get(&handle)
+                .unwrap()
+                .voxel_count
+        };
+        let before = count(&mut app);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert_eq!(count(&mut app), before);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Right);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.update();
+        assert!(count(&mut app) < before);
     }
 }

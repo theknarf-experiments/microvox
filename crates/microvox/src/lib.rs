@@ -18,6 +18,7 @@
 mod chunk;
 mod clouds;
 pub mod day;
+pub mod edit;
 mod lighting_view;
 pub mod lights;
 pub mod offscreen;

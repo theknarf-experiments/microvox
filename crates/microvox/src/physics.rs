@@ -2,8 +2,7 @@
 //! mark solid volumes with [`VoxelCollider`]. Glass collides just like masonry.
 //! The world lives on the main thread; access it with `NonSend<VoxelPhysics>`.
 
-use bevy::asset::AssetEvent;
-use bevy::platform::collections::{HashMap, HashSet};
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 
@@ -33,13 +32,21 @@ fn step_world(physics: NonSend<VoxelPhysics>, time: Res<Time<Fixed>>) {
     physics.world.step(time.delta_secs(), 4);
 }
 
+struct BlockCollision {
+    shape: box3d::ShapeId,
+    // Box3D borrows mesh data until the shape is destroyed.
+    _mesh: box3d::Mesh,
+}
+
 struct VolumeCollision {
     body: box3d::BodyId,
-    // Box3D borrows mesh data until the body is destroyed.
-    _mesh: Option<box3d::Mesh>,
+    blocks: HashMap<IVec3, BlockCollision>,
     model: AssetId<VoxModel>,
-    origin: IVec3,
+    generation: u64,
+    revision: u64,
+    size: UVec3,
     voxel_size: f32,
+    origin: Vec3,
 }
 
 /// Owns Box3D and the backing storage for voxel collision meshes.
@@ -75,17 +82,13 @@ fn sync_colliders(
     volumes: Query<(Entity, &VoxelVolume, &GlobalTransform), With<VoxelCollider>>,
     models: Res<Assets<VoxModel>>,
     grid: Res<VoxelWorld>,
-    mut events: MessageReader<AssetEvent<VoxModel>>,
 ) {
-    let changed: HashSet<_> = events
-        .read()
-        .filter_map(|event| match event {
-            AssetEvent::Modified { id } | AssetEvent::Removed { id } => Some(*id),
-            _ => None,
-        })
-        .collect();
+    let physics = &mut *physics;
     physics.volumes.retain(|entity, collision| {
-        if volumes.contains(*entity) {
+        if volumes
+            .get(*entity)
+            .is_ok_and(|(_, volume, _)| models.contains(volume.model.id()))
+        {
             true
         } else {
             collision.body.destroy();
@@ -93,66 +96,101 @@ fn sync_colliders(
         }
     });
     for (entity, volume, transform) in &volumes {
-        let origin = (transform.translation() / grid.voxel_size)
-            .round()
-            .as_ivec3();
-        if physics.volumes.get(&entity).is_some_and(|old| {
-            old.model == volume.model.id()
-                && old.origin == origin
-                && old.voxel_size == grid.voxel_size
-                && !changed.contains(&old.model)
-        }) {
-            continue;
-        }
-        if let Some(old) = physics.volumes.remove(&entity) {
-            old.body.destroy();
-        }
         let Some(model) = models.get(&volume.model) else {
             continue;
         };
-        let started = std::time::Instant::now();
-        let (vertices, indices) = collision_surface(model, grid.voxel_size);
-        let mesh = if indices.is_empty() {
-            None
+        let origin = (transform.translation() / grid.voxel_size).round() * grid.voxel_size;
+        let reset = physics.volumes.get(&entity).is_none_or(|old| {
+            old.model != volume.model.id()
+                || old.generation != model.generation()
+                || old.revision > model.revision()
+                || old.size != model.size
+                || old.voxel_size != grid.voxel_size
+        });
+        if reset {
+            if let Some(old) = physics.volumes.remove(&entity) {
+                old.body.destroy();
+            }
+            let body = physics
+                .world
+                .spawn_body(box3d::BodyDef::static_at(to_box3d(origin)));
+            physics.volumes.insert(
+                entity,
+                VolumeCollision {
+                    body,
+                    blocks: HashMap::default(),
+                    model: volume.model.id(),
+                    generation: model.generation(),
+                    revision: 0,
+                    size: model.size,
+                    voxel_size: grid.voxel_size,
+                    origin,
+                },
+            );
+        }
+        let collision = physics.volumes.get_mut(&entity).unwrap();
+        // Translation changes move the existing body without remeshing.
+        if collision.origin != origin {
+            collision
+                .body
+                .set_transform(to_box3d(origin), box3d::Quat::IDENTITY);
+            collision.origin = origin;
+        }
+        if !reset && collision.revision == model.revision() {
+            continue;
+        }
+        let mut coords: Vec<_> = if reset {
+            model.block_coords().collect()
         } else {
-            Some(
-                box3d::Mesh::from_triangles_with_options(
-                    &vertices,
-                    &indices,
-                    None,
-                    box3d::MeshCreateOptions {
-                        weld_vertices: true,
-                        ..default()
-                    },
-                )
-                .expect("voxel collision mesh is valid"),
-            )
+            model
+                .dirty_chunks_since(collision.revision, IVec3::ZERO, 1)
+                .into_iter()
+                .collect()
         };
-        let body = physics.world.spawn_body(box3d::BodyDef::static_at(to_box3d(
-            origin.as_vec3() * grid.voxel_size,
-        )));
-        if let Some(mesh) = &mesh {
-            body.create_mesh(
-                mesh,
+        coords.sort_unstable_by_key(|p| (p.z, p.y, p.x));
+        let started = std::time::Instant::now();
+        let mut triangles = 0;
+        let count = coords.len();
+        for coord in coords {
+            if let Some(old) = collision.blocks.remove(&coord) {
+                old.shape.destroy(false);
+            }
+            let (vertices, indices) = collision_surfaces(model, grid.voxel_size, [coord]);
+            if indices.is_empty() {
+                continue;
+            }
+            triangles += indices.len() / 3;
+            let mesh = box3d::Mesh::from_triangles_with_options(
+                &vertices,
+                &indices,
+                None,
+                box3d::MeshCreateOptions {
+                    weld_vertices: true,
+                    ..default()
+                },
+            )
+            .expect("voxel collision mesh is valid");
+            let shape = collision.body.create_mesh(
+                &mesh,
                 box3d::Vec3::new(1.0, 1.0, 1.0),
                 box3d::ShapeDef::default(),
             );
+            collision
+                .blocks
+                .insert(coord, BlockCollision { shape, _mesh: mesh });
         }
-        info!(
-            "voxel collision: {} triangles in {:.2}s",
-            indices.len() / 3,
-            started.elapsed().as_secs_f32()
-        );
-        physics.volumes.insert(
-            entity,
-            VolumeCollision {
-                body,
-                _mesh: mesh,
-                model: volume.model.id(),
-                origin,
-                voxel_size: grid.voxel_size,
-            },
-        );
+        collision.revision = model.revision();
+        if reset {
+            info!(
+                "voxel collision: {triangles} triangles in {:.2}s",
+                started.elapsed().as_secs_f32()
+            );
+        } else {
+            debug!(
+                "voxel collision: updated {count} chunks in {:.3}s",
+                started.elapsed().as_secs_f32()
+            );
+        }
     }
 }
 
@@ -166,13 +204,22 @@ pub fn from_box3d(v: box3d::Vec3) -> Vec3 {
 
 /// Greedily merge coplanar exposed faces, independently of palette and render
 /// LOD. Padding removes hidden faces even across sparse block boundaries.
+#[cfg(test)]
 fn collision_surface(model: &VoxModel, voxel_size: f32) -> (Vec<box3d::Vec3>, Vec<u32>) {
+    let mut blocks: Vec<_> = model.block_coords().collect();
+    blocks.sort_unstable_by_key(|p| (p.z, p.y, p.x));
+    collision_surfaces(model, voxel_size, blocks)
+}
+
+fn collision_surfaces(
+    model: &VoxModel,
+    voxel_size: f32,
+    blocks: impl IntoIterator<Item = IVec3>,
+) -> (Vec<box3d::Vec3>, Vec<u32>) {
     const N: usize = BLOCK_SIZE as usize;
     const P: usize = N + 2;
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let mut blocks: Vec<_> = model.block_coords().collect();
-    blocks.sort_by_key(|p| (p.z, p.y, p.x));
     let mut solid = vec![false; P * P * P];
     let mut mask = [false; N * N];
     for block in blocks {
@@ -252,6 +299,84 @@ fn collision_surface(model: &VoxModel, voxel_size: f32) -> (Vec<box3d::Vec3>, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_walks_through_carved_wall_across_chunk_boundary() {
+        use bevy::asset::AssetApp;
+        use character::CharacterController;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin))
+            .init_asset::<VoxModel>()
+            .insert_resource(VoxelWorld::default())
+            .add_plugins(VoxelPhysicsPlugin);
+        let size = UVec3::new(96, 32, 96);
+        let mut cells = vec![0; (size.x * size.y * size.z) as usize];
+        for z in 0..96 {
+            for y in 0..32 {
+                for x in 0..96 {
+                    if y == 0 || (y < 28 && (z == 31 || z == 32)) {
+                        cells[(x + 96 * (y + 32 * z)) as usize] = 1;
+                    }
+                }
+            }
+        }
+        let handle = app
+            .world_mut()
+            .resource_mut::<Assets<VoxModel>>()
+            .add(VoxModel::from_dense(size, &cells, vec![]));
+        let volume = app
+            .world_mut()
+            .spawn((VoxelVolume::new(handle.clone()), VoxelCollider))
+            .id();
+        app.update();
+        let far_coord = IVec3::new(2, 0, 2);
+        let far_shape =
+            app.world().non_send::<VoxelPhysics>().volumes[&volume].blocks[&far_coord].shape;
+        let mut player = CharacterController::new(Vec3::new(4.8, 0.11, 2.0));
+        for _ in 0..120 {
+            player.step(
+                app.world().non_send::<VoxelPhysics>().world(),
+                Vec3::Z,
+                false,
+                false,
+                1.0 / 120.0,
+            );
+        }
+        assert!(
+            player.position.z < 2.85,
+            "walked through intact wall: {player:?}"
+        );
+        let ray_origin = Vec3::new(4.8, 1.4, 2.0);
+        let (hit, removed) = crate::edit::carve_ray(app.world_mut(), ray_origin, Vec3::Z, 4.0, 1.3);
+        assert!(hit.is_some() && removed > 0);
+        app.update();
+        let physics = app.world().non_send::<VoxelPhysics>();
+        assert_eq!(physics.volumes[&volume].blocks[&far_coord].shape, far_shape);
+        assert!(
+            physics
+                .world()
+                .cast_ray_closest(
+                    to_box3d(ray_origin),
+                    to_box3d(Vec3::Z * 4.0),
+                    box3d::QueryFilter::default()
+                )
+                .is_none()
+        );
+        assert!(crate::edit::raycast(app.world_mut(), ray_origin, Vec3::Z, 4.0).is_none());
+        for _ in 0..120 {
+            player.step(
+                app.world().non_send::<VoxelPhysics>().world(),
+                Vec3::Z,
+                false,
+                false,
+                1.0 / 120.0,
+            );
+        }
+        assert!(
+            player.position.z > 5.0 && player.grounded,
+            "could not walk through opening: {player:?}"
+        );
+    }
 
     #[test]
     fn merges_solid_blocks_and_removes_internal_faces() {

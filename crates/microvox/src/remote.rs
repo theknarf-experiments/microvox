@@ -13,6 +13,7 @@
 //! | `microvox/screenshot` | `{"path": "shot.png"}`                      | the path, written a frame later |
 //! | `microvox/record`     | `{"action": "start"|"stop", "dir": "..."}`   | the recording directory (needs `RecordingPlugin`; `dir` optional) |
 //! | `microvox/exit`       | none                                        | `true` |
+//! | `microvox/destruct`   | `{"center":[x,y,z],"radius":1.5}` or `{"origin":[x,y,z],"direction":[x,y,z],"radius":1.5,"range":30}` (omit ray for camera aim) | removed voxel count and ray hit |
 
 use bevy::diagnostic::{DiagnosticPath, DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
@@ -50,6 +51,7 @@ impl Plugin for RemoteControlPlugin {
                 .with_method_main("microvox/clouds", set_clouds)
                 .with_method_main("microvox/screenshot", screenshot)
                 .with_method_main("microvox/record", record)
+                .with_method_main("microvox/destruct", destruct)
                 .with_method_main("microvox/exit", exit),
             RemoteHttpPlugin::default().with_port(self.port),
         ));
@@ -241,4 +243,76 @@ fn record(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
 fn exit(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
     world.write_message(AppExit::Success);
     Ok(Value::Bool(true))
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct DestructParams {
+    center: Option<[f32; 3]>,
+    origin: Option<[f32; 3]>,
+    direction: Option<[f32; 3]>,
+    radius: f32,
+    range: f32,
+}
+
+impl Default for DestructParams {
+    fn default() -> Self {
+        Self {
+            center: None,
+            origin: None,
+            direction: None,
+            radius: 1.5,
+            range: 30.0,
+        }
+    }
+}
+
+fn destruct(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
+    let params: DestructParams = match params {
+        Some(_) => parse(params)?,
+        None => DestructParams::default(),
+    };
+    if !params.radius.is_finite()
+        || params.radius <= 0.0
+        || !params.range.is_finite()
+        || params.range <= 0.0
+    {
+        return Err(invalid_params(
+            "radius and range must be positive finite distances in metres",
+        ));
+    }
+    let (hit, removed) = if let Some(center) = params.center {
+        let center = Vec3::from_array(center);
+        if !center.is_finite() || params.origin.is_some() || params.direction.is_some() {
+            return Err(invalid_params("provide a finite center or a ray"));
+        }
+        (
+            None,
+            crate::edit::carve_sphere(world, center, params.radius),
+        )
+    } else {
+        let (origin, direction) = match (params.origin, params.direction) {
+            (Some(o), Some(d)) => (Vec3::from_array(o), Vec3::from_array(d)),
+            (None, None) => {
+                let mut cameras = world.query_filtered::<&Transform, (With<Camera3d>, Without<crate::VoxelLightingView>)>();
+                let camera = cameras
+                    .iter(world)
+                    .next()
+                    .ok_or_else(|| invalid_params("no camera to aim from"))?;
+                (camera.translation, *camera.forward())
+            }
+            _ => return Err(invalid_params("provide both origin and direction")),
+        };
+        if !origin.is_finite() || !direction.is_finite() || direction.length_squared() < 1e-12 {
+            return Err(invalid_params(
+                "ray must be finite with a nonzero direction",
+            ));
+        }
+        crate::edit::carve_ray(world, origin, direction, params.range, params.radius)
+    };
+    Ok(
+        json!({ "removed_voxels": removed, "hit": hit.map(|h| json!({
+        "position": h.position.to_array(), "voxel": h.voxel.to_array(), "distance": h.distance,
+    })) }),
+    )
 }

@@ -7,9 +7,12 @@
 //! but mostly empty scenes cost memory only where voxels exist.
 
 use bevy::asset::{AssetLoader, LoadContext, io::Reader};
-use bevy::platform::collections::HashMap;
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use core::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_MODEL: AtomicU64 = AtomicU64::new(1);
 
 /// Edge length of the sparse storage blocks. Equal to the render chunk size so
 /// chunks map 1:1 onto blocks.
@@ -46,9 +49,109 @@ pub struct VoxModel {
     pub voxel_count: usize,
     /// Occupied 32³ blocks keyed by block coordinate (`voxel >> 5`).
     blocks: HashMap<IVec3, Box<[u8; BLOCK_VOXELS]>>,
+    block_counts: HashMap<IVec3, usize>,
+    generation: u64,
+    revision: u64,
+    /// Latest edit per 8³ brick; retained so independent consumers can catch up.
+    edits: HashMap<IVec3, u64>,
 }
 
 impl VoxModel {
+    /// Version of the voxel contents. No-op edits leave this unchanged.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Change one cell inside the model's fixed bounds. Empty blocks are freed.
+    /// Returns false outside the grid or when the value already matches.
+    pub fn set(&mut self, pos: IVec3, value: u8) -> bool {
+        if pos.cmplt(IVec3::ZERO).any() || pos.cmpge(self.size.as_ivec3()).any() {
+            return false;
+        }
+        let previous = self.get(pos);
+        if previous == value {
+            return false;
+        }
+        let coord = pos >> 5;
+        self.blocks
+            .entry(coord)
+            .or_insert_with(|| Box::new([0; BLOCK_VOXELS]))[block_index(pos)] = value;
+        let count = self.block_counts.entry(coord).or_default();
+        if previous == 0 {
+            *count += 1;
+            self.voxel_count += 1;
+        }
+        if value == 0 {
+            *count -= 1;
+            self.voxel_count -= 1;
+        }
+        if *count == 0 {
+            self.blocks.remove(&coord);
+            self.block_counts.remove(&coord);
+        }
+        self.revision += 1;
+        self.edits
+            .insert(pos.div_euclid(IVec3::splat(8)), self.revision);
+        true
+    }
+
+    /// Remove cells whose centres lie inside a sphere, in model voxel units.
+    /// The grid bounds and palette are preserved, including when it becomes empty.
+    pub fn carve_sphere(&mut self, center: Vec3, radius: f32) -> usize {
+        if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return 0;
+        }
+        let min = (center - radius).floor().as_ivec3().max(IVec3::ZERO);
+        let max = (center + radius)
+            .ceil()
+            .as_ivec3()
+            .min(self.size.as_ivec3());
+        let mut removed = 0;
+        for z in min.z..max.z {
+            for y in min.y..max.y {
+                for x in min.x..max.x {
+                    let p = IVec3::new(x, y, z);
+                    if (p.as_vec3() + Vec3::splat(0.5)).distance_squared(center) <= radius * radius
+                        && self.set(p, 0)
+                    {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    /// Chunks touched by edits and by the consumer's padding, with a placement
+    /// offset in voxel units. Includes formerly occupied chunks and neighbours.
+    pub(crate) fn dirty_chunks_since(
+        &self,
+        revision: u64,
+        offset: IVec3,
+        margin: i32,
+    ) -> HashSet<IVec3> {
+        let mut result = HashSet::default();
+        for (&brick, &changed) in &self.edits {
+            if changed <= revision {
+                continue;
+            }
+            let min = (brick * 8 + offset - IVec3::splat(margin)).div_euclid(IVec3::splat(32));
+            let max = (brick * 8 + offset + IVec3::splat(7 + margin)).div_euclid(IVec3::splat(32));
+            for z in min.z..=max.z {
+                for y in min.y..=max.y {
+                    for x in min.x..=max.x {
+                        result.insert(IVec3::new(x, y, z));
+                    }
+                }
+            }
+        }
+        result
+    }
+
     /// Voxel value at `pos`, or `0` when outside the grid or in an empty block.
     #[inline]
     pub fn get(&self, pos: IVec3) -> u8 {
@@ -111,7 +214,9 @@ impl VoxModel {
         let transmittance = (0..256u32)
             .map(|i| if i + 1 >= glass_start { 1.0 } else { 0.0 })
             .collect();
-        builder.finish(palette, transmittance, glass_start)
+        let mut model = builder.finish(palette, transmittance, glass_start);
+        model.size = size;
+        model
     }
 
     /// Builds a model from parsed `.vox` data.
@@ -260,6 +365,11 @@ impl Builder {
     }
 
     fn finish(self, palette: Vec<[f32; 4]>, transmittance: Vec<f32>, glass_start: u32) -> VoxModel {
+        let block_counts = self
+            .blocks
+            .iter()
+            .map(|(&p, b)| (p, b.iter().filter(|&&v| v != 0).count()))
+            .collect();
         VoxModel {
             size: if self.count == 0 {
                 UVec3::ZERO
@@ -271,6 +381,10 @@ impl Builder {
             glass_start,
             voxel_count: self.count,
             blocks: self.blocks,
+            block_counts,
+            generation: NEXT_MODEL.fetch_add(1, Ordering::Relaxed),
+            revision: 0,
+            edits: HashMap::default(),
         }
     }
 }
@@ -399,6 +513,33 @@ impl AssetLoader for VoxLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_preserve_bounds_counts_and_independent_dirty_readers() {
+        let mut model = VoxModel::from_dense(UVec3::new(64, 2, 2), &[0; 256], vec![]);
+        assert!(model.set(IVec3::new(31, 1, 1), 1));
+        assert!(model.set(IVec3::new(32, 1, 1), 2));
+        assert_eq!(model.voxel_count, 2);
+        let revision = model.revision();
+        assert!(!model.set(IVec3::new(32, 1, 1), 2));
+        assert!(!model.set(IVec3::new(-1, 0, 0), 1));
+        assert_eq!(model.revision(), revision);
+        let dirty = model.dirty_chunks_since(0, IVec3::ZERO, 4);
+        assert!(dirty.contains(&IVec3::ZERO) && dirty.contains(&IVec3::X));
+        assert_eq!(dirty, model.dirty_chunks_since(0, IVec3::ZERO, 4));
+        assert_eq!(model.carve_sphere(Vec3::new(32.0, 1.5, 1.5), 2.0), 2);
+        assert_eq!(model.voxel_count, 0);
+        assert_eq!(model.block_coords().count(), 0);
+        assert_eq!(model.size, UVec3::new(64, 2, 2));
+        assert!(
+            !model
+                .dirty_chunks_since(revision, IVec3::ZERO, 1)
+                .is_empty()
+        );
+        assert_eq!(model.carve_sphere(Vec3::ZERO, f32::NAN), 0);
+        assert!(model.set(IVec3::new(63, 1, 1), 1));
+        assert_eq!(model.voxel_count, 1);
+    }
     use dot_vox::{Dict, DotVoxData, Frame, Model, SceneNode, ShapeModel, Size, Voxel};
 
     fn data(models: Vec<Model>, scenes: Vec<SceneNode>) -> DotVoxData {

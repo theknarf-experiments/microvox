@@ -6,6 +6,8 @@ Usage:
   microvox-ctl.py [--port N] wait [--timeout S]          wait until all volumes are ready
   microvox-ctl.py [--port N] camera X Y Z [--look-at X Y Z]
   microvox-ctl.py [--port N] screenshot PATH [--timeout S]
+  microvox-ctl.py [--port N] destruct [--radius M] [--range M]
+                                                         carve where the camera aims
   microvox-ctl.py [--port N] fly X Y Z --to X Y Z --look-at X Y Z [--seconds S] [--steps N] [--shot PATH]
                                                          move the camera like a player and screenshot on arrival
   microvox-ctl.py [--port N] clouds [--on|--off] [--coverage C] [--wind X Z] [--offset X Y Z]
@@ -94,6 +96,12 @@ def main():
     p.add_argument("--coverage", type=float)
     p.add_argument("--wind", type=float, nargs=2)
     p.add_argument("--offset", type=float, nargs=3)
+    p = sub.add_parser("destruct", help="carve voxels at the camera aim or an explicit world-space sphere/ray")
+    p.add_argument("--center", type=float, nargs=3)
+    p.add_argument("--origin", type=float, nargs=3)
+    p.add_argument("--direction", type=float, nargs=3)
+    p.add_argument("--radius", type=float, default=1.5)
+    p.add_argument("--range", type=float, default=30.0)
     p = sub.add_parser("record")
     p.add_argument("action", choices=["start", "stop"])
     p.add_argument("--dir")
@@ -116,6 +124,15 @@ def main():
         if args.look_at:
             params["look_at"] = args.look_at
         result = rpc(args.port, "microvox/camera", params)
+    elif args.command == "destruct":
+        if bool(args.origin) != bool(args.direction) or (args.center and args.origin):
+            parser.error("provide --center, both --origin and --direction, or neither to use the camera")
+        params = {"radius": args.radius, "range": args.range}
+        for name in ("center", "origin", "direction"):
+            value = getattr(args, name)
+            if value is not None:
+                params[name] = value
+        result = rpc(args.port, "microvox/destruct", params)
     elif args.command == "fly":
         # What a moving player sees: the camera steps along a straight path
         # and the screenshot is requested the moment it arrives.

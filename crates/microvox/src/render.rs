@@ -44,7 +44,7 @@
 
 use std::sync::Arc;
 
-use bevy::asset::{AssetEvent, embedded_asset, load_embedded_asset};
+use bevy::asset::{embedded_asset, load_embedded_asset};
 use bevy::camera::{MainPassResolutionOverride, Viewport};
 use bevy::color::LinearRgba;
 use bevy::core_pipeline::core_3d::{
@@ -55,7 +55,6 @@ use bevy::core_pipeline::mip_generation::experimental::depth::{
 };
 use bevy::core_pipeline::prepass::node::early_prepass;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
-use bevy::ecs::message::MessageReader;
 use bevy::material::descriptor::{MeshPipelineDescriptor, MeshState, TaskState};
 use bevy::pbr::{
     ExtractedDirectionalLight, ExtractedPointLight, MeshPipeline, MeshPipelineKey,
@@ -246,8 +245,14 @@ const VOXEL_FLAG_SUN_SHADOWS: u32 = 1;
 
 /// A model split into world-aligned chunks, plus the palette its voxels index
 /// into. Chunk coordinates are relative to the volume's chunk base.
+#[derive(Clone)]
 struct ChunkedModel {
-    chunks: Vec<ChunkData>,
+    chunks: Vec<Arc<ChunkData>>,
+    generation: u64,
+    revision: u64,
+    size: UVec3,
+    glass: bool,
+    glass_start: u32,
     /// Linear colour per entry; the fourth component is the emission
     /// strength for opaque entries and minus the transmittance for glass
     /// entries (negative, so the opaque passes read no emission from a
@@ -349,7 +354,7 @@ impl Plugin for VoxelRenderPlugin {
                 ExtractComponentPlugin::<VoxelLightingView>::default(),
                 CloudPlugin,
             ))
-            .add_systems(PostUpdate, chunk_volumes)
+            .add_systems(PostUpdate, chunk_volumes.after(TransformSystems::Propagate))
             .add_systems(Startup, raise_cluster_capacity)
             .add_systems(
                 PostUpdate,
@@ -438,56 +443,97 @@ impl Plugin for VoxelRenderPlugin {
 /// Chunks placed models when they load, change or move to a new position
 /// within a chunk, and drops the chunks of removed models.
 fn chunk_volumes(
-    mut events: MessageReader<AssetEvent<VoxModel>>,
     models: Res<Assets<VoxModel>>,
     voxel_world: Res<VoxelWorld>,
     volumes: Query<(&VoxelVolume, &GlobalTransform)>,
     mut chunked: ResMut<ChunkedModels>,
 ) {
-    for event in events.read() {
-        if let AssetEvent::Modified { id }
-        | AssetEvent::Removed { id }
-        | AssetEvent::Unused { id } = event
-        {
-            chunked.0.retain(|(model, _), _| model != id);
-        }
-    }
+    let mut used: bevy::platform::collections::HashSet<ChunkKey> = Default::default();
     for (volume, transform) in &volumes {
         let (key, _) = chunk_placement(volume, voxel_world.voxel_offset(transform));
-        if chunked.0.contains_key(&key) {
+        if !used.insert(key) {
             continue;
         }
         let Some(model) = models.get(key.0) else {
             continue;
         };
-        let chunks = chunk_model_with(model, key.1, voxel_world.glass);
-        let max_faces = chunks
-            .iter()
-            .map(|c| c.face_count.max(c.glass_face_count))
-            .max()
-            .unwrap_or(0);
-        let limit = 1024 * FACES_PER_MESH_WORKGROUP;
-        if max_faces > limit {
-            warn!(
-                "voxel model {:?} has a chunk with {max_faces} faces, above the {limit} this \
-                 renderer can dispatch per chunk; some faces will be dropped",
-                key.0
-            );
-        }
-        let mut palette = [[0.0; 4]; 256];
-        for (dst, src) in palette.iter_mut().zip(&model.palette) {
-            *dst = *src;
-        }
-        if voxel_world.glass {
-            let first = (model.glass_start as usize).saturating_sub(1);
-            for (entry, &t) in palette.iter_mut().zip(&model.transmittance).skip(first) {
-                entry[3] = -t;
-            }
-        }
-        chunked
-            .0
-            .insert(key, Arc::new(ChunkedModel { chunks, palette }));
+        let updated = update_chunked(chunked.0.get(&key), model, key.1, voxel_world.glass);
+        chunked.0.insert(key, updated);
     }
+    chunked
+        .0
+        .retain(|key, _| used.contains(key) && models.contains(key.0));
+}
+
+/// Share unchanged chunks with the previous render snapshot, keeping their GPU
+/// slots resident while edits replace just the affected chunks and padding.
+fn update_chunked(
+    old: Option<&Arc<ChunkedModel>>,
+    model: &VoxModel,
+    offset: IVec3,
+    glass: bool,
+) -> Arc<ChunkedModel> {
+    let mut palette = [[0.0; 4]; 256];
+    for (dst, src) in palette.iter_mut().zip(&model.palette) {
+        *dst = *src;
+    }
+    if glass {
+        let first = (model.glass_start as usize).saturating_sub(1);
+        for (entry, &t) in palette.iter_mut().zip(&model.transmittance).skip(first) {
+            entry[3] = -t;
+        }
+    }
+    let old = old.filter(|old| {
+        old.generation == model.generation()
+            && old.revision <= model.revision()
+            && old.palette == palette
+            && old.glass == glass
+            && old.size == model.size
+            && old.glass_start == model.glass_start
+    });
+    if let Some(old) = old
+        && old.revision == model.revision()
+    {
+        return old.clone();
+    }
+    let mut chunks = if let Some(old) = old {
+        // Four voxels cover the coarsest mip's padding ring.
+        let dirty = model.dirty_chunks_since(old.revision, offset, 4);
+        let mut chunks: Vec<_> = old
+            .chunks
+            .iter()
+            .filter(|c| !dirty.contains(&c.coord))
+            .cloned()
+            .collect();
+        chunks.extend(
+            crate::chunk::chunk_coords(model, offset, glass, dirty)
+                .into_iter()
+                .map(Arc::new),
+        );
+        chunks
+    } else {
+        chunk_model_with(model, offset, glass)
+            .into_iter()
+            .map(Arc::new)
+            .collect()
+    };
+    chunks.sort_unstable_by_key(|c| (c.coord.z, c.coord.y, c.coord.x));
+    let limit = 1024 * FACES_PER_MESH_WORKGROUP;
+    if chunks
+        .iter()
+        .any(|c| c.face_count.max(c.glass_face_count) > limit)
+    {
+        warn!("voxel chunk exceeds the {limit} face dispatch limit; some faces will be dropped");
+    }
+    Arc::new(ChunkedModel {
+        chunks,
+        palette,
+        generation: model.generation(),
+        revision: model.revision(),
+        size: model.size,
+        glass,
+        glass_start: model.glass_start,
+    })
 }
 
 // --- Extract ---------------------------------------------------------------
@@ -584,7 +630,6 @@ const SLOT_GRANULARITY: u32 = 256;
 /// changes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SlotKey {
-    model: usize,
     chunk: usize,
     palette_offset: u32,
 }
@@ -661,10 +706,9 @@ fn prepare_voxel_scene(
     for volume in &extracted.0 {
         let palette_offset = palette.len() as u32;
         palette.extend_from_slice(&volume.model.palette);
-        for (index, chunk) in volume.model.chunks.iter().enumerate() {
+        for chunk in &volume.model.chunks {
             let slot_key = SlotKey {
-                model: Arc::as_ptr(&volume.model) as usize,
-                chunk: index,
+                chunk: Arc::as_ptr(chunk) as usize,
                 palette_offset,
             };
             desired.insert(volume.chunk_base + chunk.coord, (slot_key, chunk));
@@ -2953,6 +2997,118 @@ fn draw_voxel_glass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "physics")]
+    #[test]
+    #[ignore = "requires assets/scenes/bistro.vox; run explicitly after scenes:voxelize"]
+    fn bistro_carve_updates_render_and_collision_locally() {
+        use crate::physics::{VoxelCollider, VoxelPhysics, VoxelPhysicsPlugin, box3d, to_box3d};
+        use bevy::asset::AssetApp;
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/scenes/bistro.vox"
+        );
+        let model = VoxModel::from_dot_vox(&dot_vox::load(path).unwrap()).unwrap();
+        let before = update_chunked(None, &model, IVec3::ZERO, true);
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), TransformPlugin))
+            .init_asset::<VoxModel>()
+            .insert_resource(VoxelWorld::default())
+            .add_plugins(VoxelPhysicsPlugin);
+        let handle = app
+            .world_mut()
+            .resource_mut::<Assets<VoxModel>>()
+            .add(model);
+        app.world_mut()
+            .spawn((VoxelVolume::new(handle.clone()), VoxelCollider));
+        app.update();
+        let eye = Vec3::new(82.0, 6.715, 88.0);
+        let direction = Vec3::NEG_X;
+        let hit =
+            crate::edit::raycast(app.world_mut(), eye, direction, 30.0).expect("bistro facade");
+        let ray_start = hit.position - direction * 0.8;
+        let ray_delta = direction * 1.6;
+        assert!(
+            app.world()
+                .non_send::<VoxelPhysics>()
+                .world()
+                .cast_ray_closest(
+                    to_box3d(ray_start),
+                    to_box3d(ray_delta),
+                    box3d::QueryFilter::default()
+                )
+                .is_some()
+        );
+        let started = std::time::Instant::now();
+        let (_, removed) = crate::edit::carve_ray(app.world_mut(), eye, direction, 30.0, 1.5);
+        assert!(removed > 0);
+        app.update();
+        let model = app
+            .world()
+            .resource::<Assets<VoxModel>>()
+            .get(&handle)
+            .unwrap();
+        let after = update_chunked(Some(&before), model, IVec3::ZERO, true);
+        let kept = after
+            .chunks
+            .iter()
+            .filter(|c| before.chunks.iter().any(|old| Arc::ptr_eq(c, old)))
+            .count();
+        let rebuilt = after.chunks.len() - kept;
+        assert!(
+            rebuilt > 0 && rebuilt < before.chunks.len() / 4,
+            "rebuilt {rebuilt} of {} chunks",
+            before.chunks.len()
+        );
+        assert_eq!(
+            after.chunks,
+            update_chunked(None, model, IVec3::ZERO, true).chunks
+        );
+        assert!(
+            app.world()
+                .non_send::<VoxelPhysics>()
+                .world()
+                .cast_ray_closest(
+                    to_box3d(ray_start),
+                    to_box3d(ray_delta),
+                    box3d::QueryFilter::default()
+                )
+                .is_none()
+        );
+        assert!(crate::edit::raycast(app.world_mut(), ray_start, direction, 1.6).is_none());
+        eprintln!(
+            "Bistro carve at {:?}: removed {removed} voxels, rebuilt {rebuilt} render chunks, preserved {kept}; edit/check {:.2}s",
+            hit.position,
+            started.elapsed().as_secs_f32()
+        );
+    }
+
+    #[test]
+    fn incremental_edits_match_full_chunks_and_keep_unchanged_gpu_keys() {
+        for offset in [IVec3::ZERO, IVec3::new(7, 3, 1)] {
+            let mut model =
+                VoxModel::from_dense(UVec3::new(96, 8, 8), &vec![1; 96 * 8 * 8], vec![]);
+            let before = update_chunked(None, &model, offset, true);
+            assert!(Arc::ptr_eq(
+                &before,
+                &update_chunked(Some(&before), &model, offset, true)
+            ));
+            model.carve_sphere(Vec3::new(32.0, 4.0, 4.0), 3.0);
+            let after = update_chunked(Some(&before), &model, offset, true);
+            let full = update_chunked(None, &model, offset, true);
+            assert_eq!(after.chunks, full.chunks);
+            let far = before.chunks.iter().find(|c| c.coord.x == 2).unwrap();
+            let preserved = after.chunks.iter().find(|c| c.coord == far.coord).unwrap();
+            assert!(Arc::ptr_eq(far, preserved), "unmodified chunk was rebuilt");
+            // Remove an entire block; its old geometry and neighbour padding must disappear.
+            model.carve_sphere(Vec3::new(48.0, 4.0, 4.0), 18.0);
+            let removed = update_chunked(Some(&after), &model, offset, true);
+            assert_eq!(
+                removed.chunks,
+                update_chunked(None, &model, offset, true).chunks
+            );
+        }
+    }
 
     #[test]
     fn faces_pack_as_sixteen_bit_direction_pairs() {

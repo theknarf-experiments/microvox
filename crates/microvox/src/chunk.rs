@@ -72,7 +72,7 @@ pub const FACE_DIRECTIONS: [IVec3; 6] = [
 ];
 
 /// One 32³ chunk of a model, ready for upload.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkData {
     /// World chunk coordinate (units of [`CHUNK_SIZE`] voxels), relative to
     /// the offset the model was chunked at.
@@ -132,7 +132,6 @@ pub fn chunk_model_at(model: &VoxModel, offset: IVec3) -> Vec<ChunkData> {
 /// see-through (`glass`) or treating them as opaque voxels.
 pub fn chunk_model_with(model: &VoxModel, offset: IVec3, glass: bool) -> Vec<ChunkData> {
     const _: () = assert!(CHUNK_SIZE == crate::vox::BLOCK_SIZE);
-    let glass_start = if glass { model.glass_start } else { NO_GLASS };
     let size = IVec3::splat(CHUNK_SIZE as i32);
     let mut coords: Vec<IVec3> = Vec::new();
     for block in model.block_coords() {
@@ -148,6 +147,18 @@ pub fn chunk_model_with(model: &VoxModel, offset: IVec3, glass: bool) -> Vec<Chu
     }
     coords.sort_unstable_by_key(|c| (c.z, c.y, c.x));
     coords.dedup();
+    chunk_coords(model, offset, glass, coords)
+}
+
+/// Rebuild only these world-aligned chunk coordinates (including padding/LOD).
+pub(crate) fn chunk_coords(
+    model: &VoxModel,
+    offset: IVec3,
+    glass: bool,
+    coords: impl IntoIterator<Item = IVec3>,
+) -> Vec<ChunkData> {
+    let glass_start = if glass { model.glass_start } else { NO_GLASS };
+    let size = IVec3::splat(CHUNK_SIZE as i32);
     let mut chunks = Vec::new();
     let mut scratch = Scratch::new();
     for coord in coords {
