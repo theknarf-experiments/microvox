@@ -42,6 +42,8 @@
 //! plus the block's reflection behind a Fresnel term and the point lights'
 //! highlights. The opaque depth itself is never written by the glass passes.
 
+mod objects;
+
 use std::sync::Arc;
 
 use bevy::asset::{embedded_asset, load_embedded_asset};
@@ -345,6 +347,8 @@ impl Plugin for VoxelRenderPlugin {
         embedded_asset!(app, "shaders/voxel_lighting.wesl");
         embedded_asset!(app, "shaders/voxel_probe.wesl");
         embedded_asset!(app, "shaders/voxel_glass.wesl");
+        embedded_asset!(app, "shaders/voxel_object.wesl");
+        embedded_asset!(app, "shaders/voxel_object_trace.wesl");
 
         app.init_resource::<ChunkedModels>()
             .init_resource::<VoxelWorld>()
@@ -374,12 +378,18 @@ impl Plugin for VoxelRenderPlugin {
         render_app
             .init_resource::<ExtractedVolumes>()
             .init_resource::<VoxelGpuScene>()
+            .init_resource::<objects::ExtractedObjects>()
+            .init_resource::<objects::ObjectScene>()
             .add_systems(RenderStartup, init_voxel_pipelines)
-            .add_systems(ExtractSchedule, extract_volumes)
+            .add_systems(ExtractSchedule, (extract_volumes, objects::extract_objects))
             .add_systems(
                 Render,
                 (
-                    (prepare_voxel_scene, prepare_light_cache)
+                    (
+                        prepare_voxel_scene,
+                        objects::prepare_objects,
+                        prepare_light_cache,
+                    )
                         .chain()
                         .in_set(RenderSystems::PrepareResources),
                     queue_voxel_pipelines.in_set(RenderSystems::Queue),
@@ -420,6 +430,16 @@ impl Plugin for VoxelRenderPlugin {
                         .after(draw_voxel_gbuffer_late)
                         .before(draw_voxel_restir)
                         .before(draw_voxel_lighting),
+                    objects::draw_opaque
+                        .after(draw_voxel_lighting)
+                        .after(main_opaque_pass_3d)
+                        .before(main_transparent_pass_3d),
+                    objects::draw_gbuffer
+                        .after(draw_voxel_gbuffer_early)
+                        .after(draw_voxel_gbuffer_late)
+                        .before(draw_voxel_shadow_mask)
+                        .before(draw_voxel_restir)
+                        .before(main_opaque_pass_3d),
                     draw_voxel_lighting
                         .after(draw_voxel_shadow_mask)
                         .after(draw_voxel_restir)
@@ -984,6 +1004,12 @@ enum CameraPipeline {
     Restir,
     /// Fullscreen shading pass; the flag reads the shadow mask.
     Lighting(bool),
+    ObjectGBuffer,
+    Object {
+        glass: bool,
+        shadows: bool,
+        reflections: bool,
+    },
     /// Fullscreen pass tracing a lighting view's depth and G-buffer.
     Probe,
     /// Mesh pipeline tracing the glass faces' reflections at half
@@ -992,7 +1018,10 @@ enum CameraPipeline {
     /// Mesh pipeline drawing the glass faces over the lit image, tracing
     /// reflections through the voxel world and refracting what shows
     /// through the panes when the flags say so.
-    Glass { reflections: bool, refraction: bool },
+    Glass {
+        reflections: bool,
+        refraction: bool,
+    },
 }
 
 #[derive(Resource)]
@@ -1025,6 +1054,8 @@ struct VoxelPipelines {
     shadow: Handle<Shader>,
     restir: Handle<Shader>,
     lighting: Handle<Shader>,
+    object: Handle<Shader>,
+    _object_trace: Handle<Shader>,
     probe: Handle<Shader>,
     glass: Handle<Shader>,
     /// Compute passes over the queued rays: bin scan, scatter into bins,
@@ -1064,6 +1095,7 @@ fn init_voxel_pipelines(
                 storage_buffer_read_only_sized(false, None),
                 texture_2d(TextureSampleType::Float { filterable: false }),
                 storage_buffer_sized(false, None),
+                storage_buffer_read_only_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
@@ -1157,6 +1189,11 @@ fn init_voxel_pipelines(
         &BindGroupLayoutEntries::with_indices(
             ShaderStages::FRAGMENT,
             (
+                (0, storage_buffer_read_only_sized(false, None)),
+                (1, storage_buffer_read_only_sized(false, None)),
+                (2, storage_buffer_read_only_sized(false, None)),
+                (8, texture_2d(TextureSampleType::Float { filterable: true })),
+                (9, sampler(SamplerBindingType::Filtering)),
                 (3, uniform_buffer_sized(false, None)),
                 (4, texture_depth_2d()),
                 (5, texture_2d(TextureSampleType::Float { filterable: true })),
@@ -1218,11 +1255,16 @@ fn init_voxel_pipelines(
         load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_probe.wesl");
     let glass: Handle<Shader> =
         load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_glass.wesl");
+    let _object_trace: Handle<Shader> =
+        load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_object_trace.wesl");
+    let object: Handle<Shader> =
+        load_embedded_asset!(asset_server.as_ref(), "shaders/voxel_object.wesl");
     let compute = |label: &'static str, entry_point: &'static str| {
         pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
             label: Some(label.into()),
             layout: vec![layout.clone(), trace_layout.clone()],
             shader: trace_shader.clone(),
+            shader_defs: vec!["OBJECT_TRACE_COMPUTE".into()],
             entry_point: Some(entry_point.into()),
             ..default()
         })
@@ -1246,6 +1288,8 @@ fn init_voxel_pipelines(
         shadow,
         restir,
         lighting,
+        object,
+        _object_trace,
         probe,
         glass,
         scan,
@@ -1283,6 +1327,8 @@ struct VoxelViewPipelines {
     restir: CachedRenderPipelineId,
     /// Shading pass over the pixels the G-buffer passes wrote.
     lighting: CachedRenderPipelineId,
+    objects: CachedRenderPipelineId,
+    object_gbuffer: CachedRenderPipelineId,
     /// Traced depth and G-buffer, drawn instead of the mesh passes by
     /// lighting views.
     probe: Option<CachedRenderPipelineId>,
@@ -1297,6 +1343,7 @@ struct GlassPipelines {
     /// The half-resolution reflection pass; none without reflections.
     reflect: Option<CachedRenderPipelineId>,
     colour: CachedRenderPipelineId,
+    objects: CachedRenderPipelineId,
 }
 
 /// Reflection texture format: the radiance along a block's reflected ray
@@ -1451,6 +1498,7 @@ fn prepare_light_cache(
     mut cache: Option<ResMut<VoxelLightCache>>,
     lighting: Res<VoxelLighting>,
     scene: Res<VoxelGpuScene>,
+    objects: Res<objects::ObjectScene>,
     point_lights: Query<(Entity, &ExtractedPointLight)>,
     suns: Query<&ExtractedDirectionalLight>,
     cameras: Query<&ExtractedCamera, CameraViewFilter>,
@@ -1487,7 +1535,7 @@ fn prepare_light_cache(
         && cache.generation == scene.generation
         && !cache.lights.differs(&lights)
     {
-        cache.lights_moving = cache.lights.moving(&lights);
+        cache.lights_moving = cache.lights.moving(&lights) || objects.moving;
         // Keep the snapshot current for the lights now in view.
         if cache.lights != lights {
             cache.lights = lights;
@@ -1566,6 +1614,7 @@ fn queue_voxel_pipelines(
                 shadow,
                 restir,
                 lighting,
+                object,
                 probe,
                 glass,
                 by_key,
@@ -1808,6 +1857,80 @@ fn queue_voxel_pipelines(
                             zero_initialize_workgroup_memory: false,
                         })
                     }
+                    CameraPipeline::ObjectGBuffer => {
+                        pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+                            label: Some("microvox_object_gbuffer".into()),
+                            layout: vec![
+                                view_layout.main_layout.clone(),
+                                view_layout.binding_array_layout.clone(),
+                            ],
+                            vertex: objects::vertex_state(object.clone(), shader_defs.clone()),
+                            fragment: Some(FragmentState {
+                                shader: object.clone(),
+                                shader_defs,
+                                entry_point: Some("gbuffer_fragment".into()),
+                                targets: vec![Some(ColorTargetState {
+                                    format: GBUFFER_FORMAT,
+                                    blend: None,
+                                    write_mask: ColorWrites::ALL,
+                                })],
+                                ..default()
+                            }),
+                            primitive: PrimitiveState {
+                                cull_mode: Some(Face::Back),
+                                ..default()
+                            },
+                            depth_stencil: Some(depth_stencil_state()),
+                            multisample,
+                            ..default()
+                        })
+                    }
+                    CameraPipeline::Object {
+                        glass,
+                        shadows,
+                        reflections,
+                    } => {
+                        if shadows {
+                            shader_defs.push("SUN_SHADOWS".into());
+                        }
+                        if reflections {
+                            shader_defs.push("GLASS_REFLECTIONS".into());
+                        }
+                        pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+                            label: Some("microvox_object_pipeline".into()),
+                            layout: vec![
+                                view_layout.main_layout.clone(),
+                                view_layout.binding_array_layout.clone(),
+                                layout.clone(),
+                                if glass {
+                                    glass_inputs_layout.clone()
+                                } else {
+                                    lighting_inputs_layout.clone()
+                                },
+                            ],
+                            vertex: objects::vertex_state(object.clone(), shader_defs.clone()),
+                            fragment: Some(FragmentState {
+                                shader: object.clone(),
+                                shader_defs,
+                                entry_point: Some(
+                                    if glass { "glass_fragment" } else { "fragment" }.into(),
+                                ),
+                                targets: vec![Some(ColorTargetState {
+                                    format: key.target_format(),
+                                    blend: None,
+                                    write_mask: ColorWrites::ALL,
+                                })],
+                                ..default()
+                            }),
+                            primitive: PrimitiveState {
+                                cull_mode: Some(Face::Back),
+                                ..default()
+                            },
+                            depth_stencil: Some(depth_stencil_state()),
+                            multisample,
+                            ..default()
+                        })
+                    }
                     CameraPipeline::Lighting(sun_shadows) => {
                         if sun_shadows {
                             shader_defs.push("SUN_SHADOWS".into());
@@ -1817,6 +1940,7 @@ fn queue_voxel_pipelines(
                             layout: vec![
                                 view_layout.main_layout.clone(),
                                 view_layout.binding_array_layout.clone(),
+                                layout.clone(),
                                 lighting_inputs_layout.clone(),
                             ],
                             vertex: fullscreen.to_vertex_state(),
@@ -1854,9 +1978,20 @@ fn queue_voxel_pipelines(
                 .then(|| pipeline_for(CameraPipeline::ShadowMask)),
             restir: pipeline_for(CameraPipeline::Restir),
             lighting: pipeline_for(CameraPipeline::Lighting(lighting.sun_shadows)),
+            object_gbuffer: pipeline_for(CameraPipeline::ObjectGBuffer),
+            objects: pipeline_for(CameraPipeline::Object {
+                glass: false,
+                shadows: lighting.sun_shadows,
+                reflections: lighting.glass_reflections,
+            }),
             probe: lighting_view.then(|| pipeline_for(CameraPipeline::Probe)),
             glass: (voxel_world.glass && lighting.glass_pass && !lighting_view).then(|| {
                 GlassPipelines {
+                    objects: pipeline_for(CameraPipeline::Object {
+                        glass: true,
+                        shadows: lighting.sun_shadows,
+                        reflections: lighting.glass_reflections,
+                    }),
                     reflect: lighting
                         .glass_reflections
                         .then(|| pipeline_for(CameraPipeline::GlassReflect)),
@@ -2066,6 +2201,7 @@ fn prepare_voxel_view_bind_groups(
     pipeline_cache: Res<PipelineCache>,
     pipelines: Res<VoxelPipelines>,
     scene: Res<VoxelGpuScene>,
+    objects: Res<objects::ObjectScene>,
     voxel_world: Res<VoxelWorld>,
     lighting: Res<VoxelLighting>,
 ) {
@@ -2087,6 +2223,9 @@ fn prepare_voxel_view_bind_groups(
         &scene.active_slots,
     )
     else {
+        return;
+    };
+    let Some(occluders) = &objects.occluders else {
         return;
     };
     let max_mesh_workgroups = render_device.limits().max_mesh_workgroup_total_count;
@@ -2159,6 +2298,7 @@ fn prepare_voxel_view_bind_groups(
                 active_slots.as_entire_binding(),
                 bits.as_entire_binding(),
                 group_table.as_entire_binding(),
+                occluders.as_entire_binding(),
             )),
         );
         commands
@@ -2177,6 +2317,7 @@ struct VoxelViewInputs {
     restir_radiance: CachedTexture,
     shadow_inputs: BindGroup,
     lighting_inputs: BindGroup,
+    object_lighting_inputs: BindGroup,
     restir_inputs: BindGroup,
     trace_inputs: BindGroup,
     /// What the glass passes read and write, for a view that draws glass.
@@ -2280,6 +2421,7 @@ fn prepare_voxel_view_inputs(
     light_cache: Res<VoxelLightCache>,
     voxel_world: Res<VoxelWorld>,
     scene: Res<VoxelGpuScene>,
+    objects: Res<objects::ObjectScene>,
     suns: Query<&ExtractedDirectionalLight>,
     cloud_textures: Res<CloudTextures>,
     mut texture_cache: ResMut<TextureCache>,
@@ -2426,6 +2568,27 @@ fn prepare_voxel_view_inputs(
             TextureUsages::RENDER_ATTACHMENT,
         );
         let depth_view = &depth.attachment.texture.default_view;
+        // Object surfaces write the main depth. Their shared lighting code
+        // never reads depth, but binding it would still create a GPU usage conflict.
+        let object_depth = texture(
+            "microvox_object_dummy_depth",
+            CORE_3D_DEPTH_FORMAT,
+            extent(UVec2::ONE),
+            TextureUsages::TEXTURE_BINDING,
+        );
+        let object_lighting_inputs = render_device.create_bind_group(
+            "microvox_object_lighting_inputs",
+            &pipeline_cache.get_bind_group_layout(&pipelines.lighting_inputs_layout),
+            &BindGroupEntries::sequential((
+                &gbuffer.default_view,
+                &object_depth.default_view,
+                &shadow.default_view,
+                light_cache.keys.as_entire_binding(),
+                params.as_entire_binding(),
+                &cloud_textures.shadow,
+                &cloud_textures.shadow_sampler,
+            )),
+        );
         let restir_inputs = render_device.create_bind_group(
             "microvox_restir_inputs",
             &pipeline_cache.get_bind_group_layout(&pipelines.restir_inputs_layout),
@@ -2477,8 +2640,10 @@ fn prepare_voxel_view_inputs(
         // Only for views that draw glass (the same condition as the
         // pipelines, and a scene with glass in it): the lit image copy is
         // as large as the view.
-        let draws_glass =
-            scene.has_glass && voxel_world.glass && lighting.glass_pass && !is_lighting_view;
+        let draws_glass = (scene.has_glass || objects.has_glass)
+            && voxel_world.glass
+            && lighting.glass_pass
+            && !is_lighting_view;
         let glass = draws_glass.then(|| {
             // Sized and formatted like the colour target it is copied from
             // (whole, so it never needs clearing), and renewed with it on
@@ -2541,6 +2706,11 @@ fn prepare_voxel_view_inputs(
                 "microvox_glass_inputs",
                 &pipeline_cache.get_bind_group_layout(&pipelines.glass_inputs_layout),
                 &BindGroupEntries::with_indices((
+                    (0, light_cache.keys.as_entire_binding()),
+                    (1, light_cache.buffer.as_entire_binding()),
+                    (2, trace_buffers.queue.as_entire_binding()),
+                    (8, &cloud_textures.shadow),
+                    (9, &cloud_textures.shadow_sampler),
                     (3, params.as_entire_binding()),
                     (4, depth_view),
                     (5, &behind.default_view),
@@ -2564,6 +2734,7 @@ fn prepare_voxel_view_inputs(
             restir_radiance,
             shadow_inputs,
             lighting_inputs,
+            object_lighting_inputs,
             restir_inputs,
             trace_inputs,
             glass,
@@ -2857,7 +3028,7 @@ fn draw_voxel_lighting(
     mut render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
 ) {
-    let (camera, target, _, mesh_view, _, pipelines, inputs, resolution_override) =
+    let (camera, target, _, mesh_view, voxel_view, pipelines, inputs, resolution_override) =
         view.into_inner();
     let Some(pipeline) = pipeline_cache.get_render_pipeline(pipelines.lighting) else {
         return;
@@ -2876,7 +3047,8 @@ fn draw_voxel_lighting(
     pass.set_render_pipeline(pipeline);
     pass.set_bind_group(0, &mesh_view.main, &mesh_view.main_offsets);
     pass.set_bind_group(1, &mesh_view.binding_array, &[]);
-    pass.set_bind_group(2, &inputs.lighting_inputs, &[]);
+    pass.set_bind_group(2, &voxel_view.0, &[]);
+    pass.set_bind_group(3, &inputs.lighting_inputs, &[]);
     if let Some(viewport) =
         Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
     {
@@ -2899,6 +3071,7 @@ fn draw_voxel_glass(
     mut render_context: RenderContext,
     pipeline_cache: Res<PipelineCache>,
     scene: Res<VoxelGpuScene>,
+    objects: Res<objects::ObjectScene>,
 ) {
     let (camera, target, depth, mesh_view, voxel_view, pipelines, inputs, resolution_override) =
         view.into_inner();
@@ -3009,6 +3182,11 @@ fn draw_voxel_glass(
         pass.set_camera_viewport(viewport);
     }
     pass.draw_mesh_tasks(scene.chunk_count, 1, 1);
+    if let Some(object_pipeline) = pipeline_cache.get_render_pipeline(glass_pipelines.objects) {
+        pass.set_render_pipeline(object_pipeline);
+        objects::draw(&mut pass, &objects, true);
+    }
+
     span.end(&mut pass);
 }
 

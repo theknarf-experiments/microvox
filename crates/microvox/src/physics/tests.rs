@@ -12,7 +12,11 @@ fn app() -> App {
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
             1.0 / 60.0,
         )))
-        .add_plugins((VoxelPhysicsPlugin, EquipmentPlugin));
+        .add_plugins((VoxelPhysicsPlugin, EquipmentPlugin))
+        .add_systems(
+            PostUpdate,
+            crate::lights::attach_volume_lights.before(crate::VoxelSystems::Physics),
+        );
     app
 }
 fn count(world: &mut World) -> usize {
@@ -97,6 +101,31 @@ fn imported_hanging_object_detaches_after_gun_damage_with_shared_model() {
             pose,
         ))
         .id();
+    let lamp_light = app
+        .world_mut()
+        .spawn((
+            PointLight {
+                intensity: 1234.0,
+                ..default()
+            },
+            Transform::from_xyz(3.25, 2.25, 0.25),
+            ChildOf(original),
+            crate::lights::VoxelLightAttachment {
+                voxel: IVec3::new(32, 22, 2),
+            },
+        ))
+        .id();
+    let destroyed_light = app
+        .world_mut()
+        .spawn((
+            PointLight::default(),
+            Transform::from_xyz(3.25, 3.25, 0.25),
+            ChildOf(original),
+            crate::lights::VoxelLightAttachment {
+                voxel: IVec3::new(32, 32, 2),
+            },
+        ))
+        .id();
     app.world_mut().spawn((
         VoxelVolume::new(handle.clone()),
         VoxelCollider,
@@ -135,6 +164,23 @@ fn imported_hanging_object_detaches_after_gun_damage_with_shared_model() {
         "untouched disconnected decoration should remain static"
     );
     let fragment = fragments[0];
+    assert_eq!(
+        app.world().get::<ChildOf>(lamp_light).unwrap().parent(),
+        fragment
+    );
+    assert_eq!(
+        app.world().get::<PointLight>(lamp_light).unwrap().intensity,
+        1234.0
+    );
+    assert!(
+        app.world().get_entity(destroyed_light).is_err(),
+        "destroyed bulbs must stop lighting"
+    );
+    let light_start = app
+        .world()
+        .get::<GlobalTransform>(lamp_light)
+        .unwrap()
+        .translation();
     assert!(
         app.world()
             .non_send::<VoxelPhysics>()
@@ -152,6 +198,14 @@ fn imported_hanging_object_detaches_after_gun_damage_with_shared_model() {
             .translation
             .y
             < start.y - 0.3
+    );
+    assert!(
+        app.world()
+            .get::<GlobalTransform>(lamp_light)
+            .unwrap()
+            .translation()
+            .y
+            < light_start.y - 0.3
     );
 }
 
@@ -251,12 +305,27 @@ fn bistro_gun_detaches_street_lamp() {
     let model = VoxModel::from_dot_vox(&dot_vox::load(path).unwrap()).unwrap();
     let before = model.voxel_count;
     let mut app = app();
+    app.init_asset::<crate::VoxLights>()
+        .add_systems(Update, crate::lights::spawn_volume_lights);
+    let lights = serde_json::from_str::<crate::VoxLights>(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/scenes/bistro.lights.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let lights = app
+        .world_mut()
+        .resource_mut::<Assets<crate::VoxLights>>()
+        .add(lights);
     let handle = app
         .world_mut()
         .resource_mut::<Assets<VoxModel>>()
         .add(model);
     app.world_mut().spawn((
         VoxelVolume::new(handle),
+        crate::VoxelVolumeLights::new(lights),
         VoxelCollider,
         StructuralSupport::after_damage(32_768),
     ));
@@ -274,6 +343,17 @@ fn bistro_gun_detaches_street_lamp() {
     assert_eq!(count(app.world_mut()) + removed, before);
     let fragments = detached(app.world_mut());
     assert!(!fragments.is_empty(), "severed lamp remained static");
+    let travelling_lights: Vec<_> = app
+        .world_mut()
+        .query::<(Entity, &ChildOf, &PointLight)>()
+        .iter(app.world())
+        .filter(|(_, parent, _)| fragments.contains(&parent.parent()))
+        .map(|(e, _, light)| (e, light.intensity))
+        .collect();
+    assert!(
+        !travelling_lights.is_empty(),
+        "scene light stayed behind when the lamp detached"
+    );
     let lamp = fragments
         .into_iter()
         .max_by_key(|&e| {
@@ -310,6 +390,20 @@ fn bistro_gun_detaches_street_lamp() {
         "lamp didn't fall: {start:?} -> {end:?}"
     );
     assert!(end.y > 4.0, "lamp fell through the bistro street: {end:?}");
+    for (entity, intensity) in travelling_lights {
+        assert_eq!(
+            app.world().get::<PointLight>(entity).unwrap().intensity,
+            intensity
+        );
+        assert!(
+            app.world()
+                .get::<GlobalTransform>(entity)
+                .unwrap()
+                .translation()
+                .y
+                < 9.0
+        );
+    }
     eprintln!("Bistro lamp: removed {removed} cells; centre {start:?} -> {end:?}");
 }
 

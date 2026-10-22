@@ -14,16 +14,16 @@ import bevy_pbr::render::{
 
 
 // Inputs from the voxel depth passes and the shadow pass.
-@group(2) @binding(0) var gbuffer: texture_2d<f32>;
-@group(2) @binding(1) var depth_texture: texture_depth_2d;
-@group(2) @binding(2) var shadow_mask: texture_2d<f32>;
+@group(3) @binding(0) var gbuffer: texture_2d<f32>;
+@group(3) @binding(1) var depth_texture: texture_depth_2d;
+@group(3) @binding(2) var shadow_mask: texture_2d<f32>;
 // Point light radiance per voxel face, kept by the ReSTIR pass. Layout and
 // hashing match `voxel_restir.wesl`.
-@group(2) @binding(3) var<storage, read> light_keys: array<LightKey>;
-@group(2) @binding(4) var<uniform> params: RestirParams;
+@group(3) @binding(3) var<storage, read> light_keys: array<LightKey>;
+@group(3) @binding(4) var<uniform> params: RestirParams;
 // The cloud shadow map and its repeating sampler.
-@group(2) @binding(5) var cloud_shadow: texture_2d<f32>;
-@group(2) @binding(6) var cloud_sampler: sampler;
+@group(3) @binding(5) var cloud_shadow: texture_2d<f32>;
+@group(3) @binding(6) var cloud_sampler: sampler;
 
 struct RestirParams {
     frame: u32,
@@ -326,6 +326,71 @@ fn unshadowed_point_lights(in: PbrInput) -> vec3<f32> {
     return sum;
 }
 
+// Shared by static faces and continuously transformed voxel objects.
+fn cached_voxel_light(pbr_input: PbrInput, face: u32) -> vec4<f32> {
+    let normal = FACE_NORMALS[face];
+    let view_z = dot(vec4<f32>(
+        view.view_from_world[0].z,
+        view.view_from_world[1].z,
+        view.view_from_world[2].z,
+        view.view_from_world[3].z
+    ), vec4(pbr_input.world_position.xyz, 1.0));
+    let level = cache_level(view_z, pbr_input.is_orthographic);
+    // The cell's display value: one probe. A cell not yet displayed (just
+    // revealed) falls back to the parent levels, then to unshadowed lights.
+    // A cell with only a few samples behind its blend (one the lighting
+    // view's jittered rays happened to land on) gives way to the first
+    // level above it that has more.
+    var found = false;
+    var point_radiance = vec3<f32>(0.0);
+    var sky_visibility = 1.0;
+    var best_confidence = -1.0;
+    for (var k = level; k <= MAX_LEVEL && best_confidence < TRUSTED_DISPLAY; k++) {
+        let idx = cache_find(face_key(surface_cell(pbr_input.world_position.xyz, normal, k), face, k));
+        if idx == NO_ENTRY {
+            continue;
+        }
+        let bn = light_keys[idx].display_bn;
+        if display_valid(bn) && display_confidence(bn) > best_confidence {
+            point_radiance = vec3(unpack2x16float(light_keys[idx].display_rg), display_b(bn)) * pbr_input.material.base_color.rgb;
+            sky_visibility = display_sky(bn);
+            best_confidence = display_confidence(bn);
+            found = true;
+        }
+    }
+    // No level of this face has been sampled yet: typically a sliver (the
+    // side of a ledge, a face seen edge-on) no sample has landed on. Take
+    // the light of a face at right angles to it at the same spot, which is
+    // far closer than unshadowed lamps and an unoccluded sky.
+    for (var f = 0u; f < 6u && !found; f++) {
+        if (f >> 1u) == (face >> 1u) {
+            continue;
+        }
+        for (var k = max(level, 0); k <= MAX_LEVEL && !found; k++) {
+            let idx = cache_find(face_key(surface_cell(pbr_input.world_position.xyz, FACE_NORMALS[f], k), f, k));
+            if idx == NO_ENTRY {
+                continue;
+            }
+            let bn = light_keys[idx].display_bn;
+            if display_valid(bn) {
+                point_radiance = vec3(unpack2x16float(light_keys[idx].display_rg), display_b(bn)) * pbr_input.material.base_color.rgb;
+                sky_visibility = display_sky(bn);
+                found = true;
+            }
+        }
+    }
+    if !found {
+        // Nothing around has been sampled either: every point light in
+        // reach, unshadowed and halved, with half the sky, until the
+        // sampling pass gets to it (the sampling pass guesses the same
+        // for a cell nothing around has sampled), so the correction can
+        // go either way rather than always darken.
+        point_radiance = unshadowed_point_lights(pbr_input) * pbr_input.material.base_color.rgb * 0.5;
+        sky_visibility = 0.5;
+    }
+    return vec4(point_radiance, sky_visibility);
+}
+
 // Lights every pixel the voxel passes wrote as a rough, non-metallic surface,
 // so atmosphere, environment maps, fog and tonemapping match
 // `StandardMaterial`.
@@ -365,65 +430,9 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     }
     // Clouds shade the sun with or without the traced shadows.
     sun_shadow *= cloud_sun(world_position);
-    let view_z = dot(vec4<f32>(
-        view.view_from_world[0].z,
-        view.view_from_world[1].z,
-        view.view_from_world[2].z,
-        view.view_from_world[3].z
-    ), vec4(world_position, 1.0));
-    let level = cache_level(view_z, pbr_input.is_orthographic);
-    // The cell's display value: one probe. A cell not yet displayed (just
-    // revealed) falls back to the parent levels, then to unshadowed lights.
-    // A cell with only a few samples behind its blend (one the lighting
-    // view's jittered rays happened to land on) gives way to the first
-    // level above it that has more.
-    var found = false;
-    var point_radiance = vec3<f32>(0.0);
-    var sky_visibility = 1.0;
-    var best_confidence = -1.0;
-    for (var k = level; k <= MAX_LEVEL && best_confidence < TRUSTED_DISPLAY; k++) {
-        let idx = cache_find(face_key(surface_cell(world_position, normal, k), face, k));
-        if idx == NO_ENTRY {
-            continue;
-        }
-        let bn = light_keys[idx].display_bn;
-        if display_valid(bn) && display_confidence(bn) > best_confidence {
-            point_radiance = vec3(unpack2x16float(light_keys[idx].display_rg), display_b(bn)) * g.rgb;
-            sky_visibility = display_sky(bn);
-            best_confidence = display_confidence(bn);
-            found = true;
-        }
-    }
-    // No level of this face has been sampled yet: typically a sliver (the
-    // side of a ledge, a face seen edge-on) no sample has landed on. Take
-    // the light of a face at right angles to it at the same spot, which is
-    // far closer than unshadowed lamps and an unoccluded sky.
-    for (var f = 0u; f < 6u && !found; f++) {
-        if (f >> 1u) == (face >> 1u) {
-            continue;
-        }
-        for (var k = max(level, 0); k <= MAX_LEVEL && !found; k++) {
-            let idx = cache_find(face_key(surface_cell(world_position, FACE_NORMALS[f], k), f, k));
-            if idx == NO_ENTRY {
-                continue;
-            }
-            let bn = light_keys[idx].display_bn;
-            if display_valid(bn) {
-                point_radiance = vec3(unpack2x16float(light_keys[idx].display_rg), display_b(bn)) * g.rgb;
-                sky_visibility = display_sky(bn);
-                found = true;
-            }
-        }
-    }
-    if !found {
-        // Nothing around has been sampled either: every point light in
-        // reach, unshadowed and halved, with half the sky, until the
-        // sampling pass gets to it (the sampling pass guesses the same
-        // for a cell nothing around has sampled), so the correction can
-        // go either way rather than always darken.
-        point_radiance = unshadowed_point_lights(pbr_input) * g.rgb * 0.5;
-        sky_visibility = 0.5;
-    }
+    let cached = cached_voxel_light(pbr_input, face);
+    let point_radiance = cached.rgb;
+    var sky_visibility = cached.a;
     sky_visibility *= cloud_sky(world_position);
     let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission, sky_visibility);
     return main_pass_post_lighting_processing(pbr_input, lit);

@@ -271,18 +271,23 @@ pub(super) fn collapse(world: &mut World) {
                     rotation: pose.rotation,
                     ..default()
                 };
-                world.spawn((
-                    Name::new("Detached voxel debris"),
-                    VoxelVolume::new(model),
-                    VoxelObject,
-                    VoxelDebris {
-                        linear_velocity: velocity,
-                        angular_velocity: motion.1,
-                        density: debris.as_ref().map_or(500.0, |d| d.density),
-                    },
-                    transform,
-                    GlobalTransform::from(transform),
-                ));
+                let fragment = world
+                    .spawn((
+                        Name::new("Detached voxel debris"),
+                        VoxelVolume::new(model),
+                        VoxelObject,
+                        VoxelDebris {
+                            linear_velocity: velocity,
+                            angular_velocity: motion.1,
+                            density: debris.as_ref().map_or(500.0, |d| d.density),
+                        },
+                        transform,
+                        GlobalTransform::from(transform),
+                    ))
+                    .id();
+                crate::lights::transfer_fragment_lights(
+                    world, entity, fragment, &group, min, scale,
+                );
             }
         }
         let model = world.resource::<Assets<VoxModel>>().get(&handle).unwrap();

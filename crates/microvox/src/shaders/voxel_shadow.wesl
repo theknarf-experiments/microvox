@@ -1,3 +1,4 @@
+import super::voxel_object_trace::objects_occluded;
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import bevy_pbr::render::{
     mesh_view_bindings as view_bindings,
@@ -260,6 +261,7 @@ fn traverse_group(
 
 // True when a solid voxel lies on the ray within `max_t` voxels.
 fn ray_occluded(origin: vec3<f32>, dir: vec3<f32>, max_t: f32) -> bool {
+    if objects_occluded(origin, dir, max_t, voxel_view.voxel_size) { return true; }
     let inv = select(vec3<f32>(1e30), 1.0 / dir, dir != vec3<f32>(0.0));
     let step = vec3<i32>(sign(dir));
     let table_min = vec3<f32>(voxel_view.table_origin * 32);

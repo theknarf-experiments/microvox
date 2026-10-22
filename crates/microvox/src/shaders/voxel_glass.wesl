@@ -1,3 +1,4 @@
+import super::voxel_object_trace::objects_occluded;
 import bevy_pbr::render::{
     clustered_forward as clustering,
     mesh_view_bindings as view_bindings,
@@ -959,7 +960,7 @@ fn reflect_fragment(in: FragmentInput) -> FragmentOutput {
         // Stop short of the bulb's own voxels, like the ReSTIR pass.
         let skip = max(1.0, position_radius.w / voxel_view.voxel_size);
         let max_t = min(distance / voxel_view.voxel_size - skip, MAX_VISIBILITY_T);
-        if ray_occluded(ray_origin, to_light / distance, max_t) {
+        if ray_occluded(ray_origin, to_light / distance, max_t) || objects_occluded(ray_origin, to_light / distance, max_t, voxel_view.voxel_size) {
             hidden = f32(brightest_light + 1u);
         }
     }
@@ -969,13 +970,18 @@ fn reflect_fragment(in: FragmentInput) -> FragmentOutput {
 @fragment
 fn fragment(in: FragmentInput) -> FragmentOutput {
     let c = unpack4x8unorm(in.color);
+    let world_position = position_ndc_to_world(frag_coord_to_ndc(in.position));
+    return FragmentOutput(glass_color(in.position, c, FACE_NORMALS[in.face & 7u], world_position, false));
+}
+
+// Moving glass shares tint, highlights and traced reflections. Its world-grid
+// thickness cannot describe rotated panes, so it currently transmits straight through.
+fn glass_color(position: vec4<f32>, c: vec4<f32>, N: vec3<f32>, world_position: vec3<f32>, moving: bool) -> vec4<f32> {
     let tint = c.rgb;
     let transmittance = c.a;
     // The share of light that gets through, coloured by the tint.
     let pass_through = tint * transmittance;
 
-    let world_position = position_ndc_to_world(frag_coord_to_ndc(in.position));
-    let N = FACE_NORMALS[in.face & 7u];
     let to_camera = view.world_position - world_position;
     let camera_distance = length(to_camera);
     let V = to_camera / max(camera_distance, 1e-4);
@@ -990,7 +996,7 @@ fn fragment(in: FragmentInput) -> FragmentOutput {
         view.view_from_world[3].z
     ), vec4(world_position, 1.0));
     let is_orthographic = view.clip_from_view[3].w == 1.0;
-    let cluster_index = clustering::view_fragment_cluster_index(in.position.xy, view_z, is_orthographic);
+    let cluster_index = clustering::view_fragment_cluster_index(position.xy, view_z, is_orthographic);
     var ranges = clustering::unpack_clusterable_object_index_ranges(cluster_index);
 
     var reflection = vec3<f32>(0.0);
@@ -1001,8 +1007,10 @@ fn fragment(in: FragmentInput) -> FragmentOutput {
     // block (the sky alone where it wrote nothing: a pane edge the
     // half-resolution raster missed), or the sky alone.
     @if(GLASS_REFLECTIONS) {
-        let texel = textureLoad(reflection_texture, vec2<i32>(in.position.xy) / 2, 0);
-        if texel.a == REFLECT_CLEAR {
+        let texel = textureLoad(reflection_texture, vec2<i32>(position.xy) / 2, 0);
+        if moving {
+            reflection += reflected_radiance(world_position / voxel_view.voxel_size + N * 0.25, reflect(-V, N), camera_distance) * fresnel;
+        } else if texel.a == REFLECT_CLEAR {
             reflection += sky_radiance(reflect(-V, N)) * (SKY_SHARE * fresnel);
         } else {
             reflection += texel.rgb * fresnel;
@@ -1025,12 +1033,12 @@ fn fragment(in: FragmentInput) -> FragmentOutput {
 
     // What shows through the pane: the lit image where the refracted ray
     // lands, or straight behind the pixel.
-    var sample_pixel = in.position.xy;
+    var sample_pixel = position.xy;
     @if(REFRACTION) {
-        sample_pixel = refracted_pixel(in.position.xy, in.position.z, world_position, N, V);
+        if !moving { sample_pixel = refracted_pixel(position.xy, position.z, world_position, N, V); }
     }
     let behind = textureSampleLevel(
         behind_texture, behind_sampler,
         sample_pixel / vec2<f32>(textureDimensions(behind_texture)), 0.0).rgb;
-    return FragmentOutput(vec4(reflection + behind * pass_through, 1.0));
+    return vec4(reflection + behind * pass_through, 1.0);
 }

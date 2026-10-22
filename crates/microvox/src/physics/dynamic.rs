@@ -1,8 +1,6 @@
-//! Rigid voxel objects: exact greedy cuboid colliders and transformed PBR meshes.
+//! Rigid voxel objects: exact greedy cuboid colliders and continuous transforms.
 use super::{VoxelPhysics, box3d, from_box3d, to_box3d};
 use crate::{VoxModel, VoxelObject, VoxelVolume, VoxelWorld};
-use bevy::asset::RenderAssetUsages;
-use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
 
@@ -33,9 +31,6 @@ pub(super) struct NativeDynamic {
     model: AssetId<VoxModel>,
     voxel_size: f32,
 }
-
-#[derive(Component)]
-pub(super) struct ObjectMeshState(u64, u64, f32);
 
 /// Maximal disjoint cuboids cover every occupied cell exactly, including holes.
 pub(crate) fn cuboids(model: &VoxModel) -> Vec<(IVec3, IVec3)> {
@@ -174,113 +169,4 @@ pub(crate) fn to_rotation(q: Quat) -> box3d::Quat {
 }
 pub(crate) fn from_rotation(q: box3d::Quat) -> Quat {
     Quat::from_xyzw(q.v.x, q.v.y, q.v.z, q.s)
-}
-
-type ObjectMeshQuery<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static VoxelVolume,
-        Option<&'static ObjectMeshState>,
-        Option<&'static Mesh3d>,
-        Option<&'static MeshMaterial3d<StandardMaterial>>,
-    ),
-    With<VoxelObject>,
->;
-
-pub(super) fn prepare_meshes(
-    mut commands: Commands,
-    models: Res<Assets<VoxModel>>,
-    grid: Res<VoxelWorld>,
-    meshes: Option<ResMut<Assets<Mesh>>>,
-    materials: Option<ResMut<Assets<StandardMaterial>>>,
-    objects: ObjectMeshQuery,
-) {
-    let (Some(mut meshes), Some(mut materials)) = (meshes, materials) else {
-        return;
-    };
-    for (entity, volume, state, mesh, material) in &objects {
-        let Some(model) = models.get(&volume.model) else {
-            continue;
-        };
-        if state.is_some_and(|s| {
-            s.0 == model.generation() && s.1 == model.revision() && s.2 == grid.voxel_size
-        }) {
-            continue;
-        }
-        let generated = object_mesh(model, grid.voxel_size);
-        if let Some(mesh) = mesh {
-            meshes.insert(mesh.id(), generated).unwrap();
-        } else {
-            commands
-                .entity(entity)
-                .insert(Mesh3d(meshes.add(generated)));
-        }
-        if material.is_none() {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(materials.add(StandardMaterial {
-                    base_color: Color::WHITE,
-                    perceptual_roughness: 0.9,
-                    ..default()
-                })));
-        }
-        commands.entity(entity).insert(ObjectMeshState(
-            model.generation(),
-            model.revision(),
-            grid.voxel_size,
-        ));
-    }
-}
-
-fn object_mesh(model: &VoxModel, scale: f32) -> Mesh {
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut colors = Vec::new();
-    let mut indices = Vec::new();
-    for (p, value) in model.occupied_voxels() {
-        let rgba = model
-            .palette
-            .get(value as usize - 1)
-            .copied()
-            .unwrap_or([0.5, 0.5, 0.5, 0.0]);
-        for axis in 0..3 {
-            for sign in [-1, 1] {
-                let mut neighbor = p;
-                neighbor[axis] += sign;
-                if model.get(neighbor) != 0 {
-                    continue;
-                }
-                let u = (axis + 1) % 3;
-                let v = (axis + 2) % 3;
-                let mut a = p.as_vec3();
-                a[axis] += f32::from(sign > 0);
-                let mut du = Vec3::ZERO;
-                du[u] = 1.0;
-                let mut dv = Vec3::ZERO;
-                dv[v] = 1.0;
-                let mut normal = Vec3::ZERO;
-                normal[axis] = sign as f32;
-                let start = positions.len() as u32;
-                positions.extend([a, a + du, a + du + dv, a + dv].map(|p| (p * scale).to_array()));
-                normals.extend([normal.to_array(); 4]);
-                colors.extend([[rgba[0], rgba[1], rgba[2], 1.0]; 4]);
-                let face = if sign > 0 {
-                    [0, 1, 2, 0, 2, 3]
-                } else {
-                    [0, 2, 1, 0, 3, 2]
-                };
-                indices.extend(face.map(|i| start + i));
-            }
-        }
-    }
-    Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-    .with_inserted_indices(Indices::U32(indices))
 }

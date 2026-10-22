@@ -60,11 +60,18 @@ Larger pieces stay static, as do pieces touching the bottom anchor layer.
 This is a connectivity model; material strength, bending/stress, impact fracture
 and support shared between separate volumes are future work.
 
-`VoxelDebris` drives root entities with unit scale from Box3D. Moving volumes use
-`VoxelObject` meshes with opaque vertex colours through Bevy's PBR renderer so
-translation and rotation are continuous. Static terrain keeps the mesh-shader
-pipeline. Moving objects cast native shadow maps in every scene; voxel ray-traced
-lighting still samples the static grid.
+`VoxelDebris` drives root entities with unit scale from Box3D. `VoxelObject`
+surface meshes preserve palette emission and glass transmission while moving
+continuously. They share terrain's shading functions, light cache, traced sun
+visibility, sky lighting and cloud shadows. Opaque moving voxels also occlude
+sun, point-light and sky visibility rays. Static terrain keeps the mesh-shader
+pipeline. Secondary colour bounces and reflected geometry still sample terrain;
+moving glass transmits straight through instead of refracting through a rotated
+voxel thickness.
+
+Scene point lights attach to nearby solid voxels. When those voxels detach,
+their lights move and rotate with the fragment; destroying the attachment voxel
+extinguishes its light. Custom lights can use `VoxelLightAttachment` explicitly.
 
 All occupied voxels, including glass, are solid. Collision uses the full voxel
 resolution independently of render LOD. The controller is a 1.8 m capsule with

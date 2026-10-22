@@ -1,3 +1,4 @@
+import super::voxel_object_trace::objects_occluded;
 // Ray tracing for the light cache, in compute: the ReSTIR sampling pass
 // writes the rays it wants traced (point light visibility and one bounce
 // per sample), this file sorts them into direction bins, traces them in
@@ -809,6 +810,10 @@ fn trace(@builtin(global_invocation_id) id: vec3<u32>) {
     if ray_hit(ray.origin, ray.dir, ray.max_t) {
         result = RayResult(hit_cell, hit_axis | HIT);
     }
+    // Moving bodies occlude light and sky; bounce colour still comes from terrain.
+    if objects_occluded(ray.origin, ray.dir, ray.max_t, params.voxel_size) {
+        result = RayResult(vec3<i32>(0), HIT | 0x200u);
+    }
     results[ray_index] = result;
 }
 
@@ -823,7 +828,7 @@ fn entered_face(dir: vec3<f32>, axis: u32) -> u32 {
 // coloured by that voxel; nothing if it stopped nowhere (the caller counts
 // the miss as sky visibility).
 fn bounce_light(ray: Ray, result: RayResult) -> vec3<f32> {
-    if (result.axis_hit & HIT) == 0u {
+    if (result.axis_hit & HIT) == 0u || (result.axis_hit & 0x200u) != 0u {
         return vec3<f32>(0.0);
     }
     let entry = voxel_palette_entry(result.cell);

@@ -39,7 +39,9 @@ pub use chunk::{BRICK_SIZE, CHUNK_SIZE, ChunkData, chunk_model, chunk_model_at, 
 pub use clouds::{CLOUD_PERIOD, VoxelClouds};
 pub use day::{DayCyclePlugin, SunCycle, SunExposure, TimeOfDay};
 pub use lighting_view::VoxelLightingView;
-pub use lights::{VoxLights, VoxLightsLoader, VoxPointLight, VoxelVolumeLights};
+pub use lights::{
+    VoxLights, VoxLightsLoader, VoxPointLight, VoxelLightAttachment, VoxelVolumeLights,
+};
 pub use offscreen::{
     OffscreenPlugin, OffscreenTarget, request_screenshot, request_screenshot_background,
 };
@@ -50,8 +52,8 @@ pub use render::{VolumeStats, VoxelLighting, VoxelVolume, VoxelWorld};
 pub use sky::{StaticSkyLight, StaticSkyLightPlugin};
 pub use vox::{BLOCK_SIZE, NO_GLASS, VoxLoadError, VoxLoader, VoxModel};
 
-/// Render a voxel volume as a transformed PBR mesh rather than in the static
-/// world grid. The physics plugin manages these meshes for dynamic bodies.
+/// Render a volume with continuous rigid transforms and the shared voxel
+/// lighting/glass shaders. Physics uses this path for dynamic bodies.
 #[derive(Component, Default)]
 pub struct VoxelObject;
 
@@ -79,6 +81,12 @@ impl Plugin for MicrovoxPlugin {
             .init_asset::<VoxLights>()
             .init_asset_loader::<VoxLightsLoader>()
             .add_systems(Update, lights::spawn_volume_lights)
+            .add_systems(
+                PostUpdate,
+                lights::attach_volume_lights
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .before(VoxelSystems::Physics),
+            )
             .add_plugins(render::VoxelRenderPlugin);
     }
 }

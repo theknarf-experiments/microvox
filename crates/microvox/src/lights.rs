@@ -15,7 +15,93 @@ use bevy::light::PointLight;
 use bevy::prelude::*;
 use serde::Deserialize;
 
-use crate::render::VoxelWorld;
+use crate::{VoxModel, VoxelVolume, render::VoxelWorld};
+
+/// A scene light owned by one solid voxel. Ownership follows that voxel when
+/// a volume fragments; destroying the voxel extinguishes the light.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct VoxelLightAttachment {
+    pub voxel: IVec3,
+}
+
+#[derive(Component)]
+struct PendingLightAttachment;
+
+pub(crate) fn attach_volume_lights(world: &mut World) {
+    let scale = world.resource::<VoxelWorld>().voxel_size;
+    let pending: Vec<_> = world
+        .query_filtered::<(Entity, &ChildOf, &Transform, &PointLight), With<PendingLightAttachment>>()
+        .iter(world)
+        .map(|(e, parent, t, light)| (e, parent.parent(), t.translation / scale, light.radius))
+        .collect();
+    for (entity, parent, position, radius) in pending {
+        let Some(volume) = world.get::<VoxelVolume>(parent) else {
+            continue;
+        };
+        let Some(model) = world.resource::<Assets<VoxModel>>().get(&volume.model) else {
+            continue;
+        };
+        let reach = (radius / scale).ceil().max(1.0) as i32 + 4;
+        let center = position.floor().as_ivec3();
+        let mut nearest: Option<(IVec3, f32)> = None;
+        for z in -reach..=reach {
+            for y in -reach..=reach {
+                for x in -reach..=reach {
+                    let p = center + IVec3::new(x, y, z);
+                    let distance = (p.as_vec3() + Vec3::splat(0.5)).distance_squared(position);
+                    if model.get(p) != 0 && nearest.is_none_or(|(_, d)| distance < d) {
+                        nearest = Some((p, distance));
+                    }
+                }
+            }
+        }
+        let mut entity = world.entity_mut(entity);
+        entity.remove::<PendingLightAttachment>();
+        if let Some((voxel, _)) = nearest {
+            entity.insert(VoxelLightAttachment { voxel });
+        }
+    }
+    let destroyed: Vec<_> = world
+        .query::<(Entity, &ChildOf, &VoxelLightAttachment)>()
+        .iter(world)
+        .filter_map(|(entity, parent, attachment)| {
+            let volume = world.get::<VoxelVolume>(parent.parent())?;
+            let model = world.resource::<Assets<VoxModel>>().get(&volume.model)?;
+            (model.get(attachment.voxel) == 0).then_some(entity)
+        })
+        .collect();
+    for entity in destroyed {
+        world.despawn(entity);
+    }
+}
+
+#[cfg(feature = "physics")]
+pub(crate) fn transfer_fragment_lights(
+    world: &mut World,
+    source: Entity,
+    fragment: Entity,
+    cells: &[IVec3],
+    origin: IVec3,
+    scale: f32,
+) {
+    let owned: bevy::platform::collections::HashSet<IVec3> = cells.iter().copied().collect();
+    let lights: Vec<_> = world
+        .query::<(Entity, &ChildOf, &VoxelLightAttachment, &Transform)>()
+        .iter(world)
+        .filter(|(_, parent, a, _)| parent.parent() == source && owned.contains(&a.voxel))
+        .map(|(e, _, a, t)| (e, a.voxel, *t))
+        .collect();
+    for (entity, voxel, mut transform) in lights {
+        transform.translation -= origin.as_vec3() * scale;
+        world.entity_mut(entity).insert((
+            ChildOf(fragment),
+            transform,
+            VoxelLightAttachment {
+                voxel: voxel - origin,
+            },
+        ));
+    }
+}
 
 /// Point lights of a scene, in the coordinates of its voxel grid.
 #[derive(Asset, TypePath, Debug, Clone, Deserialize)]
@@ -144,6 +230,7 @@ pub(crate) fn spawn_volume_lights(
                 for light in &lights.lights {
                     let [r, g, b] = light.color;
                     parent.spawn((
+                        PendingLightAttachment,
                         PointLight {
                             color: Color::linear_rgb(r, g, b),
                             // Candela to lumens over the full sphere.

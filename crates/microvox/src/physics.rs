@@ -34,7 +34,6 @@ impl Plugin for VoxelPhysicsPlugin {
                     sync_colliders,
                     dynamic::sync_bodies,
                     equipment::apply_impulses,
-                    dynamic::prepare_meshes,
                 )
                     .chain()
                     .after(TransformSystems::Propagate)
