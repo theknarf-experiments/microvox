@@ -21,6 +21,8 @@ pub mod day;
 mod lighting_view;
 pub mod lights;
 pub mod offscreen;
+#[cfg(feature = "physics")]
+pub mod physics;
 pub mod recording;
 #[cfg(feature = "remote")]
 pub mod remote;

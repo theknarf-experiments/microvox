@@ -18,3 +18,4 @@ microvox = { path = "crates/microvox" }
 # 15+ render passes (which permanently slows geometry processing on Apple GPUs).
 [patch.crates-io]
 wgpu-core = { path = "vendor/wgpu-core" }
+box3d = { path = "vendor/box3d" }

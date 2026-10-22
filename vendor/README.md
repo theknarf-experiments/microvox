@@ -1,5 +1,15 @@
 # Vendored crates
 
+## box3d 0.3.1
+
+Safe Rust bindings from [Tebarem/box3d-rs](https://github.com/Tebarem/box3d-rs)
+(MIT), using Erin Catto's Box3D engine. The optional `microvox/physics` feature
+uses its geometric capsule mover and static triangle meshes.
+
+As in speedrun, local enum casts accommodate macOS bindgen's unsigned C enums:
+`MeshEdgeFlags` constants in `collision.rs` and the unknown recording-query value
+in `recording.rs` explicitly cast to `i32`. No other upstream code is changed.
+
 ## wgpu-core 30.0.1 + `wgpu-core-30.0.1-metal-clear-chunks.patch`
 
 `wgpu-core` is a verbatim copy of the crates.io release with one change,

@@ -2,8 +2,9 @@
 //!
 //! Run `mise run models:download` first to fetch the models.
 //!
-//! Windowed (default): hold the right mouse button to look around, WASD to
-//! move, E/Q up and down, Shift to run. Number keys toggle the expensive
+//! Windowed (default): right click to capture the mouse, Escape to release.
+//! WASD walks, Space jumps, Shift runs, F toggles fly mode (E/Q up/down),
+//! and R returns to the spawn. `--fly` starts in fly mode. Number keys toggle the expensive
 //! parts of the frame to see what they cost: `1` shadow maps, `2` the
 //! atmosphere's environment-map lighting, `3` bloom. The slider under the
 //! overlay sets the time of day, which moves the sun and fades the exposure
@@ -75,9 +76,10 @@
 use std::path::Path;
 use std::time::Duration;
 
+mod player;
+
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::camera::Exposure;
-use bevy::camera_controller::free_camera::{FreeCamera, FreeCameraPlugin};
 use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::dev_tools::fps_overlay::{FpsOverlayConfig, FpsOverlayPlugin};
@@ -102,6 +104,9 @@ use microvox::{
     VoxelWorld, start_recording, stop_recording,
 };
 
+use microvox::physics::{VoxelCollider, VoxelPhysics, VoxelPhysicsPlugin, box3d, to_box3d};
+use player::{Player, PlayerPlugin};
+
 /// The workspace `assets/` directory, resolved at compile time so the binary
 /// finds models no matter where it is launched from.
 const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets");
@@ -109,6 +114,7 @@ const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets");
 /// Rendering options from the command line.
 #[derive(Resource, Clone, Copy, Debug)]
 struct Options {
+    fly: bool,
     occlusion_culling: bool,
     shadows: bool,
     atmosphere: bool,
@@ -183,6 +189,7 @@ fn parse_args() -> (bool, Scene, Options) {
             .cloned()
     };
     let options = Options {
+        fly: args.iter().any(|a| a == "--fly"),
         occlusion_culling: !args.iter().any(|a| a == "--no-occlusion"),
         shadows: !args.iter().any(|a| a == "--no-shadows"),
         atmosphere: !args.iter().any(|a| a == "--no-atmosphere"),
@@ -342,7 +349,7 @@ fn main() {
                     }),
                     ..default()
                 }),
-            FreeCameraPlugin,
+            PlayerPlugin,
             FpsOverlayPlugin {
                 config: FpsOverlayConfig {
                     text_config: TextFont::from_font_size(20.0),
@@ -373,6 +380,7 @@ fn main() {
     // frame time on macOS instead.
     app.add_plugins((
         MicrovoxPlugin,
+        VoxelPhysicsPlugin,
         RemoteControlPlugin::default(),
         StaticSkyLightPlugin,
         DayCyclePlugin,
@@ -435,12 +443,14 @@ fn setup(
     offscreen: Option<Res<OffscreenTarget>>,
     scene: Res<Scene>,
     options: Res<Options>,
+    physics: NonSend<VoxelPhysics>,
 ) {
     match &*scene {
         Scene::ModelRow => {
             for (path, x) in MODELS {
                 commands.spawn((
                     VoxelVolume::new(asset_server.load(*path)),
+                    VoxelCollider,
                     Transform::from_xyz(*x, 0.0, 0.0),
                     Name::new(*path),
                 ));
@@ -449,6 +459,7 @@ fn setup(
         Scene::Vox { path } => {
             let mut volume = commands.spawn((
                 VoxelVolume::new(asset_server.load(path.clone())),
+                VoxelCollider,
                 Transform::from_xyz(0.0, 0.0, 0.0),
                 Name::new(path.clone()),
             ));
@@ -467,6 +478,17 @@ fn setup(
         MeshMaterial3d(materials.add(Color::srgb(0.35, 0.4, 0.3))),
         Transform::from_xyz(25.0, -0.01, 0.0),
     ));
+
+    // Match the visible ground plane with a thin static Box3D slab.
+    physics
+        .world()
+        .spawn_body(box3d::BodyDef::static_at(to_box3d(Vec3::new(
+            25.0, -0.11, 0.0,
+        ))))
+        .create_box(
+            to_box3d(Vec3::new(60.0, 0.1, 60.0)),
+            box3d::ShapeDef::default(),
+        );
 
     // Procedural sky: an Earth-like atmosphere lit by an unfiltered sun, which
     // the atmosphere then scatters and attenuates.
@@ -492,6 +514,16 @@ fn setup(
         Transform::default(),
     ));
 
+    let initial_camera = if matches!(&*scene, Scene::Vox { path } if path == "scenes/bistro.vox")
+        && !options.fly
+        && offscreen.is_none()
+    {
+        let scale = options.voxel_size / 0.1;
+        Transform::from_translation(Vec3::new(82.0, 6.4, 88.0) * scale)
+            .looking_at(Vec3::new(62.0, 6.4, 70.0) * scale, Vec3::Y)
+    } else {
+        Transform::from_xyz(-6.0, 7.0, 22.0).looking_at(Vec3::new(20.0, 3.0, 2.0), Vec3::Y)
+    };
     let mut camera = commands.spawn((
         Camera3d::default(),
         // The voxel pipeline renders without multisampling.
@@ -501,7 +533,7 @@ fn setup(
         Exposure { ev100: 13.0 },
         SunExposure::default(),
         options.tonemapping,
-        Transform::from_xyz(-6.0, 7.0, 22.0).looking_at(Vec3::new(20.0, 3.0, 2.0), Vec3::Y),
+        initial_camera,
     ));
     if options.bloom {
         camera.insert(Bloom::NATURAL);
@@ -529,11 +561,7 @@ fn setup(
             camera.insert(target.render_target());
         }
         None => {
-            camera.insert(FreeCamera {
-                walk_speed: 3.0,
-                run_speed: 12.0,
-                ..default()
-            });
+            camera.insert(Player::new(&initial_camera, options.fly));
         }
     }
 }
@@ -572,7 +600,7 @@ fn spawn_time_slider(mut commands: Commands, time: Res<TimeOfDay>) {
     let row = commands
         .spawn(Node {
             position_type: PositionType::Absolute,
-            top: px(95),
+            top: px(120),
             left: px(10),
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
@@ -736,7 +764,7 @@ fn update_toggle_text(
         None => "off".to_string(),
     };
     let line = format!(
-        "[1] shadows: {}   [2] sky light: {}   [3] bloom: {}   [F9] recording: {recording}{size}",
+        "[1] shadows: {}   [2] sky light: {}   [3] bloom: {}   [F9] recording: {recording}{size}\nRight click: capture mouse | Esc: release | WASD: move | Space: jump | Shift: run | F: walk/fly | R: respawn",
         on_off(shadows),
         on_off(env_map),
         on_off(bloom)
