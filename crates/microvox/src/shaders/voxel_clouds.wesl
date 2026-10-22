@@ -636,8 +636,13 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation
     let pixel = (vec2<f32>(texel) + 0.5) * f32(scale);
     let uv = min(pixel / vec2<f32>(params.viewport_size), vec2(1.0));
     let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let near = view.world_from_clip * vec4(ndc, 1.0, 1.0);
-    let dir = normalize(near.xyz / near.w - view.world_position);
+    // Found in view space and only rotated into the world: unprojecting to
+    // the near plane in world space and subtracting the camera's position
+    // loses the direction to f32 rounding far from the origin (kilometres
+    // out the near point's position snaps by millimetres, so blocks of
+    // pixels share a ray and jump as the camera moves).
+    let near = view.view_from_clip * vec4(ndc, 1.0, 1.0);
+    let dir = normalize((view.world_from_view * vec4(near.xyz / near.w, 0.0)).xyz);
     let dir_as = normalize((params.world_to_atmosphere * vec4(dir, 0.0)).xyz);
     let up = cam_as / max(length(cam_as), 1.0);
     let mu = dot(dir_as, up);
