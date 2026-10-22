@@ -69,6 +69,9 @@ struct CloudParams {
 // The shadow pass's output (its layout also binds `params` and the noise
 // at the march's numbers).
 @group(0) @binding(23) var shadow_out: texture_storage_2d<rgba8unorm, write>;
+// The panorama the glass reflects, written after the shadow (its layout
+// also binds the atmosphere LUTs at the march's numbers).
+@group(0) @binding(24) var panorama_out: texture_storage_2d<rgba16float, write>;
 
 const FRAC_2_PI: f32 = 0.15915494309;
 
@@ -77,8 +80,14 @@ const SHAPE_TILE: f32 = 5120.0;
 const DETAIL_TILE: f32 = 320.0;
 const WEATHER_TILE: f32 = 40960.0;
 
-// The march: at most this many steps, longer with distance.
+// The march: at most this many steps, longer with distance, and this many
+// optical depth taps towards the sun per sample.
 const MAX_STEPS: u32 = 64u;
+const SUN_TAPS: i32 = 6;
+const LONG_SUN_TAP: f32 = 1500.0;
+// The glass reflections' panorama marches cheaper.
+const PANORAMA_STEPS: u32 = 24u;
+const PANORAMA_SUN_TAPS: i32 = 3;
 const NEAR_STEP: f32 = 60.0;
 const FAR_STEP: f32 = 600.0;
 // Full-detail samples taken after the last non-empty one before the march
@@ -420,40 +429,188 @@ fn cloud_phase(cos_theta: f32, scale: f32) -> f32 {
 }
 
 // Distance of the k-th tap towards the sun for the optical depth: 16, 48,
-// 112, 240 and 496 m close to the sample, then one long tap at 1.5 km for
-// the shadow of the cloud's bulk. Each tap stands for the stretch back to
-// the previous one.
+// 112, 240 and 496 m close to the sample; the last tap of a march is the
+// long one (LONG_SUN_TAP) for the shadow of the cloud's bulk. Each tap
+// stands for the stretch back to the previous one.
 fn sun_tap(k: i32) -> f32 {
-    return select(32.0 * f32(1 << u32(k)) - 16.0, 1500.0, k >= 5);
+    return 32.0 * f32(1 << u32(k)) - 16.0;
 }
 
 var<workgroup> sky_samples: array<vec3<f32>, 16>;
 
-@compute @workgroup_size(8, 8)
-fn march(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) local: u32) {
-    let cam_as = (params.world_to_atmosphere * vec4(view.world_position, 1.0)).xyz;
-    let r_cam = max(length(cam_as), params.inner_radius + 1.0);
-
-    // Sky ambient: the sky-view LUT averaged over azimuth, overhead and
-    // just above the horizon. Averaging makes the LUT's azimuth frame
-    // irrelevant. Every thread reaches the barrier before any returns.
+// Fills `sky_samples`: the sky-view LUT seen from radius `r_cam` at eight
+// azimuths, overhead (first eight) and just above the horizon. The caller
+// waits on a barrier before `sky_ambient` reads them.
+fn sample_sky(local: u32, r_cam: f32) {
     if local < 16u {
         let azimuth = (f32(local % 8u) + 0.5) / 8.0 * 2.0 * PI - PI;
         let mu = select(0.5, 0.05, local >= 8u);
         let uv = sky_view_lut_r_mu_azimuth_to_uv(r_cam, mu, azimuth);
         sky_samples[local] = textureSampleLevel(sky_view_lut, atmosphere_sampler, uv, 0.0).rgb;
     }
-    workgroupBarrier();
-    var ambient_top = vec3(0.0);
-    var ambient_horizon = vec3(0.0);
-    for (var i = 0u; i < 8u; i++) {
-        ambient_top += sky_samples[i];
-        ambient_horizon += sky_samples[i + 8u];
-    }
-    ambient_top /= 8.0;
-    ambient_horizon /= 8.0;
+}
+
+// Sky ambient for the cloud layer: the sky-view LUT averaged over azimuth,
+// overhead and just above the horizon. Averaging makes the LUT's azimuth
+// frame irrelevant.
+struct SkyAmbient {
+    top: vec3<f32>,
+    horizon: vec3<f32>,
     // Undersides see the ground (lit like the horizon) and the horizon.
-    let ambient_bottom = (params.ground_albedo * 0.5 + 0.5) * ambient_horizon;
+    bottom: vec3<f32>,
+}
+
+fn sky_ambient() -> SkyAmbient {
+    var top = vec3(0.0);
+    var horizon = vec3(0.0);
+    for (var i = 0u; i < 8u; i++) {
+        top += sky_samples[i];
+        horizon += sky_samples[i + 8u];
+    }
+    top /= 8.0;
+    horizon /= 8.0;
+    return SkyAmbient(top, horizon, (params.ground_albedo * 0.5 + 0.5) * horizon);
+}
+
+// What a ray from `origin` (atmosphere space `origin_as`, radius `r_origin`)
+// along `dir` (`dir_as`, zenith cosine `mu`) finds in the cloud layer: the
+// in-scattered radiance (neither fogged nor exposed), the transmittance and
+// the transmittance-weighted distance of the cloud.
+struct CloudRay {
+    radiance: vec3<f32>,
+    transmittance: f32,
+    depth: f32,
+}
+
+// Marches the layer along a ray in at most `max_steps` steps, lighting
+// each sample by the sun through `sun_taps` optical depth taps (the last
+// one the long tap through the cloud's bulk) and by `ambient`; `detail`
+// erodes the samples with the detail noise. `jitter` (0..1) offsets the
+// first step.
+fn march_ray(
+    origin: vec3<f32>, origin_as: vec3<f32>, r_origin: f32, dir: vec3<f32>, dir_as: vec3<f32>, mu: f32,
+    jitter: f32, ambient: SkyAmbient, max_steps: u32, sun_taps: i32, detail: bool,
+) -> CloudRay {
+    let none = CloudRay(vec3(0.0), 1.0, 0.0);
+    // The stretch of the ray inside the layer.
+    let r_bottom = params.inner_radius + params.bottom;
+    let r_top = params.inner_radius + params.top;
+    let bottom_hits = sphere_hits(r_origin, mu, r_bottom);
+    let top_hits = sphere_hits(r_origin, mu, r_top);
+    var t0 = 0.0;
+    var t1 = 0.0;
+    if r_origin < r_bottom {
+        // Below the layer: rays into the ground never reach it.
+        if ray_intersects_ground(r_origin, mu) {
+            return none;
+        }
+        t0 = bottom_hits.y;
+        t1 = top_hits.y;
+    } else if r_origin < r_top {
+        t1 = select(top_hits.y, bottom_hits.x, bottom_hits.x > 0.0);
+    } else {
+        if top_hits.y <= 0.0 {
+            return none;
+        }
+        t0 = max(top_hits.x, 0.0);
+        t1 = select(top_hits.y, bottom_hits.x, bottom_hits.x > 0.0);
+    }
+    t0 = min(t0, 50000.0);
+    t1 = min(t1, t0 + 60000.0);
+
+    let cos_theta = dot(dir, params.sun_dir);
+    let horizon_mu_margin = 0.0087; // sin(0.5 degrees)
+    var transmittance = 1.0;
+    var radiance = vec3(0.0);
+    var weighted_t = 0.0;
+    var t = t0 + jitter * mix(NEAR_STEP, FAR_STEP, saturate(t0 / 30000.0));
+    var cheap = true;
+    var empty = 0u;
+    for (var i = 0u; i < max_steps; i++) {
+        if t >= t1 || transmittance < 0.01 {
+            break;
+        }
+        let dt = mix(NEAR_STEP, FAR_STEP, saturate(t / 30000.0));
+        let p = origin + t * dir;
+        let p_as = origin_as + t * dir_as;
+        let r_p = length(p_as);
+        let h = height_fraction(r_p);
+        if cheap {
+            // Search with double steps and no detail; on a hit, step back
+            // and march the cloud in full.
+            if cloud_density(p, h, t, false).x > 0.0 {
+                cheap = false;
+                empty = 0u;
+                t = max(t - dt, t0);
+            } else {
+                t += 2.0 * dt;
+            }
+            continue;
+        }
+        let sample = cloud_density(p, h, t, detail);
+        let sigma_t = sample.x;
+        if sigma_t <= 0.0 {
+            empty += 1u;
+            cheap = empty >= EMPTY_SAMPLES;
+            t += dt;
+            continue;
+        }
+        empty = 0u;
+
+        // The sun at the sample: dimmed by the atmosphere below it and
+        // gone once it sets for the sample (later than for the ground).
+        let up_p = p_as / r_p;
+        let mu_sun = dot(up_p, params.sun_dir);
+        let mu_horizon = -sqrt(max((r_p - params.inner_radius) * (r_p + params.inner_radius), 0.0)) / r_p;
+        let sun_visible = smoothstep(mu_horizon, mu_horizon + horizon_mu_margin, mu_sun);
+        var in_scatter = vec3(0.0);
+        if sun_visible > 0.0 {
+            let sun = params.sun_illuminance * sample_transmittance_lut(r_p, mu_sun) * sun_visible;
+            var tau = 0.0;
+            var previous = -16.0;
+            for (var k = 0; k < sun_taps; k++) {
+                let d = select(sun_tap(k), LONG_SUN_TAP, k == sun_taps - 1);
+                let q = p + params.sun_dir * d;
+                let h_q = height_fraction(length(p_as + params.sun_dir * d));
+                tau += cloud_density(q, h_q, t, detail && k < 2).x * (d - previous);
+                previous = d;
+            }
+            let powder = mix(1.0 - exp(-2.0 * tau), 1.0, saturate(cos_theta * 0.5 + 0.5));
+            // Multiple scattering as octaves of ever softer, more
+            // penetrating single scattering (Wrenninge et al.).
+            var octaves = 0.0;
+            var a = 1.0;
+            var b = 1.0;
+            var c = 1.0;
+            for (var o = 0; o < 3; o++) {
+                octaves += b * cloud_phase(cos_theta, c) * exp(-a * tau);
+                a *= 0.5;
+                b *= 0.5;
+                c *= 0.5;
+            }
+            in_scatter = sun * octaves * powder;
+        }
+        let sky_light = mix(ambient.bottom, ambient.top, saturate(h)) * (1.0 - 0.5 * saturate(sample.y));
+        let source = ALBEDO * sigma_t * (in_scatter + sky_light);
+
+        // Energy-conserving integration over the step (Hillaire 2015).
+        let step_transmittance = exp(-sigma_t * dt);
+        radiance += transmittance * (source - source * step_transmittance) / sigma_t;
+        weighted_t += transmittance * (1.0 - step_transmittance) * t;
+        transmittance *= step_transmittance;
+        t += dt;
+    }
+    return CloudRay(radiance, transmittance, weighted_t / max(1.0 - transmittance, 1e-4));
+}
+
+@compute @workgroup_size(8, 8)
+fn march(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) local: u32) {
+    let cam_as = (params.world_to_atmosphere * vec4(view.world_position, 1.0)).xyz;
+    let r_cam = max(length(cam_as), params.inner_radius + 1.0);
+    // Every thread reaches the barrier before any returns.
+    sample_sky(local, r_cam);
+    workgroupBarrier();
+    let ambient = sky_ambient();
 
     let texel = id.xy;
     if any(texel >= textureDimensions(march_out)) {
@@ -485,135 +642,76 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation
     let up = cam_as / max(length(cam_as), 1.0);
     let mu = dot(dir_as, up);
 
-    // The stretch of the ray inside the layer.
-    let r_bottom = params.inner_radius + params.bottom;
-    let r_top = params.inner_radius + params.top;
-    let bottom_hits = sphere_hits(r_cam, mu, r_bottom);
-    let top_hits = sphere_hits(r_cam, mu, r_top);
-    var t0 = 0.0;
-    var t1 = 0.0;
-    if r_cam < r_bottom {
-        // Below the layer: rays into the ground never reach it.
-        if ray_intersects_ground(r_cam, mu) {
-            textureStore(march_out, texel, vec4(0.0, 0.0, 0.0, 1.0));
-            return;
-        }
-        t0 = bottom_hits.y;
-        t1 = top_hits.y;
-    } else if r_cam < r_top {
-        t1 = select(top_hits.y, bottom_hits.x, bottom_hits.x > 0.0);
-    } else {
-        if top_hits.y <= 0.0 {
-            textureStore(march_out, texel, vec4(0.0, 0.0, 0.0, 1.0));
-            return;
-        }
-        t0 = max(top_hits.x, 0.0);
-        t1 = select(top_hits.y, bottom_hits.x, bottom_hits.x > 0.0);
-    }
-    t0 = min(t0, 50000.0);
-    t1 = min(t1, t0 + 60000.0);
-
-    let cos_theta = dot(dir, params.sun_dir);
-    let horizon_mu_margin = 0.0087; // sin(0.5 degrees)
-    var transmittance = 1.0;
-    var radiance = vec3(0.0);
-    var weighted_t = 0.0;
     // Fresh white-noise jitter every frame and no history: grain, like the
     // rest of the renderer's sampling, rather than a fixed dither pattern.
     let jitter = f32(pcg3d(vec3(texel, params.frame)).x >> 8u) / 16777216.0;
-    var t = t0 + jitter * mix(NEAR_STEP, FAR_STEP, saturate(t0 / 30000.0));
-    var cheap = true;
-    var empty = 0u;
-    for (var i = 0u; i < MAX_STEPS; i++) {
-        if t >= t1 || transmittance < 0.01 {
-            break;
-        }
-        let dt = mix(NEAR_STEP, FAR_STEP, saturate(t / 30000.0));
-        let p = view.world_position + t * dir;
-        let p_as = cam_as + t * dir_as;
-        let r_p = length(p_as);
-        let h = height_fraction(r_p);
-        if cheap {
-            // Search with double steps and no detail; on a hit, step back
-            // and march the cloud in full.
-            if cloud_density(p, h, t, false).x > 0.0 {
-                cheap = false;
-                empty = 0u;
-                t = max(t - dt, t0);
-            } else {
-                t += 2.0 * dt;
-            }
-            continue;
-        }
-        let sample = cloud_density(p, h, t, true);
-        let sigma_t = sample.x;
-        if sigma_t <= 0.0 {
-            empty += 1u;
-            cheap = empty >= EMPTY_SAMPLES;
-            t += dt;
-            continue;
-        }
-        empty = 0u;
-
-        // The sun at the sample: dimmed by the atmosphere below it and
-        // gone once it sets for the sample (later than for the ground).
-        let up_p = p_as / r_p;
-        let mu_sun = dot(up_p, params.sun_dir);
-        let mu_horizon = -sqrt(max((r_p - params.inner_radius) * (r_p + params.inner_radius), 0.0)) / r_p;
-        let sun_visible = smoothstep(mu_horizon, mu_horizon + horizon_mu_margin, mu_sun);
-        var in_scatter = vec3(0.0);
-        if sun_visible > 0.0 {
-            let sun = params.sun_illuminance * sample_transmittance_lut(r_p, mu_sun) * sun_visible;
-            var tau = 0.0;
-            var previous = -16.0;
-            for (var k = 0; k < 6; k++) {
-                let d = sun_tap(k);
-                let q = p + params.sun_dir * d;
-                let h_q = height_fraction(length(p_as + params.sun_dir * d));
-                tau += cloud_density(q, h_q, t, k < 2).x * (d - previous);
-                previous = d;
-            }
-            let powder = mix(1.0 - exp(-2.0 * tau), 1.0, saturate(cos_theta * 0.5 + 0.5));
-            // Multiple scattering as octaves of ever softer, more
-            // penetrating single scattering (Wrenninge et al.).
-            var octaves = 0.0;
-            var a = 1.0;
-            var b = 1.0;
-            var c = 1.0;
-            for (var o = 0; o < 3; o++) {
-                octaves += b * cloud_phase(cos_theta, c) * exp(-a * tau);
-                a *= 0.5;
-                b *= 0.5;
-                c *= 0.5;
-            }
-            in_scatter = sun * octaves * powder;
-        }
-        let sky_light = mix(ambient_bottom, ambient_top, saturate(h)) * (1.0 - 0.5 * saturate(sample.y));
-        let source = ALBEDO * sigma_t * (in_scatter + sky_light);
-
-        // Energy-conserving integration over the step (Hillaire 2015).
-        let step_transmittance = exp(-sigma_t * dt);
-        radiance += transmittance * (source - source * step_transmittance) / sigma_t;
-        weighted_t += transmittance * (1.0 - step_transmittance) * t;
-        transmittance *= step_transmittance;
-        t += dt;
-    }
+    let ray = march_ray(view.world_position, cam_as, r_cam, dir, dir_as, mu, jitter, ambient, MAX_STEPS, SUN_TAPS, true);
 
     var cloud = vec3(0.0);
     var cloud_transmittance = 1.0;
-    if transmittance < 1.0 {
+    if ray.transmittance < 1.0 {
         // Fog the cloud as if it sat at its transmittance-weighted depth.
-        let t_cloud = weighted_t / max(1.0 - transmittance, 1e-4);
-        let air = sample_transmittance_lut_segment(r_cam, mu, t_cloud);
-        let in_front = sample_aerial_view_lut(uv, min(t_cloud, params.aerial_view_lut_max_distance));
-        cloud = radiance * air + in_front * (1.0 - transmittance);
+        let air = sample_transmittance_lut_segment(r_cam, mu, ray.depth);
+        let in_front = sample_aerial_view_lut(uv, min(ray.depth, params.aerial_view_lut_max_distance));
+        cloud = ray.radiance * air + in_front * (1.0 - ray.transmittance);
         // Far clouds fade into the sky already drawn behind them, so the
         // end of the aerial-view LUT leaves no seam.
-        let horizon = smoothstep(HORIZON_FADE_START, HORIZON_FADE_END, t_cloud);
+        let horizon = smoothstep(HORIZON_FADE_START, HORIZON_FADE_END, ray.depth);
         cloud *= 1.0 - horizon;
-        cloud_transmittance = mix(transmittance, 1.0, horizon);
+        cloud_transmittance = mix(ray.transmittance, 1.0, horizon);
     }
     textureStore(march_out, texel, vec4(cloud * view.exposure, cloud_transmittance));
+}
+
+// --- Panorama --------------------------------------------------------------
+
+// The clouds of the upper hemisphere seen from the camera, for the glass
+// reflections (voxel_glass.wesl's `sky_radiance`): texel u is the azimuth
+// atan2(x, -z) / 2pi + 0.5, v the direction's height dir.y (equal area
+// in elevation). rgb holds the cloud's radiance in front of the sky in
+// the environment map's units (not exposed), a the share of the sky behind
+// it that shows. A cheaper march than the view's: no detail noise, fewer
+// steps and sun taps, and the aerial perspective approximated from the
+// averaged sky (the aerial-view LUT covers the screen, not every
+// direction): the sky's in-scatter along the ray, as far as the cloud is.
+@compute @workgroup_size(8, 8)
+fn panorama(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) local: u32) {
+    let cam_as = (params.world_to_atmosphere * vec4(params.camera, 1.0)).xyz;
+    let r_cam = max(length(cam_as), params.inner_radius + 1.0);
+    sample_sky(local, r_cam);
+    workgroupBarrier();
+    let ambient = sky_ambient();
+
+    let size = textureDimensions(panorama_out);
+    if any(id.xy >= size) {
+        return;
+    }
+    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(size);
+    let azimuth = (uv.x - 0.5) * 2.0 * PI;
+    let flat = sqrt(max(1.0 - uv.y * uv.y, 0.0));
+    let dir = vec3(sin(azimuth) * flat, uv.y, -cos(azimuth) * flat);
+    let dir_as = normalize((params.world_to_atmosphere * vec4(dir, 0.0)).xyz);
+    let up = cam_as / max(length(cam_as), 1.0);
+    let mu = dot(dir_as, up);
+
+    let jitter = f32(pcg3d(vec3(id.xy, params.frame)).x >> 8u) / 16777216.0;
+    let ray = march_ray(params.camera, cam_as, r_cam, dir, dir_as, mu, jitter, ambient, PANORAMA_STEPS, PANORAMA_SUN_TAPS, false);
+
+    var cloud = vec3(0.0);
+    var cloud_transmittance = 1.0;
+    if ray.transmittance < 1.0 {
+        let air = sample_transmittance_lut_segment(r_cam, mu, ray.depth);
+        // The sky's in-scatter towards the ray's height, cut to the share
+        // of the whole atmosphere's extinction that lies before the cloud.
+        let sky = mix(ambient.horizon, ambient.top, saturate((mu - 0.05) / 0.45));
+        let whole = sample_transmittance_lut(r_cam, mu);
+        let in_front = sky * saturate((1.0 - air) / max(1.0 - whole, vec3(1e-3)));
+        cloud = ray.radiance * air + in_front * (1.0 - ray.transmittance);
+        let horizon = smoothstep(HORIZON_FADE_START, HORIZON_FADE_END, ray.depth);
+        cloud *= 1.0 - horizon;
+        cloud_transmittance = mix(ray.transmittance, 1.0, horizon);
+    }
+    textureStore(panorama_out, id.xy, vec4(cloud, cloud_transmittance));
 }
 
 // --- Shadows ---------------------------------------------------------------

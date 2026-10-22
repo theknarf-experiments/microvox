@@ -57,7 +57,7 @@
 //! `--no-clouds` leaves the raymarched cloud layer out of the sky (for
 //! A/B), `--cloud-coverage <0..1>` sets the share of the sky it covers
 //! (default 0.45) and `--cloud-scale <n>` marches it once per n² pixels
-//! (default 2),
+//! (default 3),
 //! `--no-atmosphere` drops the sky and its environment lighting (and the
 //! clouds with it),
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
@@ -243,7 +243,7 @@ fn parse_args() -> (bool, Scene, Options) {
             .unwrap_or(0.45),
         cloud_scale: value_of("--cloud-scale")
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2),
+            .unwrap_or(3),
         record_fps: value_of("--record-fps")
             .and_then(|v| v.parse().ok())
             .unwrap_or(10.0),

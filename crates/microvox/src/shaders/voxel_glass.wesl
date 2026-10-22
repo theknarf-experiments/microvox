@@ -457,8 +457,8 @@ struct RayQueue {
     sky: array<vec4<f32>, 6>,
 }
 
-// The reflection pass binds 0-4, the colour pass 4-7 (see
-// `glass_reflect_layout` and `glass_inputs_layout` in render.rs).
+// The reflection pass binds 0-4 and 8-11, the colour pass 3-7 and 10-11
+// (see `glass_reflect_layout` and `glass_inputs_layout` in render.rs).
 @group(3) @binding(0) var<storage, read> light_keys: array<LightKey>;
 @group(3) @binding(1) var<storage, read> light_cache: array<LightCacheEntry>;
 @group(3) @binding(2) var<storage, read> queue: RayQueue;
@@ -478,6 +478,11 @@ struct RayQueue {
 // The cloud shadow map and its repeating sampler (reflection pass).
 @group(3) @binding(8) var cloud_shadow: texture_2d<f32>;
 @group(3) @binding(9) var cloud_sampler: sampler;
+// The clouds over the camera (voxel_clouds.wesl's `panorama`) and its
+// sampler, repeating around the azimuth: rgb the cloud in front of the
+// sky, a the share of the sky behind it that shows.
+@group(3) @binding(10) var cloud_panorama: texture_2d<f32>;
+@group(3) @binding(11) var panorama_sampler: sampler;
 
 const PROBES: u32 = 16u;
 const MIN_LEVEL: i32 = -1;
@@ -796,15 +801,39 @@ fn refracted_pixel(
     return sample;
 }
 
-@if(!ENVIRONMENT_MAP)
+// The sky in direction `dir`: the environment map with the clouds of the
+// panorama in front of it above the horizon, while the clouds are on.
 fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
+    let sky = environment_radiance(dir);
+    if dir.y <= 0.0 || params.clouds == 0.0 {
+        return sky;
+    }
+    let uv = vec2(atan2(dir.x, -dir.z) / (2.0 * PI) + 0.5, dir.y);
+    let cloud = textureSampleLevel(cloud_panorama, panorama_sampler, uv, 0.0);
+    return sky * cloud.a + cloud.rgb * environment_intensity();
+}
+
+// Without an environment map there is no sky for clouds to stand in.
+@if(!ENVIRONMENT_MAP)
+fn environment_intensity() -> f32 {
+    return 0.0;
+}
+// The environment map's intensity, which the clouds share so they stay in
+// its units.
+@if(ENVIRONMENT_MAP)
+fn environment_intensity() -> f32 {
+    return view_bindings::light_probes.intensity_for_view;
+}
+
+@if(!ENVIRONMENT_MAP)
+fn environment_radiance(dir: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.0);
 }
 // The view's environment map in direction `dir`, at the mip glass's
 // roughness calls for; zero without one. Follows Bevy's `compute_radiances`
 // for the view probe alone (no reflection probes, no irradiance).
 @if(ENVIRONMENT_MAP)
-fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
+fn environment_radiance(dir: vec3<f32>) -> vec3<f32> {
     let probes = &view_bindings::light_probes;
     let index = (*probes).view_cubemap_index;
     if index < 0 {

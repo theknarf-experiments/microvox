@@ -22,7 +22,9 @@
 //! transmittance through the layer and the cloud cover overhead, which the
 //! lighting, trace and glass shaders apply to the sun and the sky as they
 //! read them (never to what the light cache keeps, so a drifting shadow
-//! leaves no trail in it).
+//! leaves no trail in it). The same pass marches a small panorama of the
+//! clouds over the camera, which the glass panes mirror where they reflect
+//! the sky.
 //!
 //! One fullscreen pass then composites the march over the sky pixels after
 //! Bevy's sky pass, upsampling with a bilinear filter that skips texels the
@@ -104,7 +106,9 @@ pub struct VoxelClouds {
 
 impl Default for VoxelClouds {
     /// Scattered fair-weather cumulus between 1.5 and 4 km in a light
-    /// breeze, marched at half resolution.
+    /// breeze, marched at a third of the resolution (one ray per 3x3
+    /// pixels: at 2560x1440 that kept the clouds within 1 ms on the long
+    /// street, where half resolution took up to 1.6 ms).
     fn default() -> Self {
         Self {
             coverage: 0.45,
@@ -114,7 +118,7 @@ impl Default for VoxelClouds {
             wind: Vec2::new(12.0, 4.0),
             rise: 0.5,
             offset: Vec3::ZERO,
-            scale: 2,
+            scale: 3,
         }
     }
 }
@@ -204,8 +208,12 @@ const SHADOW_SIZE: u32 = 512;
 /// Frames the shadow pass takes to refresh the whole map: one texel of
 /// every 2x2 block each frame.
 const SHADOW_PHASES: u32 = 4;
+/// The panorama's size: azimuth by the height of the direction (dir.y),
+/// over the upper hemisphere.
+const PANORAMA_SIZE: UVec2 = UVec2::new(256, 64);
 /// The march output: cloud radiance (pre-exposed) and transmittance, or a
-/// negative alpha where the sky gate skipped the texel.
+/// negative alpha where the sky gate skipped the texel. The panorama holds
+/// the same, not exposed.
 const MARCH_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
 /// The noise the cloud density is built from. Baked once by the first
@@ -220,6 +228,12 @@ pub(crate) struct CloudTextures {
     pub(crate) shadow: TextureView,
     /// Repeating bilinear sampler for the shadow map.
     pub(crate) shadow_sampler: Sampler,
+    /// The clouds over the camera for the glass reflections (rgb radiance
+    /// in front of the sky, not exposed; a the sky's share), refreshed with
+    /// the shadow map; read with `panorama_sampler`. Starts out cloudless.
+    pub(crate) panorama: TextureView,
+    /// Bilinear sampler for the panorama, repeating around the azimuth.
+    pub(crate) panorama_sampler: Sampler,
     /// The bake's storage views of the three textures; created with the
     /// first view's inputs, since the layout comes from the pipeline cache.
     bake_bind_group: Option<BindGroup>,
@@ -246,10 +260,12 @@ pub(crate) struct CloudPipelines {
     bake_layout: BindGroupLayoutDescriptor,
     /// The march texture and the view's depth, read by the composite.
     composite_layout: BindGroupLayoutDescriptor,
-    /// The parameters, the noise and the shadow map's storage view.
+    /// The parameters, the noise, the atmosphere LUTs and the storage views
+    /// of the shadow map and the panorama.
     shadow_layout: BindGroupLayoutDescriptor,
     march: CachedComputePipelineId,
     shadow: CachedComputePipelineId,
+    panorama: CachedComputePipelineId,
     bake_shape: CachedComputePipelineId,
     bake_detail: CachedComputePipelineId,
     bake_weather: CachedComputePipelineId,
@@ -258,6 +274,11 @@ pub(crate) struct CloudPipelines {
     composite: HashMap<TextureFormat, CachedRenderPipelineId>,
     /// Repeating trilinear sampler for the noise.
     noise_sampler: Sampler,
+    /// Times the march is dispatched per view, from the
+    /// `MICROVOX_CLOUD_REPEAT` environment variable (default 1): a debug
+    /// knob that lifts the march's cost above the frame time's noise when
+    /// measuring it (each extra dispatch rewrites the same texels).
+    march_repeat: u32,
 }
 
 fn init_cloud_pipelines(
@@ -319,6 +340,9 @@ fn init_cloud_pipelines(
             ShaderStages::COMPUTE,
             (
                 (1, uniform_buffer_sized(false, None)),
+                (2, texture_2d(TextureSampleType::Float { filterable: true })),
+                (4, texture_2d(TextureSampleType::Float { filterable: true })),
+                (5, sampler(SamplerBindingType::Filtering)),
                 (7, texture_3d(TextureSampleType::Float { filterable: true })),
                 (8, texture_3d(TextureSampleType::Float { filterable: true })),
                 (9, texture_2d(TextureSampleType::Float { filterable: true })),
@@ -326,6 +350,10 @@ fn init_cloud_pipelines(
                 (
                     23,
                     texture_storage_2d(TextureFormat::Rgba8Unorm, StorageTextureAccess::WriteOnly),
+                ),
+                (
+                    24,
+                    texture_storage_2d(MARCH_FORMAT, StorageTextureAccess::WriteOnly),
                 ),
             ),
         ),
@@ -355,6 +383,7 @@ fn init_cloud_pipelines(
     };
     let march = compute("microvox_cloud_march", &march_layout, "march".into());
     let shadow = compute("microvox_cloud_shadow", &shadow_layout, "shadow".into());
+    let panorama = compute("microvox_cloud_panorama", &shadow_layout, "panorama".into());
     let bake_shape = compute(
         "microvox_cloud_bake_shape",
         &bake_layout,
@@ -429,9 +458,49 @@ fn init_cloud_pipelines(
         min_filter: FilterMode::Linear,
         ..default()
     });
+    // Cleared to no clouds (nothing in front, the whole sky behind) in the
+    // same way, for reflections before the first panorama dispatch.
+    let panorama_texture = render_device.create_texture(&TextureDescriptor {
+        label: Some("microvox_cloud_panorama"),
+        size: Extent3d {
+            width: PANORAMA_SIZE.x,
+            height: PANORAMA_SIZE.y,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: MARCH_FORMAT,
+        usage: TextureUsages::STORAGE_BINDING
+            | TextureUsages::TEXTURE_BINDING
+            | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    // Half floats (0, 0, 0, 1), little endian.
+    let clear_texel = [0u8, 0, 0, 0, 0, 0, 0x00, 0x3c];
+    render_queue.write_texture(
+        panorama_texture.as_image_copy(),
+        &clear_texel.repeat((PANORAMA_SIZE.x * PANORAMA_SIZE.y) as usize),
+        TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(PANORAMA_SIZE.x * 8),
+            rows_per_image: None,
+        },
+        panorama_texture.size(),
+    );
+    let panorama_sampler = render_device.create_sampler(&SamplerDescriptor {
+        label: Some("microvox_cloud_panorama_sampler"),
+        address_mode_u: AddressMode::Repeat,
+        address_mode_v: AddressMode::ClampToEdge,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        ..default()
+    });
     commands.insert_resource(CloudTextures {
         shadow: shadow_texture.create_view(&TextureViewDescriptor::default()),
         shadow_sampler,
+        panorama: panorama_texture.create_view(&TextureViewDescriptor::default()),
+        panorama_sampler,
         shadow_frames: AtomicU32::new(0),
         shape: noise_texture("microvox_cloud_shape", SHAPE_SIZE, TextureDimension::D3),
         detail: noise_texture("microvox_cloud_detail", DETAIL_SIZE, TextureDimension::D3),
@@ -455,12 +524,18 @@ fn init_cloud_pipelines(
         shadow_layout,
         march,
         shadow,
+        panorama,
         bake_shape,
         bake_detail,
         bake_weather,
         composite_shader,
         composite: HashMap::default(),
         noise_sampler,
+        march_repeat: std::env::var("MICROVOX_CLOUD_REPEAT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1u32)
+            .max(1),
     });
 }
 
@@ -678,11 +753,15 @@ fn prepare_cloud_inputs(
                 &pipeline_cache.get_bind_group_layout(&pipelines.shadow_layout),
                 &BindGroupEntries::with_indices((
                     (1, params_buffer.as_entire_binding()),
+                    (2, &atmosphere_textures.transmittance_lut.default_view),
+                    (4, &atmosphere_textures.sky_view_lut.default_view),
+                    (5, &**atmosphere_sampler),
                     (7, &textures.shape),
                     (8, &textures.detail),
                     (9, &textures.weather),
                     (10, &pipelines.noise_sampler),
                     (23, &textures.shadow),
+                    (24, &textures.panorama),
                 )),
             )
         });
@@ -736,9 +815,10 @@ fn bake_noise(
     true
 }
 
-/// Maps the clouds' shadow over the ground around the camera (baking the
-/// noise first, once), on the one view that carries the shadow inputs.
-/// Compute only: it touches neither the colour nor the depth target.
+/// Maps the clouds' shadow over the ground around the camera and marches
+/// the glass reflections' panorama (baking the noise first, once), on the
+/// one view that carries the shadow inputs. Compute only: it touches
+/// neither the colour nor the depth target.
 pub(crate) fn draw_voxel_cloud_shadow(
     view: ViewQuery<&CloudViewInputs, Without<VoxelLightingView>>,
     mut render_context: RenderContext,
@@ -770,11 +850,15 @@ pub(crate) fn draw_voxel_cloud_shadow(
         if !textures.shadow_ready() {
             textures.shadow_frames.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(panorama) = pipeline_cache.get_compute_pipeline(pipelines.panorama) {
+            compute.set_pipeline(panorama);
+            compute.dispatch_workgroups(PANORAMA_SIZE.x / 8, PANORAMA_SIZE.y / 8, 1);
+        }
     }
     span.end(&mut compute);
 }
 
-/// Marches the cloud layer at low resolution/// Marches the cloud layer at low resolution (baking the noise first, once)
+/// Marches the cloud layer at low resolution (baking the noise first, once)
 /// and composites it over the sky pixels of the view's colour target.
 pub(crate) fn draw_voxel_clouds(
     view: ViewQuery<CloudDrawQuery, Without<VoxelLightingView>>,
@@ -807,7 +891,9 @@ pub(crate) fn draw_voxel_clouds(
         if baked {
             compute.set_pipeline(march);
             compute.set_bind_group(0, &inputs.march_bind_group, &[view_offset.offset]);
-            compute.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
+            for _ in 0..pipelines.march_repeat {
+                compute.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
+            }
         }
         span.end(&mut compute);
         baked

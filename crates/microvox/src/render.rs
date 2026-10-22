@@ -1079,6 +1079,11 @@ fn init_voxel_pipelines(
                 (4, texture_depth_2d()),
                 (8, texture_2d(TextureSampleType::Float { filterable: true })),
                 (9, sampler(SamplerBindingType::Filtering)),
+                (
+                    10,
+                    texture_2d(TextureSampleType::Float { filterable: true }),
+                ),
+                (11, sampler(SamplerBindingType::Filtering)),
             ),
         ),
     );
@@ -1087,10 +1092,16 @@ fn init_voxel_pipelines(
         &BindGroupLayoutEntries::with_indices(
             ShaderStages::FRAGMENT,
             (
+                (3, uniform_buffer_sized(false, None)),
                 (4, texture_depth_2d()),
                 (5, texture_2d(TextureSampleType::Float { filterable: true })),
                 (6, sampler(SamplerBindingType::Filtering)),
                 (7, texture_2d(TextureSampleType::Float { filterable: true })),
+                (
+                    10,
+                    texture_2d(TextureSampleType::Float { filterable: true }),
+                ),
+                (11, sampler(SamplerBindingType::Filtering)),
             ),
         ),
     );
@@ -2448,6 +2459,8 @@ fn prepare_voxel_view_inputs(
                         (4, depth_view),
                         (8, &cloud_textures.shadow),
                         (9, &cloud_textures.shadow_sampler),
+                        (10, &cloud_textures.panorama),
+                        (11, &cloud_textures.panorama_sampler),
                     )),
                 );
                 (reflection, reflect_depth, bind_group)
@@ -2463,10 +2476,13 @@ fn prepare_voxel_view_inputs(
                 "microvox_glass_inputs",
                 &pipeline_cache.get_bind_group_layout(&pipelines.glass_inputs_layout),
                 &BindGroupEntries::with_indices((
+                    (3, params.as_entire_binding()),
                     (4, depth_view),
                     (5, &behind.default_view),
                     (6, &pipelines.glass_sampler),
                     (7, reflection_view),
+                    (10, &cloud_textures.panorama),
+                    (11, &cloud_textures.panorama_sampler),
                 )),
             );
             GlassViewInputs {
