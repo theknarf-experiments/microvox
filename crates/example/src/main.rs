@@ -54,7 +54,12 @@
 //! pass but mirrors the sky map instead of tracing the voxel world, and
 //! `--no-refraction` reads what shows through a pane straight behind it
 //! instead of where the glass bends it (all for A/B),
-//! `--no-atmosphere` drops the sky and its environment lighting,
+//! `--no-clouds` leaves the raymarched cloud layer out of the sky (for
+//! A/B), `--cloud-coverage <0..1>` sets the share of the sky it covers
+//! (default 0.45) and `--cloud-scale <n>` marches it once per n² pixels
+//! (default 2),
+//! `--no-atmosphere` drops the sky and its environment lighting (and the
+//! clouds with it),
 //! `--no-sky-light` keeps the sky but drops its environment-map light,
 //! `--no-bloom` drops bloom, `--tonemapping aces|agx|tony|filmic|reinhard|none`
 //! picks the tonemapping curve (default TonyMcMapface, which rolls bright
@@ -93,8 +98,8 @@ use bevy::winit::WinitPlugin;
 use microvox::{
     DayCyclePlugin, MicrovoxPlugin, OffscreenPlugin, OffscreenTarget, Recorder, RecordingPlugin,
     RemoteControlPlugin, StaticSkyLight, StaticSkyLightPlugin, SunCycle, SunExposure, TimeOfDay,
-    VoxModel, VoxelLighting, VoxelLightingView, VoxelVolume, VoxelVolumeLights, VoxelWorld,
-    start_recording, stop_recording,
+    VoxModel, VoxelClouds, VoxelLighting, VoxelLightingView, VoxelVolume, VoxelVolumeLights,
+    VoxelWorld, start_recording, stop_recording,
 };
 
 /// The workspace `assets/` directory, resolved at compile time so the binary
@@ -151,6 +156,12 @@ struct Options {
     glass_reflections: bool,
     /// Refract what shows through the glass.
     refraction: bool,
+    /// Draw the cloud layer.
+    clouds: bool,
+    /// Share of the sky the clouds cover.
+    cloud_coverage: f32,
+    /// Pixels per marched cloud texel along each axis.
+    cloud_scale: u32,
 }
 
 /// What the example shows.
@@ -226,6 +237,13 @@ fn parse_args() -> (bool, Scene, Options) {
         glass_pass: !args.iter().any(|a| a == "--no-glass-pass"),
         glass_reflections: !args.iter().any(|a| a == "--no-glass-reflections"),
         refraction: !args.iter().any(|a| a == "--no-refraction"),
+        clouds: !args.iter().any(|a| a == "--no-clouds"),
+        cloud_coverage: value_of("--cloud-coverage")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.45),
+        cloud_scale: value_of("--cloud-scale")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2),
         record_fps: value_of("--record-fps")
             .and_then(|v| v.parse().ok())
             .unwrap_or(10.0),
@@ -381,6 +399,13 @@ fn main() {
         glass_pass: options.glass_pass,
         glass_reflections: options.glass_reflections,
         refraction: options.refraction,
+        // Clouds are drawn over the atmosphere's sky.
+        clouds: options.clouds && options.atmosphere,
+        ..default()
+    })
+    .insert_resource(VoxelClouds {
+        coverage: options.cloud_coverage,
+        scale: options.cloud_scale,
         ..default()
     })
     .insert_resource(options)

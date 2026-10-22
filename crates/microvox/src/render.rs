@@ -96,6 +96,7 @@ use crate::chunk::{
     BRICKS_PER_CHUNK, CHUNK_SIZE, ChunkData, FACES_PER_MESH_WORKGROUP, MIP_LEVELS, PADDED_WORDS,
     SLOT_WORDS, chunk_model_with,
 };
+use crate::clouds::{CloudPlugin, draw_voxel_clouds};
 use crate::lighting_view::{VoxelLightingView, raise_cluster_capacity, sync_lighting_views};
 use crate::vox::VoxModel;
 
@@ -213,6 +214,10 @@ pub struct VoxelLighting {
     /// bottles bend their background and windows shift it at grazing
     /// angles. Off reads straight behind each pixel, for A/B.
     pub refraction: bool,
+    /// Draw a raymarched cloud layer in the sky (shaped and lit as
+    /// [`VoxelClouds`](crate::VoxelClouds) says) over the atmosphere, for
+    /// cameras with one. Off for A/B.
+    pub clouds: bool,
 }
 
 impl Default for VoxelLighting {
@@ -231,6 +236,7 @@ impl Default for VoxelLighting {
             glass_pass: true,
             glass_reflections: true,
             refraction: true,
+            clouds: true,
         }
     }
 }
@@ -341,6 +347,7 @@ impl Plugin for VoxelRenderPlugin {
                 ExtractResourcePlugin::<VoxelWorld>::default(),
                 ExtractResourcePlugin::<VoxelLighting>::default(),
                 ExtractComponentPlugin::<VoxelLightingView>::default(),
+                CloudPlugin,
             ))
             .add_systems(PostUpdate, chunk_volumes)
             .add_systems(Startup, raise_cluster_capacity)
@@ -398,11 +405,20 @@ impl Plugin for VoxelRenderPlugin {
                         .after(draw_voxel_shadow_mask)
                         .after(draw_voxel_restir)
                         .before(main_opaque_pass_3d),
+                    // Clouds go over the sky Bevy's sky pass (private, so
+                    // not nameable; it runs between the opaque and
+                    // transparent passes) draws over every sky pixel, and
+                    // before the glass, which copies the lit image to show
+                    // through the panes.
+                    draw_voxel_clouds
+                        .after(main_transparent_pass_3d)
+                        .before(Core3dSystems::PostProcess),
                     // Glass goes over the finished opaque image, after the
-                    // sky pass (between Bevy's opaque and transparent
-                    // passes) has filled in what lies behind the panes.
+                    // sky and the clouds have filled in what lies behind
+                    // the panes.
                     draw_voxel_glass
                         .after(main_transparent_pass_3d)
+                        .after(draw_voxel_clouds)
                         .before(Core3dSystems::PostProcess),
                 ),
             );

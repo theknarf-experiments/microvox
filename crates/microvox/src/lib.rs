@@ -16,6 +16,7 @@
 //! ```
 
 mod chunk;
+mod clouds;
 pub mod day;
 mod lighting_view;
 pub mod lights;
@@ -32,6 +33,7 @@ use bevy::render::RenderPlugin;
 use bevy::render::settings::{RenderCreation, WgpuFeatures, WgpuSettings};
 
 pub use chunk::{BRICK_SIZE, CHUNK_SIZE, ChunkData, chunk_model, chunk_model_at, chunk_model_with};
+pub use clouds::{CLOUD_PERIOD, VoxelClouds};
 pub use day::{DayCyclePlugin, SunCycle, SunExposure, TimeOfDay};
 pub use lighting_view::VoxelLightingView;
 pub use lights::{VoxLights, VoxLightsLoader, VoxPointLight, VoxelVolumeLights};

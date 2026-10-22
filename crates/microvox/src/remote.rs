@@ -9,6 +9,7 @@
 //! | `microvox/status`     | none                                        | volume and chunk counts, the `hour` of the day cycle, plus `fps`, `frame_time_ms` and per-pass `gpu_ms` when the diagnostics plugins are active |
 //! | `microvox/camera`     | `{"position": [x,y,z], "look_at": [x,y,z]}` | cameras moved |
 //! | `microvox/time`       | `{"hour": 0..24}`                           | the hour set (needs `DayCyclePlugin`) |
+//! | `microvox/clouds`     | `{"enabled": bool, "coverage": f, "wind": [x,z], "offset": [x,y,z]}`, all optional | the cloud settings after the change |
 //! | `microvox/screenshot` | `{"path": "shot.png"}`                      | the path, written a frame later |
 //! | `microvox/record`     | `{"action": "start"|"stop", "dir": "..."}`   | the recording directory (needs `RecordingPlugin`; `dir` optional) |
 //! | `microvox/exit`       | none                                        | `true` |
@@ -19,10 +20,11 @@ use bevy::remote::{BrpError, BrpResult, RemotePlugin, error_codes, http::RemoteH
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::clouds::VoxelClouds;
 use crate::day::TimeOfDay;
 use crate::offscreen::request_screenshot;
 use crate::recording::{start_recording, stop_recording};
-use crate::render::VolumeStats;
+use crate::render::{VolumeStats, VoxelLighting};
 
 /// Adds the remote protocol server with microvox methods.
 pub struct RemoteControlPlugin {
@@ -45,6 +47,7 @@ impl Plugin for RemoteControlPlugin {
                 .with_method_main("microvox/status", status)
                 .with_method_main("microvox/camera", set_camera)
                 .with_method_main("microvox/time", set_time)
+                .with_method_main("microvox/clouds", set_clouds)
                 .with_method_main("microvox/screenshot", screenshot)
                 .with_method_main("microvox/record", record)
                 .with_method_main("microvox/exit", exit),
@@ -146,6 +149,57 @@ fn set_time(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
     let time = TimeOfDay::new(params.hour);
     world.insert_resource(time);
     Ok(json!({ "hour": time.hour }))
+}
+
+#[derive(Deserialize, Default)]
+struct CloudsParams {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    coverage: Option<f32>,
+    #[serde(default)]
+    wind: Option<[f32; 2]>,
+    #[serde(default)]
+    offset: Option<[f32; 3]>,
+}
+
+/// Changes the cloud layer: `enabled` switches it (`VoxelLighting::clouds`),
+/// the rest set [`VoxelClouds`] fields. A zero wind and a fixed offset
+/// freeze the clouds for reproducible shots.
+fn set_clouds(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
+    let params: CloudsParams = match params {
+        Some(_) => parse(params)?,
+        None => CloudsParams::default(),
+    };
+    let enabled = {
+        let mut lighting = world
+            .get_resource_mut::<VoxelLighting>()
+            .ok_or_else(|| invalid_params("no voxel renderer in this app"))?;
+        if let Some(enabled) = params.enabled {
+            lighting.clouds = enabled;
+        }
+        lighting.clouds
+    };
+    let mut clouds = world
+        .get_resource_mut::<VoxelClouds>()
+        .ok_or_else(|| invalid_params("no clouds in this app"))?;
+    if let Some(coverage) = params.coverage {
+        clouds.coverage = coverage.clamp(0.0, 1.0);
+    }
+    if let Some([x, z]) = params.wind {
+        clouds.wind = Vec2::new(x, z);
+    }
+    if let Some(offset) = params.offset {
+        clouds.offset = Vec3::from_array(offset);
+    }
+    Ok(json!({
+        "enabled": enabled,
+        "coverage": clouds.coverage,
+        "wind": clouds.wind.to_array(),
+        "rise": clouds.rise,
+        "offset": clouds.offset.to_array(),
+        "scale": clouds.scale,
+    }))
 }
 
 #[derive(Deserialize)]

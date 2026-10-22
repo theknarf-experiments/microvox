@@ -8,6 +8,9 @@ Usage:
   microvox-ctl.py [--port N] screenshot PATH [--timeout S]
   microvox-ctl.py [--port N] fly X Y Z --to X Y Z --look-at X Y Z [--seconds S] [--steps N] [--shot PATH]
                                                          move the camera like a player and screenshot on arrival
+  microvox-ctl.py [--port N] clouds [--on|--off] [--coverage C] [--wind X Z] [--offset X Y Z]
+                                                         change the cloud layer; --wind 0 0 with an --offset
+                                                         freezes it for reproducible shots
   microvox-ctl.py [--port N] record start [--dir DIR] | record stop
                                                          record frames + camera path (see recording-report.py)
   microvox-ctl.py [--port N] replay RECORDING --out DIR   drive the camera along a recording's meta.json,
@@ -84,6 +87,13 @@ def main():
     p = sub.add_parser("screenshot")
     p.add_argument("path")
     p.add_argument("--timeout", type=float, default=30)
+    p = sub.add_parser("clouds")
+    switch = p.add_mutually_exclusive_group()
+    switch.add_argument("--on", dest="enabled", action="store_const", const=True)
+    switch.add_argument("--off", dest="enabled", action="store_const", const=False)
+    p.add_argument("--coverage", type=float)
+    p.add_argument("--wind", type=float, nargs=2)
+    p.add_argument("--offset", type=float, nargs=3)
     p = sub.add_parser("record")
     p.add_argument("action", choices=["start", "stop"])
     p.add_argument("--dir")
@@ -128,6 +138,17 @@ def main():
             os.remove(path)
         result = rpc(args.port, "microvox/screenshot", {"path": path})
         wait_file(path, args.timeout)
+    elif args.command == "clouds":
+        params = {}
+        if args.enabled is not None:
+            params["enabled"] = args.enabled
+        if args.coverage is not None:
+            params["coverage"] = args.coverage
+        if args.wind:
+            params["wind"] = args.wind
+        if args.offset:
+            params["offset"] = args.offset
+        result = rpc(args.port, "microvox/clouds", params)
     elif args.command == "record":
         params = {"action": args.action}
         if args.dir:
