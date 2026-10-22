@@ -7,7 +7,7 @@
 //! | method                | params                                      | result |
 //! |-----------------------|---------------------------------------------|--------|
 //! | `microvox/status`     | none                                        | volume and chunk counts, the `hour` of the day cycle, plus `fps`, `frame_time_ms` and per-pass `gpu_ms` when the diagnostics plugins are active |
-//! | `microvox/camera`     | `{"position": [x,y,z], "look_at": [x,y,z]}` | cameras moved |
+//! | `microvox/camera`     | `{"position": [x,y,z], "look_at": [x,y,z]}` or `"rotation": [x,y,z,w]` instead of `look_at` | cameras moved |
 //! | `microvox/time`       | `{"hour": 0..24}`                           | the hour set (needs `DayCyclePlugin`) |
 //! | `microvox/clouds`     | `{"enabled": bool, "coverage": f, "wind": [x,z], "offset": [x,y,z]}`, all optional | the cloud settings after the change |
 //! | `microvox/screenshot` | `{"path": "shot.png"}`                      | the path, written a frame later |
@@ -118,6 +118,9 @@ struct CameraParams {
     position: [f32; 3],
     #[serde(default)]
     look_at: Option<[f32; 3]>,
+    /// An exact rotation (x, y, z, w), taking precedence over `look_at`.
+    #[serde(default)]
+    rotation: Option<[f32; 4]>,
 }
 
 fn set_camera(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
@@ -128,7 +131,9 @@ fn set_camera(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
         .query_filtered::<&mut Transform, (With<Camera3d>, Without<crate::VoxelLightingView>)>();
     for mut transform in cameras.iter_mut(world) {
         transform.translation = position;
-        if let Some(target) = params.look_at {
+        if let Some(rotation) = params.rotation {
+            transform.rotation = Quat::from_array(rotation).normalize();
+        } else if let Some(target) = params.look_at {
             transform.look_at(Vec3::from_array(target), Vec3::Y);
         }
         moved += 1;

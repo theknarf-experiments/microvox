@@ -5,7 +5,8 @@
 //! [`RecordingPlugin`] adds the [`Recorder`] resource. While a recording is
 //! active, every `1 / fps` seconds the current frame is captured to
 //! `<dir>/fNNNN.png` (encoded on a background thread, so the app keeps its
-//! frame rate) and the camera pose, time of day and frame time go into
+//! frame rate) and the camera pose, time of day, cloud state and frame time
+//! go into
 //! `<dir>/meta.json`, which `scripts/microvox-ctl.py replay` can drive a
 //! headless run along and `scripts/recording-report.py` summarises.
 
@@ -17,8 +18,10 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Capturing, Screenshot};
 use serde::Serialize;
 
+use crate::clouds::VoxelClouds;
 use crate::day::TimeOfDay;
 use crate::offscreen::request_screenshot_background;
+use crate::render::VoxelLighting;
 
 /// Adds the [`Recorder`] resource and the system that captures frames.
 pub struct RecordingPlugin;
@@ -87,8 +90,23 @@ pub struct FrameMeta {
     pub position: [f32; 3],
     /// A point the camera looks at, one metre ahead.
     pub look_at: [f32; 3],
+    /// The camera's rotation (x, y, z, w): exact where `look_at`, rounded
+    /// to f32 kilometres from the origin, is not.
+    pub rotation: [f32; 4],
     pub hour: f32,
+    /// The cloud layer as it was, so a replay shows the same clouds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clouds: Option<CloudState>,
     pub frame_time_ms: Option<f64>,
+}
+
+/// The cloud settings a frame was captured with.
+#[derive(Serialize, Clone, Debug)]
+pub struct CloudState {
+    pub enabled: bool,
+    pub coverage: f32,
+    pub wind: [f32; 2],
+    pub offset: [f32; 3],
 }
 
 #[derive(Serialize)]
@@ -183,14 +201,25 @@ fn record_frame(world: &mut World) {
             (
                 transform.translation(),
                 transform.forward().as_vec3(),
+                transform.rotation(),
                 camera.physical_target_size(),
             )
         })
     };
-    let Some((position, forward, size)) = pose else {
+    let Some((position, forward, rotation, size)) = pose else {
         return;
     };
     let hour = world.get_resource::<TimeOfDay>().map_or(0.0, |t| t.hour);
+    let clouds = world
+        .get_resource::<VoxelClouds>()
+        .map(|clouds| CloudState {
+            enabled: world
+                .get_resource::<VoxelLighting>()
+                .is_some_and(|lighting| lighting.clouds),
+            coverage: clouds.coverage,
+            wind: clouds.wind.to_array(),
+            offset: clouds.offset.to_array(),
+        });
     let frame_time_ms = world
         .get_resource::<DiagnosticsStore>()
         .and_then(|store| store.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME))
@@ -207,7 +236,9 @@ fn record_frame(world: &mut World) {
             time: now - active.started,
             position: position.to_array(),
             look_at: (position + forward).to_array(),
+            rotation: rotation.to_array(),
             hour,
+            clouds,
             frame_time_ms,
         });
         // Keep the cadence, but never queue a backlog after a stall.

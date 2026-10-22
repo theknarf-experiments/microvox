@@ -170,7 +170,18 @@ def main():
             delay = started + frame["time"] - time.time()
             if delay > 0:
                 time.sleep(delay)
-            rpc(args.port, "microvox/camera", {"position": frame["position"], "look_at": frame["look_at"]})
+            if "clouds" in frame:
+                # Put back where they stood when the frame was recorded;
+                # the wind stays as it was (its direction leans the cloud
+                # tops), so they drift only the moment until the capture.
+                cl = frame["clouds"]
+                rpc(args.port, "microvox/clouds", {"enabled": cl["enabled"], "coverage": cl["coverage"], "wind": cl["wind"], "offset": cl["offset"]})
+            camera = {"position": frame["position"]}
+            if "rotation" in frame:
+                camera["rotation"] = frame["rotation"]
+            else:
+                camera["look_at"] = frame["look_at"]
+            rpc(args.port, "microvox/camera", camera)
             path = os.path.join(out, f"f{frame['index']:04d}.png")
             if os.path.exists(path):
                 os.remove(path)
