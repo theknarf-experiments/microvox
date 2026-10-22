@@ -1,6 +1,6 @@
 // Volumetric clouds, in compute: bakes the tiling noise the cloud density is
 // built from (once), and marches the cloud layer for one view at a fraction
-// of its resolution. Each texel whose block of pixels shows some sky marches
+// of its resolution, then blends the march with the previous frames'. Each texel whose block of pixels shows some sky marches
 // its ray through the shell between the layer's base and top, lights each
 // sample by the sun (a short cone of optical depth taps, the sun's colour
 // at the sample from the atmosphere's transmittance LUT) and the sky (an
@@ -8,6 +8,11 @@
 // in front of it, and stores the radiance and the transmittance. Texels with
 // no sky in their block are stored with a negative alpha, which the
 // composite (voxel_cloud_composite.wesl) skips.
+//
+// Each march texel starts its steps at a different offset every frame, so a
+// single frame is grainy; the resolve reprojects the previous result by the
+// cloud's depth and blends a tenth of the new march into it, clipped to the
+// new march's neighbourhood so moving clouds and the camera leave no trail.
 //
 // The atmosphere functions below are copied from bevy_pbr's atmosphere
 // (functions.wesl, bruneton_functions.wesl) to read the radii and LUT sizes
@@ -46,6 +51,10 @@ struct CloudParams {
     wind_dir: vec2<f32>,
     // The camera the cloud shadow map is centred on, world space.
     camera: vec3<f32>,
+    // 1 when the resolve's history holds the previous frame's clouds.
+    history: u32,
+    // The previous frame's view, to reproject the history with.
+    previous_clip_from_world: mat4x4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -60,6 +69,15 @@ struct CloudParams {
 @group(0) @binding(9) var weather_map: texture_2d<f32>;
 @group(0) @binding(10) var noise_sampler: sampler;
 @group(0) @binding(11) var march_out: texture_storage_2d<rgba16float, write>;
+// Distance along the ray to the cloud a march texel shows.
+@group(0) @binding(12) var march_depth_out: texture_storage_2d<r32float, write>;
+
+// The resolve's own layout (it also binds `view` and `params`): this
+// frame's march and depth, the previous resolve and the output.
+@group(0) @binding(13) var current_march: texture_2d<f32>;
+@group(0) @binding(14) var current_depth: texture_2d<f32>;
+@group(0) @binding(15) var history: texture_2d<f32>;
+@group(0) @binding(16) var resolve_out: texture_storage_2d<rgba16float, write>;
 
 // The bake's own layout: storage views of the noise textures.
 @group(0) @binding(20) var shape_out: texture_storage_3d<rgba8unorm, write>;
@@ -90,6 +108,11 @@ const PANORAMA_STEPS: u32 = 24u;
 const PANORAMA_SUN_TAPS: i32 = 3;
 const NEAR_STEP: f32 = 60.0;
 const FAR_STEP: f32 = 600.0;
+// Close to the ray's origin steps shrink to this share of the distance, but
+// no shorter than MIN_STEP, so a cloud the camera flies through is sampled
+// finer than its own detail noise.
+const CLOSE_STEP_SHARE: f32 = 0.25;
+const MIN_STEP: f32 = 15.0;
 // Full-detail samples taken after the last non-empty one before the march
 // goes back to cheap double steps.
 const EMPTY_SAMPLES: u32 = 8u;
@@ -101,6 +124,11 @@ const HORIZON_FADE_START: f32 = 28000.0;
 const HORIZON_FADE_END: f32 = 50000.0;
 // Detail erosion only where it can still be seen.
 const DETAIL_DISTANCE: f32 = 25000.0;
+// Share of the new march the resolve blends into the history.
+const HISTORY_BLEND: f32 = 0.1;
+// Depth reprojected for a texel that shows no cloud: only the direction
+// matters that far out.
+const NO_CLOUD_DEPTH: f32 = 100000.0;
 // Single-scattering albedo of cloud droplets.
 const ALBEDO: f32 = 0.99;
 // The cloud shadow map: SHADOW_SIZE² texels over SHADOW_EXTENT metres,
@@ -482,6 +510,11 @@ struct CloudRay {
     depth: f32,
 }
 
+// Step length at distance `t` along a ray.
+fn step_length(t: f32) -> f32 {
+    return min(mix(NEAR_STEP, FAR_STEP, saturate(t / 30000.0)), max(MIN_STEP, t * CLOSE_STEP_SHARE));
+}
+
 // Marches the layer along a ray in at most `max_steps` steps, lighting
 // each sample by the sun through `sun_taps` optical depth taps (the last
 // one the long tap through the cloud's bulk) and by `ambient`; `detail`
@@ -523,14 +556,14 @@ fn march_ray(
     var transmittance = 1.0;
     var radiance = vec3(0.0);
     var weighted_t = 0.0;
-    var t = t0 + jitter * mix(NEAR_STEP, FAR_STEP, saturate(t0 / 30000.0));
+    var t = t0 + jitter * step_length(t0);
     var cheap = true;
     var empty = 0u;
     for (var i = 0u; i < max_steps; i++) {
         if t >= t1 || transmittance < 0.01 {
             break;
         }
-        let dt = mix(NEAR_STEP, FAR_STEP, saturate(t / 30000.0));
+        let dt = step_length(t);
         let p = origin + t * dir;
         let p_as = origin_as + t * dir_as;
         let r_p = length(p_as);
@@ -629,22 +662,21 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation
     }
     if !sky {
         textureStore(march_out, texel, vec4(0.0, 0.0, 0.0, -1.0));
+        textureStore(march_depth_out, texel, vec4(NO_CLOUD_DEPTH));
         return;
     }
 
-    // The ray through the block's centre.
-    let pixel = (vec2<f32>(texel) + 0.5) * f32(scale);
-    let uv = min(pixel / vec2<f32>(params.viewport_size), vec2(1.0));
-    let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let near = view.world_from_clip * vec4(ndc, 1.0, 1.0);
-    let dir = normalize(near.xyz / near.w - view.world_position);
+    let uv = texel_uv(texel);
+    let dir = texel_dir(uv);
     let dir_as = normalize((params.world_to_atmosphere * vec4(dir, 0.0)).xyz);
     let up = cam_as / max(length(cam_as), 1.0);
     let mu = dot(dir_as, up);
 
-    // Fresh white-noise jitter every frame and no history: grain, like the
-    // rest of the renderer's sampling, rather than a fixed dither pattern.
-    let jitter = f32(pcg3d(vec3(texel, params.frame)).x >> 8u) / 16777216.0;
+    // A white-noise start per texel walked along the golden ratio each
+    // frame: no fixed dither pattern, and every few frames of the resolve's
+    // history cover the step evenly.
+    let seed = f32(pcg3d(vec3(texel, 0u)).x >> 8u) / 16777216.0;
+    let jitter = fract(seed + f32(params.frame % 4096u) * 0.618034);
     let ray = march_ray(view.world_position, cam_as, r_cam, dir, dir_as, mu, jitter, ambient, MAX_STEPS, SUN_TAPS, true);
 
     var cloud = vec3(0.0);
@@ -661,6 +693,92 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation
         cloud_transmittance = mix(ray.transmittance, 1.0, horizon);
     }
     textureStore(march_out, texel, vec4(cloud * view.exposure, cloud_transmittance));
+    textureStore(march_depth_out, texel, vec4(select(NO_CLOUD_DEPTH, ray.depth, ray.transmittance < 1.0)));
+}
+
+// The screen position (0..1) of the centre of a march texel's block.
+fn texel_uv(texel: vec2<u32>) -> vec2<f32> {
+    let pixel = (vec2<f32>(texel) + 0.5) * f32(params.scale);
+    return min(pixel / vec2<f32>(params.viewport_size), vec2(1.0));
+}
+
+// The view ray through screen position `uv`, world space.
+fn texel_dir(uv: vec2<f32>) -> vec3<f32> {
+    let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let near = view.world_from_clip * vec4(ndc, 1.0, 1.0);
+    return normalize(near.xyz / near.w - view.world_position);
+}
+
+// Blends this frame's march into the previous resolve, reprojected by the
+// cloud's depth. The history is clipped to the colour box (mean +- 1.25
+// standard deviations) of the new march around the texel, so it can smooth
+// the grain but never hold on to a cloud that has moved away; texels the
+// sky gate skipped take part in neither.
+@compute @workgroup_size(8, 8)
+fn resolve(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(resolve_out);
+    let texel = id.xy;
+    if any(texel >= size) {
+        return;
+    }
+    let current = textureLoad(current_march, texel, 0);
+    if current.a < 0.0 || params.history == 0u {
+        textureStore(resolve_out, texel, current);
+        return;
+    }
+
+    let last = vec2<i32>(size) - 1;
+    var sum = vec4(0.0);
+    var sum_sq = vec4(0.0);
+    var count = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let n = textureLoad(current_march, clamp(vec2<i32>(texel) + vec2(x, y), vec2(0), last), 0);
+            if n.a >= 0.0 {
+                sum += n;
+                sum_sq += n * n;
+                count += 1.0;
+            }
+        }
+    }
+    let mean = sum / count;
+    let deviation = sqrt(max(sum_sq / count - mean * mean, vec4(0.0)));
+    let lo = mean - 1.25 * deviation;
+    let hi = mean + 1.25 * deviation;
+
+    // Where the cloud this texel shows was on the previous frame's screen.
+    let uv = texel_uv(texel);
+    let world = view.world_position + texel_dir(uv) * textureLoad(current_depth, texel, 0).r;
+    let clip = params.previous_clip_from_world * vec4(world, 1.0);
+    let previous_uv = vec2(clip.x, -clip.y) / clip.w * 0.5 + 0.5;
+    if clip.w <= 0.0 || any(previous_uv < vec2(0.0)) || any(previous_uv > vec2(1.0)) {
+        textureStore(resolve_out, texel, current);
+        return;
+    }
+
+    // Bilinear over the history's four nearest texels, skipping unmarched
+    // ones, as the composite does.
+    let coord = previous_uv * vec2<f32>(params.viewport_size) / f32(params.scale) - 0.5;
+    let base = vec2<i32>(floor(coord));
+    let f = coord - floor(coord);
+    var previous = vec4(0.0);
+    var weight = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let o = vec2(i & 1, i >> 1u);
+        let h = textureLoad(history, clamp(base + o, vec2(0), last), 0);
+        if h.a < 0.0 {
+            continue;
+        }
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        previous += h * w;
+        weight += w;
+    }
+    if weight < 1e-3 {
+        textureStore(resolve_out, texel, current);
+        return;
+    }
+    previous = clamp(previous / weight, lo, hi);
+    textureStore(resolve_out, texel, mix(previous, current, HISTORY_BLEND));
 }
 
 // --- Panorama --------------------------------------------------------------

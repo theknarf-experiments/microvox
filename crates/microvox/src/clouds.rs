@@ -30,10 +30,14 @@
 //! Bevy's sky pass, upsampling with a bilinear filter that skips texels the
 //! sky gate left unmarched, so cloud colour never bleeds onto voxel edges.
 //! Every march texel is written each frame (unmarched ones flagged), so the
-//! march texture is never cleared and adds no render pass of its own. The
-//! march jitter is fresh every frame with no history, like the rest of the
-//! renderer's sampling.
+//! march texture is never cleared and adds no render pass of its own. Each
+//! texel's step offset changes every frame, and a resolve dispatch after
+//! the march blends it into the previous frames' result, reprojected by the
+//! cloud's depth and clipped to the new march's neighbourhood: one march is
+//! grainy, so without the history the clouds boil, which reads as jitter
+//! when flying through them.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bevy::asset::{embedded_asset, load_embedded_asset};
@@ -199,6 +203,10 @@ struct CloudParams {
     wind_dir: Vec2,
     /// World position of the view's camera, the shadow map's centre.
     camera: Vec3,
+    /// 1 when the resolve's history holds the previous frame's clouds.
+    history: u32,
+    /// The previous frame's view, to reproject the history with.
+    previous_clip_from_world: Mat4,
 }
 
 /// Edge lengths of the baked noise textures, in texels.
@@ -218,6 +226,8 @@ const PANORAMA_SIZE: UVec2 = UVec2::new(256, 64);
 /// negative alpha where the sky gate skipped the texel. The panorama holds
 /// the same, not exposed.
 const MARCH_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+/// The distance to the cloud each march texel shows, for the reprojection.
+const MARCH_DEPTH_FORMAT: TextureFormat = TextureFormat::R32Float;
 
 /// The noise the cloud density is built from. Baked once by the first
 /// cloud pass that runs, then only sampled.
@@ -266,7 +276,10 @@ pub(crate) struct CloudPipelines {
     /// The parameters, the noise, the atmosphere LUTs and the storage views
     /// of the shadow map and the panorama.
     shadow_layout: BindGroupLayoutDescriptor,
+    /// The march, its depth and the history in, the resolved clouds out.
+    resolve_layout: BindGroupLayoutDescriptor,
     march: CachedComputePipelineId,
+    resolve: CachedComputePipelineId,
     shadow: CachedComputePipelineId,
     panorama: CachedComputePipelineId,
     bake_shape: CachedComputePipelineId,
@@ -312,6 +325,36 @@ fn init_cloud_pipelines(
                 (10, sampler(SamplerBindingType::Filtering)),
                 (
                     11,
+                    texture_storage_2d(MARCH_FORMAT, StorageTextureAccess::WriteOnly),
+                ),
+                (
+                    12,
+                    texture_storage_2d(MARCH_DEPTH_FORMAT, StorageTextureAccess::WriteOnly),
+                ),
+            ),
+        ),
+    );
+    let resolve_layout = BindGroupLayoutDescriptor::new(
+        "microvox_cloud_resolve_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::COMPUTE,
+            (
+                (0, uniform_buffer::<ViewUniform>(true)),
+                (1, uniform_buffer_sized(false, None)),
+                (
+                    13,
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                ),
+                (
+                    14,
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                ),
+                (
+                    15,
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                ),
+                (
+                    16,
                     texture_storage_2d(MARCH_FORMAT, StorageTextureAccess::WriteOnly),
                 ),
             ),
@@ -385,6 +428,7 @@ fn init_cloud_pipelines(
         })
     };
     let march = compute("microvox_cloud_march", &march_layout, "march".into());
+    let resolve = compute("microvox_cloud_resolve", &resolve_layout, "resolve".into());
     let shadow = compute("microvox_cloud_shadow", &shadow_layout, "shadow".into());
     let panorama = compute("microvox_cloud_panorama", &shadow_layout, "panorama".into());
     let bake_shape = compute(
@@ -525,7 +569,9 @@ fn init_cloud_pipelines(
         bake_layout,
         composite_layout,
         shadow_layout,
+        resolve_layout,
         march,
+        resolve,
         shadow,
         panorama,
         bake_shape,
@@ -542,16 +588,68 @@ fn init_cloud_pipelines(
     });
 }
 
-/// A view's cloud march target and the bind groups of its two passes.
+/// A view's cloud march target and the bind groups of its passes.
 #[derive(Component)]
 pub(crate) struct CloudViewInputs {
     /// One texel per `scale`² pixels, written whole by the march.
     march: CachedTexture,
     march_bind_group: BindGroup,
+    resolve_bind_group: BindGroup,
+    /// Set to `frame` once the resolve is recorded, so the next frame
+    /// knows its history is current.
+    resolved_frame: Arc<AtomicU32>,
+    frame: u32,
     composite_bind_group: BindGroup,
     composite: CachedRenderPipelineId,
     /// The shadow pass's inputs, on the one view that maps the shadow.
     shadow_bind_group: Option<BindGroup>,
+}
+
+/// The resolved clouds of a view's last two frames, kept across frames: each
+/// frame reads one as its history and writes the other.
+#[derive(Component, Clone)]
+pub(crate) struct CloudHistory {
+    textures: [TextureView; 2],
+    size: UVec2,
+    /// The texture this frame writes.
+    next: usize,
+    /// The view the history was resolved for.
+    clip_from_world: Mat4,
+    /// The frame whose resolve last ran.
+    resolved_frame: Arc<AtomicU32>,
+}
+
+impl CloudHistory {
+    fn new(render_device: &RenderDevice, size: UVec2) -> Self {
+        // Storage and sampled only: every texel is written by the resolve
+        // before it is read, and a history that was never written is not
+        // read (`resolved_frame` starts out of date).
+        let texture = || {
+            render_device
+                .create_texture(&TextureDescriptor {
+                    label: Some("microvox_cloud_history"),
+                    size: Extent3d {
+                        width: size.x,
+                        height: size.y,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: MARCH_FORMAT,
+                    usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&TextureViewDescriptor::default())
+        };
+        Self {
+            textures: [texture(), texture()],
+            size,
+            next: 0,
+            clip_from_world: Mat4::IDENTITY,
+            resolved_frame: Arc::new(AtomicU32::new(0)),
+        }
+    }
 }
 
 type CloudViewQuery = (
@@ -563,6 +661,7 @@ type CloudViewQuery = (
     Option<&'static AtmosphereTextures>,
     Option<&'static GpuAtmosphere>,
     Option<&'static GpuAtmosphereSettings>,
+    Option<&'static CloudHistory>,
 );
 
 /// Builds the march target, parameters and bind groups of every camera view
@@ -590,7 +689,9 @@ fn prepare_cloud_inputs(
     let view_binding = view_uniforms.uniforms.binding();
     // The first view that draws clouds maps their shadow, for every view.
     let mut shadow_mapped = false;
-    for (entity, view, camera, target, depth, atmosphere_textures, atmosphere, settings) in &views {
+    for (entity, view, camera, target, depth, atmosphere_textures, atmosphere, settings, history) in
+        &views
+    {
         let orthographic = view.clip_from_view.w_axis.w == 1.0;
         let (
             true,
@@ -682,6 +783,34 @@ fn prepare_cloud_inputs(
                 view_formats: &[],
             },
         );
+        let march_depth = texture_cache.get(
+            &render_device,
+            TextureDescriptor {
+                label: Some("microvox_cloud_march_depth"),
+                size: Extent3d {
+                    width: march_size.x,
+                    height: march_size.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: MARCH_DEPTH_FORMAT,
+                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+        );
+        let mut history = match history {
+            Some(history) if history.size == march_size => history.clone(),
+            _ => CloudHistory::new(&render_device, march_size),
+        };
+        // Only last frame's resolve is a history: a gap (clouds switched
+        // off, pipelines compiling) would reproject stale clouds.
+        let history_current =
+            history.resolved_frame.load(Ordering::Relaxed) == frame.wrapping_sub(1);
+        let clip_from_world = view
+            .clip_from_world
+            .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse());
         let (sun_dir, sun_illuminance) =
             suns.iter()
                 .next()
@@ -713,6 +842,8 @@ fn prepare_cloud_inputs(
             viewport_size: size,
             wind_dir: clouds.wind.normalize_or_zero(),
             camera: view.world_from_view.translation(),
+            history: history_current as u32,
+            previous_clip_from_world: history.clip_from_world,
         };
         let mut bytes = encase::UniformBuffer::new(Vec::<u8>::new());
         bytes
@@ -728,7 +859,7 @@ fn prepare_cloud_inputs(
             "microvox_cloud_march",
             &pipeline_cache.get_bind_group_layout(&pipelines.march_layout),
             &BindGroupEntries::with_indices((
-                (0, view_binding),
+                (0, view_binding.clone()),
                 (1, params_buffer.as_entire_binding()),
                 (2, &atmosphere_textures.transmittance_lut.default_view),
                 (3, &atmosphere_textures.aerial_view_lut.default_view),
@@ -740,12 +871,26 @@ fn prepare_cloud_inputs(
                 (9, &textures.weather),
                 (10, &pipelines.noise_sampler),
                 (11, &march.default_view),
+                (12, &march_depth.default_view),
+            )),
+        );
+        let resolved = &history.textures[history.next];
+        let resolve_bind_group = render_device.create_bind_group(
+            "microvox_cloud_resolve",
+            &pipeline_cache.get_bind_group_layout(&pipelines.resolve_layout),
+            &BindGroupEntries::with_indices((
+                (0, view_binding),
+                (1, params_buffer.as_entire_binding()),
+                (13, &march.default_view),
+                (14, &march_depth.default_view),
+                (15, &history.textures[1 - history.next]),
+                (16, resolved),
             )),
         );
         let composite_bind_group = render_device.create_bind_group(
             "microvox_cloud_composite",
             &pipeline_cache.get_bind_group_layout(&pipelines.composite_layout),
-            &BindGroupEntries::sequential((&march.default_view, depth_view)),
+            &BindGroupEntries::sequential((resolved, depth_view)),
         );
         let shadow_bind_group = (!shadow_mapped).then(|| {
             render_device.create_bind_group(
@@ -766,13 +911,22 @@ fn prepare_cloud_inputs(
             )
         });
         shadow_mapped = true;
-        commands.entity(entity).insert(CloudViewInputs {
-            march,
-            march_bind_group,
-            composite_bind_group,
-            composite,
-            shadow_bind_group,
-        });
+        let resolved_frame = history.resolved_frame.clone();
+        history.next = 1 - history.next;
+        history.clip_from_world = clip_from_world;
+        commands.entity(entity).insert((
+            CloudViewInputs {
+                march,
+                march_bind_group,
+                resolve_bind_group,
+                resolved_frame,
+                frame: *frame,
+                composite_bind_group,
+                composite,
+                shadow_bind_group,
+            },
+            history,
+        ));
     }
     // With no view mapping the shadow (the clouds switched off, or the
     // camera lost its atmosphere) the map goes stale: readers skip it until
@@ -864,8 +1018,9 @@ pub(crate) fn draw_voxel_cloud_shadow(
     span.end(&mut compute);
 }
 
-/// Marches the cloud layer at low resolution (baking the noise first, once)
-/// and composites it over the sky pixels of the view's colour target.
+/// Marches the cloud layer at low resolution (baking the noise first, once),
+/// blends it into the view's history and composites the result over the
+/// sky pixels of the view's colour target.
 pub(crate) fn draw_voxel_clouds(
     view: ViewQuery<CloudDrawQuery, Without<VoxelLightingView>>,
     mut render_context: RenderContext,
@@ -874,8 +1029,9 @@ pub(crate) fn draw_voxel_clouds(
     textures: Res<CloudTextures>,
 ) {
     let (camera, target, view_offset, inputs, resolution_override) = view.into_inner();
-    let (Some(march), Some(composite)) = (
+    let (Some(march), Some(resolve), Some(composite)) = (
         pipeline_cache.get_compute_pipeline(pipelines.march),
+        pipeline_cache.get_compute_pipeline(pipelines.resolve),
         pipeline_cache.get_render_pipeline(inputs.composite),
     ) else {
         return;
@@ -900,6 +1056,10 @@ pub(crate) fn draw_voxel_clouds(
             for _ in 0..pipelines.march_repeat {
                 compute.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
             }
+            compute.set_pipeline(resolve);
+            compute.set_bind_group(0, &inputs.resolve_bind_group, &[view_offset.offset]);
+            compute.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
+            inputs.resolved_frame.store(inputs.frame, Ordering::Relaxed);
         }
         span.end(&mut compute);
         baked
