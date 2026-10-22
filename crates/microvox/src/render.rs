@@ -417,16 +417,19 @@ impl Plugin for VoxelRenderPlugin {
                     // transparent passes) draws over every sky pixel, and
                     // before the glass, which copies the lit image to show
                     // through the panes.
+                    // In the main pass set, so Bevy's passes after it
+                    // (TAA, DLSS, volumetric fog, wireframes) that share
+                    // the colour target are ordered after them too.
                     draw_voxel_clouds
                         .after(main_transparent_pass_3d)
-                        .before(Core3dSystems::PostProcess),
+                        .in_set(Core3dSystems::MainPass),
                     // Glass goes over the finished opaque image, after the
                     // sky and the clouds have filled in what lies behind
                     // the panes.
                     draw_voxel_glass
                         .after(main_transparent_pass_3d)
                         .after(draw_voxel_clouds)
-                        .before(Core3dSystems::PostProcess),
+                        .in_set(Core3dSystems::MainPass),
                 ),
             );
     }

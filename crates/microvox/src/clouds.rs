@@ -123,10 +123,13 @@ impl Default for VoxelClouds {
     }
 }
 
-/// World size after which every noise texture repeats, in metres: the
-/// weather map's tile, a whole multiple of the shape (5120 m) and detail
-/// (320 m) tiles, so wrapping the offset by it is seamless.
-pub const CLOUD_PERIOD: f32 = 40960.0;
+/// Distance after which the drifting noise repeats, in metres, so wrapping
+/// the offset by it is seamless: the weather map moves at 0.3 of the offset
+/// and the detail at 1.6, so this is ten weather tiles (40960 m), which
+/// makes the weather's three and the detail's 2048 (320 m) whole tiles, as
+/// well as 80 of the shape's (5120 m). At this size an f32 offset still
+/// resolves 3 cm.
+pub const CLOUD_PERIOD: f32 = 409600.0;
 
 /// Moves the noise with the wind. Uses the virtual clock, so a paused or
 /// replayed app moves the clouds deterministically.
@@ -584,9 +587,6 @@ fn prepare_cloud_inputs(
     mut frame: Local<u32>,
 ) {
     *frame = frame.wrapping_add(1);
-    if !lighting.clouds {
-        textures.shadow_frames.store(0, Ordering::Relaxed);
-    }
     let view_binding = view_uniforms.uniforms.binding();
     // The first view that draws clouds maps their shadow, for every view.
     let mut shadow_mapped = false;
@@ -773,6 +773,12 @@ fn prepare_cloud_inputs(
             composite,
             shadow_bind_group,
         });
+    }
+    // With no view mapping the shadow (the clouds switched off, or the
+    // camera lost its atmosphere) the map goes stale: readers skip it until
+    // it has been refreshed whole again.
+    if !shadow_mapped {
+        textures.shadow_frames.store(0, Ordering::Relaxed);
     }
 }
 
