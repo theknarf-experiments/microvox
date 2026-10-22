@@ -57,6 +57,24 @@ pub struct VoxModel {
 }
 
 impl VoxModel {
+    /// Occupied cells without traversing the empty space between sparse blocks.
+    pub fn occupied_voxels(&self) -> impl Iterator<Item = (IVec3, u8)> + '_ {
+        self.blocks.iter().flat_map(|(&coord, block)| {
+            block
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, value)| *value != 0)
+                .map(move |(i, value)| {
+                    (
+                        coord * 32
+                            + IVec3::new((i % 32) as i32, (i / 32 % 32) as i32, (i / 1024) as i32),
+                        value,
+                    )
+                })
+        })
+    }
+
     /// Version of the voxel contents. No-op edits leave this unchanged.
     pub fn revision(&self) -> u64 {
         self.revision

@@ -17,10 +17,46 @@ WASD moves, Space jumps, Shift runs. F switches between walking and flying
 `--fly` starts with the original inspection camera. Walking starts on the
 bistro street after its collision mesh loads.
 
-Hold the left mouse button to carve a spherical hole where the crosshair points
-(1.5 m radius, 30 m reach, five shots per second). Rendering and collision update
-from the same voxel edits, so openings can be walked through. Edits last for the
-current session; restarting reloads the original scene.
+Select the gun with `1` or throwable TNT with `2`, then use the left mouse
+button. The gun fires small hitscan cuts while held; TNT throws once per click,
+falls and bounces in Box3D, then explodes after two seconds. F1/F2/F3 toggle
+shadows, sky light and bloom. Edits last for the current session.
+
+## Destruction lab
+
+```sh
+cargo run --release -- --scene destruction
+```
+
+No scene downloads are needed. The lab contains a cutting wall on the left,
+a two-pillar arch in the centre, a cantilever on the right, and loose blocks.
+Right click to capture the mouse, then use WASD, Space and Shift as usual.
+Backspace resets the targets, debris, TNT and equipment counters while keeping
+the camera in place.
+
+The yellow bottom row marks foundation anchors. Try two shots through each arch
+pillar near the base: one pillar still supports the lintel; cutting both releases
+it. Alternatively throw TNT at the arch from the starting position. The HUD shows
+the selected equipment, active charges, remaining fuse and last removed-cell count.
+The gun has a 0.28 m cut radius, 60 m reach and 0.15 s cooldown. TNT has a 2.5 m
+blast radius, a 2 s fuse and a 0.6 s throw cooldown. Equipment has unlimited ammo
+in this sandbox. The tiled test platform is protected from voxel damage.
+
+Detached pieces preserve surviving voxels and palette colours, fall and rotate
+as independent Box3D bodies, and can be shot apart again. Mass follows voxel
+volume and density; exact compound cuboids preserve holes and concave shapes.
+
+`StructuralSupport` is opt-in per volume. Six-face connectivity to the model's
+bottom anchor layer determines support, including across storage-chunk boundaries.
+This is a connectivity model; material strength, bending/stress, impact fracture
+and support shared between separate volumes are future work. The bistro remains
+editable terrain without automatic structural analysis.
+
+`VoxelDebris` drives root entities with unit scale from Box3D. Moving volumes use
+`VoxelObject` meshes with opaque vertex colours through Bevy's PBR renderer so
+translation and rotation are continuous. Static terrain keeps the mesh-shader
+pipeline. Moving objects cast native shadow maps in the lab; voxel ray-traced
+lighting still samples the static grid.
 
 All occupied voxels, including glass, are solid. Collision uses the full voxel
 resolution independently of render LOD. The controller is a 1.8 m capsule with
@@ -43,8 +79,7 @@ meshes and their boundary neighbours; moving a volume repositions its body.
 bodies step in `FixedUpdate`; the reusable `physics::character::CharacterController`
 accepts a movement direction and jump edge at a fixed timestep. The example
 uses 120 Hz with interpolated camera positions. This first integration provides
-static voxel collision and a player capsule; dynamic Bevy body synchronization
-is future work.
+static voxel collision, a player capsule, and editable dynamic voxel bodies.
 
 
 ## Editing voxels
@@ -56,8 +91,7 @@ when needed so another instance of the same asset stays intact.
 
 The renderer rebuilds affected chunks, including face and mip padding, and keeps
 unchanged chunks in their GPU slots. Lighting caches reset on geometry changes
-to avoid stale shadows. Physical materials, falling sand/liquids, and detached
-rigid-body fragments are subsequent stages.
+to avoid stale shadows. Falling sand/liquids are subsequent stages.
 
 Headless editing uses the same API as mouse input. Start the app with
 `cargo run --release -- --headless --scene bistro`, then in another terminal:
@@ -73,6 +107,27 @@ python3 scripts/microvox-ctl.py exit
 The `microvox/destruct` remote method also accepts `center` for a direct sphere,
 or `origin` and `direction` for an explicit ray. It returns `removed_voxels` and
 the ray hit. A miss or repeated empty edit removes zero cells.
+
+## Headless equipment checks
+
+Start with `cargo run --release -- --headless --scene destruction`, then in another
+terminal:
+
+```sh
+python3 scripts/microvox-ctl.py wait
+python3 scripts/microvox-ctl.py equipment --item gun --use --origin -1.4 0.6 4 --direction 0 0 -1
+python3 scripts/microvox-ctl.py lab reset
+python3 scripts/microvox-ctl.py equipment --item tnt --use --origin 0 1.7 7 --direction 0 -0.05 -1
+python3 scripts/microvox-ctl.py status
+python3 scripts/microvox-ctl.py screenshot /tmp/lab.png
+python3 scripts/microvox-ctl.py exit
+```
+
+The `microvox/equipment` RPC accepts `item` (`gun`/`tnt`) and `action`
+(`status`/`select`/`use`), plus an optional world-space `origin`/`direction` pair;
+omitting the pair aims from the camera. Cooldowns apply to remote commands too.
+`microvox/lab` accepts `action: reset` or `status`. Status includes dynamic body,
+shot, charge and explosion counts, and the last blast position.
 
 ## Tests
 

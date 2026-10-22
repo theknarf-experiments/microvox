@@ -9,6 +9,12 @@ use bevy::transform::TransformSystems;
 use crate::{BLOCK_SIZE, VoxModel, VoxelVolume, VoxelWorld};
 pub use box3d;
 pub mod character;
+pub mod dynamic;
+pub mod equipment;
+pub mod lab;
+pub mod structure;
+pub use dynamic::VoxelDebris;
+pub use structure::StructuralSupport;
 
 /// Builds static collision surfaces from the occupied voxels of this volume.
 /// Placement follows the renderer: snapped translation, ignoring rotation/scale.
@@ -20,13 +26,31 @@ pub struct VoxelPhysicsPlugin;
 impl Plugin for VoxelPhysicsPlugin {
     fn build(&self, app: &mut App) {
         app.insert_non_send(VoxelPhysics::default())
+            .init_resource::<equipment::PendingImpulses>()
             .add_systems(
                 PostUpdate,
-                sync_colliders.after(TransformSystems::Propagate),
+                (
+                    structure::collapse,
+                    sync_colliders,
+                    dynamic::sync_bodies,
+                    equipment::apply_impulses,
+                    dynamic::prepare_meshes,
+                )
+                    .chain()
+                    .after(TransformSystems::Propagate)
+                    .in_set(crate::VoxelSystems::Physics),
             )
-            .add_systems(FixedUpdate, step_world);
+            .add_systems(
+                FixedUpdate,
+                (dynamic::sync_bodies, step_world, dynamic::sync_transforms)
+                    .chain()
+                    .in_set(PhysicsStep),
+            );
     }
 }
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PhysicsStep;
 
 fn step_world(physics: NonSend<VoxelPhysics>, time: Res<Time<Fixed>>) {
     physics.world.step(time.delta_secs(), 4);
@@ -55,6 +79,7 @@ pub struct VoxelPhysics {
     // Drop the world before its mesh storage.
     world: box3d::World,
     volumes: HashMap<Entity, VolumeCollision>,
+    objects: HashMap<Entity, dynamic::NativeDynamic>,
 }
 
 impl Default for VoxelPhysics {
@@ -62,6 +87,7 @@ impl Default for VoxelPhysics {
         Self {
             world: box3d::World::new(box3d::Vec3::new(0.0, -9.81, 0.0)),
             volumes: HashMap::default(),
+            objects: HashMap::default(),
         }
     }
 }
@@ -73,7 +99,14 @@ impl VoxelPhysics {
 
     /// True once a volume's collision mesh has been built (including empty models).
     pub fn is_ready(&self, entity: Entity) -> bool {
-        self.volumes.contains_key(&entity)
+        self.volumes.contains_key(&entity) || self.objects.contains_key(&entity)
+    }
+
+    pub fn dynamic_body(&self, entity: Entity) -> Option<box3d::BodyId> {
+        self.objects.get(&entity).map(|o| o.body)
+    }
+    pub fn dynamic_count(&self) -> usize {
+        self.objects.len()
     }
 }
 
@@ -531,3 +564,7 @@ mod tests {
         assert!(player.grounded, "{player:?}");
     }
 }
+
+#[cfg(test)]
+#[path = "physics/tests.rs"]
+mod dynamics_tests;

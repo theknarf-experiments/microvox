@@ -5,9 +5,10 @@
 //! Windowed (default): right click to capture the mouse, Escape to release.
 //! WASD walks, Space jumps, Shift runs, F toggles fly mode (E/Q up/down),
 //! and R returns to the spawn. `--fly` starts in fly mode. Hold the left mouse
-//! button to carve voxels (1.5 m radius).
-//! Number keys show what rendering features cost: `1` shadow maps, `2` the
-//! atmosphere's environment-map lighting, `3` bloom. The slider under the
+//! button to use equipment: 1 selects the gun, 2 selects throwable TNT.
+//! `--scene destruction` starts the procedural destruction lab; Backspace resets it.
+//! F1/F2/F3 toggle rendering features: `F1` shadows, `F2` the
+//! atmosphere's environment-map lighting, `F3` bloom. The slider under the
 //! overlay sets the time of day, which moves the sun and fades the exposure
 //! between day and night. `F9` starts and stops a recording: frames and the
 //! camera path go to `recordings/rec-<time>/` (`--record-fps <n>` frames per
@@ -176,8 +177,11 @@ struct Options {
 enum Scene {
     /// The row of MagicaVoxel example models.
     ModelRow,
+    DestructionLab,
     /// One `.vox` file (asset path) at the given voxel size.
-    Vox { path: String },
+    Vox {
+        path: String,
+    },
 }
 
 fn parse_args() -> (bool, Scene, Options) {
@@ -282,6 +286,7 @@ fn parse_args() -> (bool, Scene, Options) {
     let scene = match value("--scene") {
         None => Scene::ModelRow,
         Some(name) if name == "models" => Scene::ModelRow,
+        Some(name) if name == "destruction" || name == "lab" => Scene::DestructionLab,
         Some(name) => {
             let path = if name.contains('/') || name.ends_with(".vox") {
                 name
@@ -303,6 +308,10 @@ fn main() {
         ..default()
     };
     let mut app = App::new();
+    // Equipment is available to the headless remote API too.
+    if headless {
+        app.add_plugins(microvox::physics::equipment::EquipmentPlugin);
+    }
     if headless {
         app.add_plugins((
             DefaultPlugins
@@ -418,7 +427,7 @@ fn main() {
         ..default()
     })
     .insert_resource(options)
-    .add_systems(Startup, setup)
+    .add_systems(Startup, (setup, setup_lab).chain())
     .add_systems(Update, (spawn_point_lights, orbit_point_lights))
     .run();
 }
@@ -447,6 +456,7 @@ fn setup(
     physics: NonSend<VoxelPhysics>,
 ) {
     match &*scene {
+        Scene::DestructionLab => {}
         Scene::ModelRow => {
             for (path, x) in MODELS {
                 commands.spawn((
@@ -503,7 +513,7 @@ fn setup(
     commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
-            shadow_maps_enabled: false,
+            shadow_maps_enabled: matches!(&*scene, Scene::DestructionLab) && options.shadows,
             ..default()
         },
         SunDisk::EARTH,
@@ -515,7 +525,9 @@ fn setup(
         Transform::default(),
     ));
 
-    let initial_camera = if matches!(&*scene, Scene::Vox { path } if path == "scenes/bistro.vox")
+    let initial_camera = if matches!(&*scene, Scene::DestructionLab) {
+        Transform::from_xyz(0.0, 1.72, 7.0).looking_at(Vec3::new(0.0, 1.4, 0.0), Vec3::Y)
+    } else if matches!(&*scene, Scene::Vox { path } if path == "scenes/bistro.vox")
         && !options.fly
         && offscreen.is_none()
     {
@@ -612,7 +624,7 @@ fn spawn_time_slider(mut commands: Commands, time: Res<TimeOfDay>) {
     let row = commands
         .spawn(Node {
             position_type: PositionType::Absolute,
-            top: px(145),
+            top: px(170),
             left: px(10),
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
@@ -717,12 +729,19 @@ fn handle_toggles(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     mut lighting: ResMut<VoxelLighting>,
+    scene: Res<Scene>,
+    mut sun: Query<&mut DirectionalLight>,
     cameras: Query<(Entity, Has<StaticSkyLight>, Has<Bloom>), PlayerCameras>,
 ) {
-    if keys.just_pressed(KeyCode::Digit1) {
+    if keys.just_pressed(KeyCode::F1) {
         lighting.sun_shadows = !lighting.sun_shadows;
+        if matches!(&*scene, Scene::DestructionLab) {
+            for mut light in &mut sun {
+                light.shadow_maps_enabled = lighting.sun_shadows;
+            }
+        }
     }
-    if keys.just_pressed(KeyCode::Digit2) {
+    if keys.just_pressed(KeyCode::F2) {
         for (camera, has_sky_light, _) in &cameras {
             if has_sky_light {
                 commands.entity(camera).remove::<(
@@ -738,7 +757,7 @@ fn handle_toggles(
             }
         }
     }
-    if keys.just_pressed(KeyCode::Digit3) {
+    if keys.just_pressed(KeyCode::F3) {
         for (camera, _, has_bloom) in &cameras {
             if has_bloom {
                 commands.entity(camera).remove::<Bloom>();
@@ -749,8 +768,12 @@ fn handle_toggles(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_toggle_text(
     lighting: Res<VoxelLighting>,
+    equipment: Res<microvox::physics::equipment::EquipmentState>,
+    charges: Query<&microvox::physics::equipment::TntCharge>,
+    scene: Res<Scene>,
     recorder: Res<Recorder>,
     cameras: Query<(Has<StaticSkyLight>, Has<Bloom>), PlayerCameras>,
     windows: Query<&Window>,
@@ -776,10 +799,23 @@ fn update_toggle_text(
         None => "off".to_string(),
     };
     let line = format!(
-        "[1] shadows: {}   [2] sky light: {}   [3] bloom: {}   [F9] recording: {recording}{size}\nRight click: capture mouse | Esc: release | WASD: move | Space: jump | Shift: run | F: walk/fly | R: respawn\nLeft mouse: carve voxels (1.5 m radius, 30 m range)",
+        "[F1] shadows: {}   [F2] sky light: {}   [F3] bloom: {}   [F9] recording: {recording}{size}\nRight click: capture mouse | Esc: release | WASD: move | Space: jump | Shift: run | F: walk/fly | R: respawn\n[1] gun / [2] TNT | Left mouse: use | Equipped: {:?} | Active TNT: {} | Fuse: {} | Removed: {}{}",
         on_off(shadows),
         on_off(env_map),
-        on_off(bloom)
+        on_off(bloom),
+        equipment.selected,
+        charges.iter().count(),
+        charges
+            .iter()
+            .map(|c| c.remaining)
+            .reduce(f32::min)
+            .map_or_else(|| "--".to_string(), |s| format!("{s:.1}s")),
+        equipment.last_removed,
+        if matches!(&*scene, Scene::DestructionLab) {
+            "\nBackspace: reset lab | Left: wall | Centre: two-pillar arch | Right: cantilever"
+        } else {
+            ""
+        }
     );
     for mut t in &mut text {
         if **t != line {
@@ -868,5 +904,11 @@ fn orbit_point_lights(time: Res<Time>, mut lights: Query<(&OrbitLight, &mut Tran
                 (a * 1.7).sin() * 0.5,
                 a.sin() * orbit.radius,
             );
+    }
+}
+
+fn setup_lab(world: &mut World) {
+    if matches!(world.resource::<Scene>(), Scene::DestructionLab) {
+        microvox::physics::lab::spawn(world);
     }
 }

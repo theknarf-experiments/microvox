@@ -12,36 +12,45 @@ pub struct PlayerPlugin;
 
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DestructionTool>()
-            .add_systems(Update, (update_player, shoot_voxels).chain());
+        app.add_plugins(microvox::physics::equipment::EquipmentPlugin)
+            .add_systems(Update, (update_player, equipment_input).chain());
     }
 }
 
-#[derive(Resource, Default)]
-struct DestructionTool {
-    cooldown: f32,
-}
-
-/// Runs after mouse look and movement so the shot follows the current view.
-fn shoot_voxels(world: &mut World) {
-    let dt = world.resource::<Time>().delta_secs();
-    let cooldown = {
-        let mut tool = world.resource_mut::<DestructionTool>();
-        tool.cooldown = (tool.cooldown - dt).max(0.0);
-        tool.cooldown
-    };
-    if cooldown > 0.0
-        || !world
-            .resource::<ButtonInput<MouseButton>>()
-            .pressed(MouseButton::Left)
-    {
-        return;
-    }
+/// Equipment input follows mouse look so the shot uses the current view.
+fn equipment_input(world: &mut World) {
+    use microvox::physics::equipment::{EquipmentItem, EquipmentState, use_equipped};
     let captured = world
         .query_filtered::<(&Window, &CursorOptions), With<PrimaryWindow>>()
         .iter(world)
         .any(|(w, c)| w.focused && c.grab_mode != CursorGrabMode::None);
     if !captured {
+        return;
+    }
+    let keys = world.resource::<ButtonInput<KeyCode>>();
+    let select = if keys.just_pressed(KeyCode::Digit1) {
+        Some(EquipmentItem::Gun)
+    } else if keys.just_pressed(KeyCode::Digit2) {
+        Some(EquipmentItem::Tnt)
+    } else {
+        None
+    };
+    let reset = keys.just_pressed(KeyCode::Backspace);
+    if reset && world.contains_resource::<microvox::physics::lab::LabSession>() {
+        microvox::physics::lab::reset(world);
+        return;
+    }
+    if let Some(item) = select {
+        world.resource_mut::<EquipmentState>().selected = item;
+    }
+    let selected = world.resource::<EquipmentState>().selected;
+    let mouse = world.resource::<ButtonInput<MouseButton>>();
+    let use_item = if selected == EquipmentItem::Gun {
+        mouse.pressed(MouseButton::Left)
+    } else {
+        mouse.just_pressed(MouseButton::Left)
+    };
+    if !use_item {
         return;
     }
     let Some(camera) = world
@@ -52,12 +61,7 @@ fn shoot_voxels(world: &mut World) {
     else {
         return;
     };
-    let (_, removed) =
-        microvox::edit::carve_ray(world, camera.translation, *camera.forward(), 30.0, 1.5);
-    world.resource_mut::<DestructionTool>().cooldown = 0.2;
-    if removed > 0 {
-        debug!("removed {removed} voxels");
-    }
+    use_equipped(world, camera.translation, *camera.forward());
 }
 
 #[derive(Component)]

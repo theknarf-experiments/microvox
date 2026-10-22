@@ -43,18 +43,20 @@ impl Default for RemoteControlPlugin {
 
 impl Plugin for RemoteControlPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins((
-            RemotePlugin::default()
-                .with_method_main("microvox/status", status)
-                .with_method_main("microvox/camera", set_camera)
-                .with_method_main("microvox/time", set_time)
-                .with_method_main("microvox/clouds", set_clouds)
-                .with_method_main("microvox/screenshot", screenshot)
-                .with_method_main("microvox/record", record)
-                .with_method_main("microvox/destruct", destruct)
-                .with_method_main("microvox/exit", exit),
-            RemoteHttpPlugin::default().with_port(self.port),
-        ));
+        let remote = RemotePlugin::default()
+            .with_method_main("microvox/status", status)
+            .with_method_main("microvox/camera", set_camera)
+            .with_method_main("microvox/time", set_time)
+            .with_method_main("microvox/clouds", set_clouds)
+            .with_method_main("microvox/screenshot", screenshot)
+            .with_method_main("microvox/record", record)
+            .with_method_main("microvox/destruct", destruct)
+            .with_method_main("microvox/exit", exit);
+        #[cfg(feature = "physics")]
+        let remote = remote
+            .with_method_main("microvox/equipment", equipment)
+            .with_method_main("microvox/lab", lab);
+        app.add_plugins((remote, RemoteHttpPlugin::default().with_port(self.port)));
     }
 }
 
@@ -84,6 +86,26 @@ fn status(In(_): In<Option<Value>>, world: &mut World) -> BrpResult {
     let frozen: Vec<bool> = sky_lights.iter(world).map(|s| s.is_frozen()).collect();
     if !frozen.is_empty() {
         status["sky_light_frozen"] = json!(frozen);
+    }
+    #[cfg(feature = "physics")]
+    {
+        if let Some(physics) = world.get_non_send::<crate::physics::VoxelPhysics>() {
+            status["dynamic_bodies"] = json!(physics.dynamic_count());
+        }
+        if let Some(equipment) = world.get_resource::<crate::physics::equipment::EquipmentState>() {
+            status["equipment"] = json!(equipment.selected);
+            status["shots"] = json!(equipment.shots);
+            status["tnt_thrown"] = json!(equipment.thrown);
+            status["explosions"] = json!(equipment.explosions);
+            status["last_removed"] = json!(equipment.last_removed);
+            status["last_blast"] = json!(equipment.last_blast.map(|p| p.to_array()));
+        }
+        status["active_tnt"] = json!(
+            world
+                .query::<&crate::physics::equipment::TntCharge>()
+                .iter(world)
+                .count()
+        );
     }
     if let Some(time) = world.get_resource::<TimeOfDay>() {
         status["hour"] = json!(time.hour);
@@ -314,5 +336,78 @@ fn destruct(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
         json!({ "removed_voxels": removed, "hit": hit.map(|h| json!({
         "position": h.position.to_array(), "voxel": h.voxel.to_array(), "distance": h.distance,
     })) }),
+    )
+}
+
+#[cfg(feature = "physics")]
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EquipmentParams {
+    item: Option<crate::physics::equipment::EquipmentItem>,
+    action: Option<String>,
+    origin: Option<[f32; 3]>,
+    direction: Option<[f32; 3]>,
+}
+
+#[cfg(feature = "physics")]
+fn equipment(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
+    use crate::physics::equipment::{EquipmentState, use_equipped};
+    let p: EquipmentParams = match params {
+        Some(_) => parse(params)?,
+        None => EquipmentParams::default(),
+    };
+    if !world.contains_resource::<EquipmentState>() {
+        return Err(invalid_params("equipment plugin is not installed"));
+    }
+    let action = p.action.as_deref().unwrap_or("status");
+    if !matches!(action, "status" | "select" | "use") {
+        return Err(invalid_params("action must be status, select or use"));
+    }
+    if let Some(item) = p.item {
+        world.resource_mut::<EquipmentState>().selected = item;
+    }
+    let used = if action == "use" {
+        let (origin, direction) = match (p.origin, p.direction) {
+            (Some(o), Some(d)) => (Vec3::from_array(o), Vec3::from_array(d)),
+            (None, None) => {
+                let mut cameras = world.query_filtered::<&Transform,(With<Camera3d>,Without<crate::VoxelLightingView>)>();
+                let camera = cameras
+                    .iter(world)
+                    .next()
+                    .ok_or_else(|| invalid_params("no camera to aim from"))?;
+                (camera.translation, *camera.forward())
+            }
+            _ => return Err(invalid_params("provide both origin and direction")),
+        };
+        if !origin.is_finite() || !direction.is_finite() || direction.length_squared() < 1e-10 {
+            return Err(invalid_params("invalid aim ray"));
+        }
+        use_equipped(world, origin, direction)
+    } else {
+        None
+    };
+    let state = world.resource::<EquipmentState>();
+    Ok(
+        json!({ "selected":state.selected,"cooldown":state.cooldown,"used":used.is_some(),"removed_voxels":used.map_or(0,|u|u.removed),"shots":state.shots,"thrown":state.thrown,"explosions":state.explosions }),
+    )
+}
+
+#[cfg(feature = "physics")]
+fn lab(In(params): In<Option<Value>>, world: &mut World) -> BrpResult {
+    if !world.contains_resource::<crate::physics::lab::LabSession>() {
+        return Err(invalid_params("start with --scene destruction"));
+    }
+    let action = params
+        .as_ref()
+        .and_then(|p| p.get("action"))
+        .and_then(Value::as_str)
+        .unwrap_or("status");
+    if action == "reset" {
+        crate::physics::lab::reset(world);
+    } else if action != "status" {
+        return Err(invalid_params("action must be reset or status"));
+    }
+    Ok(
+        json!({ "scene":"destruction","resets":world.resource::<crate::physics::lab::LabSession>().resets }),
     )
 }

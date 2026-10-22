@@ -50,6 +50,22 @@ pub use render::{VolumeStats, VoxelLighting, VoxelVolume, VoxelWorld};
 pub use sky::{StaticSkyLight, StaticSkyLightPlugin};
 pub use vox::{BLOCK_SIZE, NO_GLASS, VoxLoadError, VoxLoader, VoxModel};
 
+/// Render a voxel volume as a transformed PBR mesh rather than in the static
+/// world grid. The physics plugin manages these meshes for dynamic bodies.
+#[derive(Component, Default)]
+pub struct VoxelObject;
+
+/// A test platform or protected volume still stops rays but cannot be carved.
+#[derive(Component, Default)]
+pub struct VoxelIndestructible;
+
+/// Geometry changes and physics synchronization finish before render preparation.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VoxelSystems {
+    Physics,
+    Prepare,
+}
+
 /// Adds Microvox functionality to a Bevy application.
 ///
 /// Must be added after `DefaultPlugins`, and the render plugin must enable

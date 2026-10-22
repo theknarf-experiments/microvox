@@ -12,8 +12,8 @@ pub struct VoxelHit {
     pub distance: f32,
 }
 
-/// Raycast the full-resolution CPU voxels, including glass. Rotation/scale
-/// are ignored and translation is snapped, exactly as in the renderer.
+/// Raycast full-resolution voxels, including glass. Static volumes snap to
+/// the world grid; VoxelObject volumes use their full rigid-body transform.
 pub fn raycast(world: &mut World, origin: Vec3, direction: Vec3, range: f32) -> Option<VoxelHit> {
     if !origin.is_finite() || !direction.is_finite() || !range.is_finite() || range <= 0.0 {
         return None;
@@ -24,20 +24,25 @@ pub fn raycast(world: &mut World, origin: Vec3, direction: Vec3, range: f32) -> 
     }
     let scale = world.resource::<VoxelWorld>().voxel_size;
     let volumes: Vec<_> = world
-        .query::<(Entity, &VoxelVolume, &GlobalTransform)>()
+        .query::<(
+            Entity,
+            &VoxelVolume,
+            &GlobalTransform,
+            Has<crate::VoxelObject>,
+        )>()
         .iter(world)
-        .map(|(e, v, t)| (e, v.model.clone(), snapped_origin(t, scale)))
+        .map(|(e, v, t, object)| (e, v.model.clone(), volume_pose(t, scale, object)))
         .collect();
     let models = world.resource::<Assets<VoxModel>>();
     let mut nearest: Option<VoxelHit> = None;
-    for (entity, handle, offset) in volumes {
+    for (entity, handle, pose) in volumes {
         let Some(model) = models.get(&handle) else {
             continue;
         };
         if let Some((voxel, distance)) = raycast_model(
             model,
-            (origin - offset) / scale,
-            direction / scale,
+            pose.to_matrix().inverse().transform_point3(origin) / scale,
+            pose.to_matrix().inverse().transform_vector3(direction) / scale,
             nearest.map_or(range, |h| h.distance),
         ) {
             nearest = Some(VoxelHit {
@@ -60,17 +65,22 @@ pub fn carve_sphere(world: &mut World, center: Vec3, radius: f32) -> usize {
     }
     let scale = world.resource::<VoxelWorld>().voxel_size;
     let volumes: Vec<_> = world
-        .query::<(Entity, &VoxelVolume, &GlobalTransform)>()
+        .query_filtered::<(
+            Entity,
+            &VoxelVolume,
+            &GlobalTransform,
+            Has<crate::VoxelObject>,
+        ), Without<crate::VoxelIndestructible>>()
         .iter(world)
-        .map(|(e, v, t)| (e, v.model.clone(), snapped_origin(t, scale)))
+        .map(|(e, v, t, object)| (e, v.model.clone(), volume_pose(t, scale, object)))
         .collect();
     let mut uses: HashMap<AssetId<VoxModel>, usize> = HashMap::default();
-    for (_, handle, _) in &volumes {
-        *uses.entry(handle.id()).or_default() += 1;
+    for volume in world.query::<&VoxelVolume>().iter(world) {
+        *uses.entry(volume.model.id()).or_default() += 1;
     }
     let mut removed = 0;
-    for (entity, handle, offset) in volumes {
-        let local = (center - offset) / scale;
+    for (entity, handle, pose) in volumes {
+        let local = pose.to_matrix().inverse().transform_point3(center) / scale;
         let r = radius / scale;
         let mut models = world.resource_mut::<Assets<VoxModel>>();
         let Some(model) = models.get(&handle) else {
@@ -113,8 +123,12 @@ pub fn carve_ray(
     (hit, removed)
 }
 
-fn snapped_origin(transform: &GlobalTransform, scale: f32) -> Vec3 {
-    (transform.translation() / scale).round() * scale
+pub(crate) fn volume_pose(transform: &GlobalTransform, scale: f32, object: bool) -> Transform {
+    if object {
+        transform.compute_transform()
+    } else {
+        Transform::from_translation((transform.translation() / scale).round() * scale)
+    }
 }
 
 /// Grid DDA. `direction` is in voxel units per metre, so t stays in metres.
@@ -204,6 +218,7 @@ mod tests {
         world.spawn((
             VoxelVolume::new(handle.clone()),
             GlobalTransform::from_xyz(10.0, 0.0, 0.0),
+            crate::VoxelIndestructible,
         ));
         let near = world
             .spawn((

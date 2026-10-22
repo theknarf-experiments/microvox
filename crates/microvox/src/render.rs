@@ -301,7 +301,8 @@ impl VolumeStats {
             .get_resource::<VoxelWorld>()
             .copied()
             .unwrap_or_default();
-        let mut volumes = world.query::<(&VoxelVolume, &GlobalTransform)>();
+        let mut volumes =
+            world.query_filtered::<(&VoxelVolume, &GlobalTransform), Without<crate::VoxelObject>>();
         let keys: Vec<ChunkKey> = volumes
             .iter(world)
             .map(|(v, t)| chunk_placement(v, voxel_world.voxel_offset(t)).0)
@@ -354,7 +355,13 @@ impl Plugin for VoxelRenderPlugin {
                 ExtractComponentPlugin::<VoxelLightingView>::default(),
                 CloudPlugin,
             ))
-            .add_systems(PostUpdate, chunk_volumes.after(TransformSystems::Propagate))
+            .add_systems(
+                PostUpdate,
+                chunk_volumes
+                    .after(TransformSystems::Propagate)
+                    .after(crate::VoxelSystems::Physics)
+                    .in_set(crate::VoxelSystems::Prepare),
+            )
             .add_systems(Startup, raise_cluster_capacity)
             .add_systems(
                 PostUpdate,
@@ -445,7 +452,7 @@ impl Plugin for VoxelRenderPlugin {
 fn chunk_volumes(
     models: Res<Assets<VoxModel>>,
     voxel_world: Res<VoxelWorld>,
-    volumes: Query<(&VoxelVolume, &GlobalTransform)>,
+    volumes: Query<(&VoxelVolume, &GlobalTransform), Without<crate::VoxelObject>>,
     mut chunked: ResMut<ChunkedModels>,
 ) {
     let mut used: bevy::platform::collections::HashSet<ChunkKey> = Default::default();
@@ -547,11 +554,22 @@ struct ExtractedVolume {
 #[derive(Resource, Default)]
 struct ExtractedVolumes(Vec<ExtractedVolume>);
 
+type StaticRenderVolumes<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static VoxelVolume,
+        &'static GlobalTransform,
+        &'static ViewVisibility,
+    ),
+    Without<crate::VoxelObject>,
+>;
+
 fn extract_volumes(
     mut extracted: ResMut<ExtractedVolumes>,
     chunked: Extract<Res<ChunkedModels>>,
     voxel_world: Extract<Res<VoxelWorld>>,
-    volumes: Extract<Query<(&VoxelVolume, &GlobalTransform, &ViewVisibility)>>,
+    volumes: Extract<StaticRenderVolumes>,
 ) {
     extracted.0.clear();
     for (volume, transform, visibility) in &volumes {

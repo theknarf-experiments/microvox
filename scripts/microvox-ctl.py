@@ -102,6 +102,13 @@ def main():
     p.add_argument("--direction", type=float, nargs=3)
     p.add_argument("--radius", type=float, default=1.5)
     p.add_argument("--range", type=float, default=30.0)
+    p = sub.add_parser("equipment", help="select or use gun/TNT with the camera or an explicit aim ray")
+    p.add_argument("--item", choices=["gun", "tnt"])
+    p.add_argument("--use", action="store_true")
+    p.add_argument("--origin", type=float, nargs=3)
+    p.add_argument("--direction", type=float, nargs=3)
+    p = sub.add_parser("lab", help="inspect or reset the destruction lab")
+    p.add_argument("action", choices=["status", "reset"], default="status", nargs="?")
     p = sub.add_parser("record")
     p.add_argument("action", choices=["start", "stop"])
     p.add_argument("--dir")
@@ -133,6 +140,17 @@ def main():
             if value is not None:
                 params[name] = value
         result = rpc(args.port, "microvox/destruct", params)
+    elif args.command == "equipment":
+        if bool(args.origin) != bool(args.direction):
+            parser.error("provide both --origin and --direction")
+        params = {"action": "use" if args.use else "select" if args.item else "status"}
+        for name in ("item", "origin", "direction"):
+            value = getattr(args, name)
+            if value is not None:
+                params[name] = value
+        result = rpc(args.port, "microvox/equipment", params)
+    elif args.command == "lab":
+        result = rpc(args.port, "microvox/lab", {"action": args.action})
     elif args.command == "fly":
         # What a moving player sees: the camera steps along a straight path
         # and the screenshot is requested the moment it arrives.
