@@ -21,6 +21,9 @@ import bevy_pbr::render::{
 // hashing match `voxel_restir.wesl`.
 @group(2) @binding(3) var<storage, read> light_keys: array<LightKey>;
 @group(2) @binding(4) var<uniform> params: RestirParams;
+// The cloud shadow map and its repeating sampler.
+@group(2) @binding(5) var cloud_shadow: texture_2d<f32>;
+@group(2) @binding(6) var cloud_sampler: sampler;
 
 struct RestirParams {
     frame: u32,
@@ -43,9 +46,11 @@ struct RestirParams {
     // pass walks.
     sample_base: u32,
     sample_total: u32,
-    _pad2: u32,
-    _pad3: u32,
-    _pad4: u32,
+    // The sun's xz offset per unit of height, sliding a point down to the
+    // cloud shadow map's ground, and one while that map holds clouds.
+    cloud_sun_x: f32,
+    cloud_sun_z: f32,
+    clouds: f32,
 }
 
 struct LightKey {
@@ -220,6 +225,33 @@ fn voxel_lighting(in: PbrInput, sun_shadow: f32, point_radiance: vec3<f32>, emis
     return vec4<f32>(view.exposure * (direct + indirect + emission), base_color.a);
 }
 
+// --- Clouds ----------------------------------------------------------------
+
+// The cloud shadow map (voxel_clouds.wesl's `shadow`): R the sun's
+// transmittance through the clouds over a ground point, G the cloud cover
+// above it, wrapped every CLOUD_SHADOW_EXTENT metres. Applied as the sun
+// and the sky are read, never cached. Copies of these helpers live in
+// voxel_lighting.wesl, voxel_trace.wesl and voxel_glass.wesl.
+const CLOUD_SHADOW_EXTENT: f32 = 8192.0;
+// Share of the sky light a fully overcast sky takes away.
+const CLOUD_SKY_DIM: f32 = 0.45;
+
+fn cloud_shadow_texel(ground: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(cloud_shadow, cloud_sampler, fract(ground / CLOUD_SHADOW_EXTENT), 0.0);
+}
+
+// Sun light left at `P` by the clouds: its point slid down the sun's
+// direction to the map's ground.
+fn cloud_sun(P: vec3<f32>) -> f32 {
+    let ground = P.xz - vec2(params.cloud_sun_x, params.cloud_sun_z) * P.y;
+    return mix(1.0, cloud_shadow_texel(ground).r, params.clouds);
+}
+
+// Sky light left at `P` by the cloud cover around it.
+fn cloud_sky(P: vec3<f32>) -> f32 {
+    return 1.0 - CLOUD_SKY_DIM * cloud_shadow_texel(P.xz).g * params.clouds;
+}
+
 // Upsamples a value from a lower-resolution texture written once per block of
 // pixels: bilinear over the four nearest texels, dropping texels whose traced
 // pixel lies on another face or at a clearly different depth, so the result
@@ -331,6 +363,8 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
             sun_shadow = upsample(shadow_mask, px, depth, g.a).r;
         }
     }
+    // Clouds shade the sun with or without the traced shadows.
+    sun_shadow *= cloud_sun(world_position);
     let view_z = dot(vec4<f32>(
         view.view_from_world[0].z,
         view.view_from_world[1].z,
@@ -390,6 +424,7 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         point_radiance = unshadowed_point_lights(pbr_input) * g.rgb * 0.5;
         sky_visibility = 0.5;
     }
+    sky_visibility *= cloud_sky(world_position);
     let lit = voxel_lighting(pbr_input, sun_shadow, point_radiance, emission, sky_visibility);
     return main_pass_post_lighting_processing(pbr_input, lit);
 }

@@ -392,9 +392,11 @@ struct RestirParams {
     // pass walks.
     sample_base: u32,
     sample_total: u32,
-    _pad2: u32,
-    _pad3: u32,
-    _pad4: u32,
+    // The sun's xz offset per unit of height, sliding a point down to the
+    // cloud shadow map's ground, and one while that map holds clouds.
+    cloud_sun_x: f32,
+    cloud_sun_z: f32,
+    clouds: f32,
 }
 
 struct LightKey {
@@ -473,6 +475,9 @@ struct RayQueue {
 // traced here), REFLECT_LIT (every lamp in view) or the clustered id plus
 // one of the brightest lamp the block cannot see.
 @group(3) @binding(7) var reflection_texture: texture_2d<f32>;
+// The cloud shadow map and its repeating sampler (reflection pass).
+@group(3) @binding(8) var cloud_shadow: texture_2d<f32>;
+@group(3) @binding(9) var cloud_sampler: sampler;
 
 const PROBES: u32 = 16u;
 const MIN_LEVEL: i32 = -1;
@@ -552,6 +557,33 @@ fn display_b(w: u32) -> f32 {
 fn emission_strength(level: u32) -> f32 {
     return select(0.0, exp2(f32(level) / 2.0), level > 0u);
 }
+// --- Clouds ----------------------------------------------------------------
+
+// The cloud shadow map (voxel_clouds.wesl's `shadow`): R the sun's
+// transmittance through the clouds over a ground point, G the cloud cover
+// above it, wrapped every CLOUD_SHADOW_EXTENT metres. Applied as the sun
+// and the sky are read, never cached. Copies of these helpers live in
+// voxel_lighting.wesl, voxel_trace.wesl and voxel_glass.wesl.
+const CLOUD_SHADOW_EXTENT: f32 = 8192.0;
+// Share of the sky light a fully overcast sky takes away.
+const CLOUD_SKY_DIM: f32 = 0.45;
+
+fn cloud_shadow_texel(ground: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(cloud_shadow, cloud_sampler, fract(ground / CLOUD_SHADOW_EXTENT), 0.0);
+}
+
+// Sun light left at `P` by the clouds: its point slid down the sun's
+// direction to the map's ground.
+fn cloud_sun(P: vec3<f32>) -> f32 {
+    let ground = P.xz - vec2(params.cloud_sun_x, params.cloud_sun_z) * P.y;
+    return mix(1.0, cloud_shadow_texel(ground).r, params.clouds);
+}
+
+// Sky light left at `P` by the cloud cover around it.
+fn cloud_sky(P: vec3<f32>) -> f32 {
+    return 1.0 - CLOUD_SKY_DIM * cloud_shadow_texel(P.xz).g * params.clouds;
+}
+
 
 // Light arriving at a voxel face, shaded for a white surface, from the
 // cache: the display value (point and bounced light blended across levels)
@@ -592,7 +624,7 @@ fn cached_incoming(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f3
         let light = &view_bindings::lights.directional_lights[0];
         sun = (*light).color.rgb * (max(dot(N, (*light).direction_to_light), 0.0) / PI) * 0.5;
     }
-    return incoming + sun + queue.sky[face].rgb * sky_visibility;
+    return incoming + sun * cloud_sun(P) + queue.sky[face].rgb * sky_visibility * cloud_sky(P);
 }
 
 // Where a glass pixel's reflection ray goes: at most this many voxels

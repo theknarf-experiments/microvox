@@ -128,9 +128,11 @@ struct RestirParams {
     // pass walks.
     sample_base: u32,
     sample_total: u32,
-    _pad2: u32,
-    _pad3: u32,
-    _pad4: u32,
+    // The sun's xz offset per unit of height, sliding a point down to the
+    // cloud shadow map's ground, and one while that map holds clouds.
+    cloud_sun_x: f32,
+    cloud_sun_z: f32,
+    clouds: f32,
 }
 
 // The hot half of a light cache entry: the key every probe compares and
@@ -293,6 +295,9 @@ const BINS: u32 = 6144u;
 @group(1) @binding(5) var<storage, read_write> sorted: array<u32>;
 @group(1) @binding(6) var<storage, read_write> results: array<RayResult>;
 @group(1) @binding(7) var<storage, read_write> light_keys: array<LightKey>;
+// The cloud shadow map and its repeating sampler.
+@group(1) @binding(8) var cloud_shadow: texture_2d<f32>;
+@group(1) @binding(9) var cloud_sampler: sampler;
 
 const FACE_NORMALS = array<vec3<f32>, 6>(
     vec3<f32>(-1.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 0.0),
@@ -638,6 +643,33 @@ fn cache_add_indirect(idx: u32, sample: vec3<f32>, count: u32, misses: u32) {
     atomicAdd(&light_cache[idx].vacc_miss, misses * u32(ACC_SCALE));
 }
 
+// --- Clouds ----------------------------------------------------------------
+
+// The cloud shadow map (voxel_clouds.wesl's `shadow`): R the sun's
+// transmittance through the clouds over a ground point, G the cloud cover
+// above it, wrapped every CLOUD_SHADOW_EXTENT metres. Applied as the sun
+// and the sky are read, never cached. Copies of these helpers live in
+// voxel_lighting.wesl, voxel_trace.wesl and voxel_glass.wesl.
+const CLOUD_SHADOW_EXTENT: f32 = 8192.0;
+// Share of the sky light a fully overcast sky takes away.
+const CLOUD_SKY_DIM: f32 = 0.45;
+
+fn cloud_shadow_texel(ground: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(cloud_shadow, cloud_sampler, fract(ground / CLOUD_SHADOW_EXTENT), 0.0);
+}
+
+// Sun light left at `P` by the clouds: its point slid down the sun's
+// direction to the map's ground.
+fn cloud_sun(P: vec3<f32>) -> f32 {
+    let ground = P.xz - vec2(params.cloud_sun_x, params.cloud_sun_z) * P.y;
+    return mix(1.0, cloud_shadow_texel(ground).r, params.clouds);
+}
+
+// Sky light left at `P` by the cloud cover around it.
+fn cloud_sky(P: vec3<f32>) -> f32 {
+    return 1.0 - CLOUD_SKY_DIM * cloud_shadow_texel(P.xz).g * params.clouds;
+}
+
 // Cached light (point plus bounced) arriving at a face, shaded for a white
 // surface, from the given level blended towards coarser ones while entries
 // have few samples. Mirrors the lighting shader's lookup.
@@ -650,8 +682,9 @@ fn cached_incoming(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f3
         if display_valid(bn) {
             let srg = unpack2x16float(light_cache[direct].sun_rg);
             let sbn = unpack2x16float(light_cache[direct].sun_bn);
-            return vec3(unpack2x16float(light_keys[direct].display_rg), display_b(bn)) + vec3(srg, sbn.x)
-                + queue.sky[face].rgb * display_sky(bn);
+            return vec3(unpack2x16float(light_keys[direct].display_rg), display_b(bn))
+                + vec3(srg, sbn.x) * cloud_sun(P)
+                + queue.sky[face].rgb * display_sky(bn) * cloud_sky(P);
         }
     }
     var point_sum = vec3<f32>(0.0);
@@ -681,7 +714,7 @@ fn cached_incoming(P: vec3<f32>, N: vec3<f32>, face: u32, level: i32) -> vec3<f3
         sky_left -= sw;
     }
     // Sky on the face: unoccluded until any entry has sampled it.
-    var result = queue.sky[face].rgb * select(1.0, sky_sum / (1.0 - sky_left), sky_left < 0.999);
+    var result = queue.sky[face].rgb * select(1.0, sky_sum / (1.0 - sky_left), sky_left < 0.999) * cloud_sky(P);
     if point_left < 0.999 {
         result += point_sum / (1.0 - point_left);
     }

@@ -96,7 +96,7 @@ use crate::chunk::{
     BRICKS_PER_CHUNK, CHUNK_SIZE, ChunkData, FACES_PER_MESH_WORKGROUP, MIP_LEVELS, PADDED_WORDS,
     SLOT_WORDS, chunk_model_with,
 };
-use crate::clouds::{CloudPlugin, draw_voxel_clouds};
+use crate::clouds::{CloudPlugin, CloudTextures, draw_voxel_cloud_shadow, draw_voxel_clouds};
 use crate::lighting_view::{VoxelLightingView, raise_cluster_capacity, sync_lighting_views};
 use crate::vox::VoxModel;
 
@@ -401,6 +401,13 @@ impl Plugin for VoxelRenderPlugin {
                     draw_voxel_restir
                         .after(draw_voxel_gbuffer_early)
                         .after(draw_voxel_gbuffer_late),
+                    // The cloud shadow map the trace and lighting passes
+                    // read (compute only, no attachments).
+                    draw_voxel_cloud_shadow
+                        .after(draw_voxel_gbuffer_early)
+                        .after(draw_voxel_gbuffer_late)
+                        .before(draw_voxel_restir)
+                        .before(draw_voxel_lighting),
                     draw_voxel_lighting
                         .after(draw_voxel_shadow_mask)
                         .after(draw_voxel_restir)
@@ -929,18 +936,20 @@ struct VoxelPipelines {
     layout: BindGroupLayoutDescriptor,
     /// G-buffer and depth, read by the shadow pass (group 3).
     shadow_inputs_layout: BindGroupLayoutDescriptor,
-    /// G-buffer, depth, shadow mask and ReSTIR radiance, read by the lighting
-    /// pass (group 2).
+    /// G-buffer, depth, shadow mask, the light cache keys, the parameters
+    /// and the cloud shadow map, read by the lighting pass (group 2).
     lighting_inputs_layout: BindGroupLayoutDescriptor,
     /// G-buffer, depth, the light cache, parameters and the ray hand-off
     /// buffers, read and written by the ReSTIR sampling pass (group 3).
     restir_inputs_layout: BindGroupLayoutDescriptor,
-    /// Parameters, the light cache and the ray buffers, for the trace
-    /// compute passes (group 1; the voxel world is group 0).
+    /// Parameters, the light cache, the ray buffers and the cloud shadow
+    /// map, for the trace compute passes (group 1; the voxel world is
+    /// group 0).
     trace_layout: BindGroupLayoutDescriptor,
-    /// The light cache, the ray queue (for its sky table), the parameters
-    /// and the opaque depth, read by the glass reflection pass to pick the
-    /// blocks it traces and shade what the rays hit (group 3).
+    /// The light cache, the ray queue (for its sky table), the parameters,
+    /// the opaque depth and the cloud shadow map, read by the glass
+    /// reflection pass to pick the blocks it traces and shade what the rays
+    /// hit (group 3).
     glass_reflect_layout: BindGroupLayoutDescriptor,
     /// The opaque depth, the copy of the lit image with its sampler and the
     /// reflection texture, read by the glass colour pass (group 3).
@@ -1017,6 +1026,8 @@ fn init_voxel_pipelines(
                 texture_2d(TextureSampleType::Float { filterable: false }),
                 storage_buffer_read_only_sized(false, None),
                 uniform_buffer_sized(false, None),
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
             ),
         ),
     );
@@ -1049,6 +1060,8 @@ fn init_voxel_pipelines(
                 storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
                 storage_buffer_sized(false, None),
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
             ),
         ),
     );
@@ -1064,6 +1077,8 @@ fn init_voxel_pipelines(
                 (2, storage_buffer_read_only_sized(false, None)),
                 (3, uniform_buffer_sized(false, None)),
                 (4, texture_depth_2d()),
+                (8, texture_2d(TextureSampleType::Float { filterable: true })),
+                (9, sampler(SamplerBindingType::Filtering)),
             ),
         ),
     );
@@ -1242,7 +1257,13 @@ struct RestirParams {
     /// buffer, and the samples the resolve pass walks.
     sample_base: u32,
     sample_total: u32,
-    _pad: [u32; 3],
+    /// The sun's horizontal offset per unit of height (its direction's xz
+    /// over its clamped elevation), which slides a point down to the cloud
+    /// shadow map's ground. Scalars: a vec2 here would break the alignment.
+    cloud_sun_x: f32,
+    cloud_sun_z: f32,
+    /// One while the cloud shadow map holds clouds, zero to ignore it.
+    clouds: f32,
 }
 
 /// Match `LightKey` and `LightCacheEntry` in the shaders: the hot half every
@@ -2184,6 +2205,7 @@ fn prepare_voxel_view_inputs(
     voxel_world: Res<VoxelWorld>,
     scene: Res<VoxelGpuScene>,
     suns: Query<&ExtractedDirectionalLight>,
+    cloud_textures: Res<CloudTextures>,
     mut texture_cache: ResMut<TextureCache>,
     mut frame: Local<u32>,
 ) {
@@ -2192,10 +2214,11 @@ fn prepare_voxel_view_inputs(
     // Frame 0 is what free entries hold, so counting starts at 1.
     *frame = frame.wrapping_add(1).max(1);
     let main_scale = main_pixel_scale(views.iter().map(|v| (v.1, v.2.is_some())));
-    let sun_up = suns
-        .iter()
-        .next()
-        .is_some_and(|sun| sun.transform.back().y > 0.0);
+    let to_sun = suns.iter().next().map(|sun| sun.transform.back().as_vec3());
+    let sun_up = to_sun.is_some_and(|to_sun| to_sun.y > 0.0);
+    // Matches the elevation clamp of the shadow map's sun rays.
+    let cloud_sun = to_sun.map_or(Vec2::ZERO, |to_sun| to_sun.xz() / to_sun.y.max(0.1));
+    let clouds = lighting.clouds && cloud_textures.shadow_ready();
     // A lighting view (one, at most, is supported) queues its rays and
     // samples into its owner's buffers, behind the owner's samples, and the
     // owner traces and resolves them all in one go: the trace passes cost
@@ -2282,7 +2305,9 @@ fn prepare_voxel_view_inputs(
                 level_scale,
                 sample_base,
                 sample_total: resolve_count,
-                _pad: [0; 3],
+                cloud_sun_x: cloud_sun.x,
+                cloud_sun_z: cloud_sun.y,
+                clouds: if clouds { 1.0 } else { 0.0 },
             }),
             usage: BufferUsages::UNIFORM,
         });
@@ -2351,6 +2376,8 @@ fn prepare_voxel_view_inputs(
                 trace_buffers.sorted.as_entire_binding(),
                 trace_buffers.results.as_entire_binding(),
                 light_cache.keys.as_entire_binding(),
+                &cloud_textures.shadow,
+                &cloud_textures.shadow_sampler,
             )),
         );
         let shadow_inputs = render_device.create_bind_group(
@@ -2367,6 +2394,8 @@ fn prepare_voxel_view_inputs(
                 &shadow.default_view,
                 light_cache.keys.as_entire_binding(),
                 params.as_entire_binding(),
+                &cloud_textures.shadow,
+                &cloud_textures.shadow_sampler,
             )),
         );
         // Only for views that draw glass (the same condition as the
@@ -2417,6 +2446,8 @@ fn prepare_voxel_view_inputs(
                         (2, trace_buffers.queue.as_entire_binding()),
                         (3, params.as_entire_binding()),
                         (4, depth_view),
+                        (8, &cloud_textures.shadow),
+                        (9, &cloud_textures.shadow_sampler),
                     )),
                 );
                 (reflection, reflect_depth, bind_group)

@@ -44,6 +44,8 @@ struct CloudParams {
     viewport_size: vec2<u32>,
     // Unit wind direction on xz, zero in still air.
     wind_dir: vec2<f32>,
+    // The camera the cloud shadow map is centred on, world space.
+    camera: vec3<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -63,6 +65,10 @@ struct CloudParams {
 @group(0) @binding(20) var shape_out: texture_storage_3d<rgba8unorm, write>;
 @group(0) @binding(21) var detail_out: texture_storage_3d<rgba8unorm, write>;
 @group(0) @binding(22) var weather_out: texture_storage_2d<rgba8unorm, write>;
+
+// The shadow pass's output (its layout also binds `params` and the noise
+// at the march's numbers).
+@group(0) @binding(23) var shadow_out: texture_storage_2d<rgba8unorm, write>;
 
 const FRAC_2_PI: f32 = 0.15915494309;
 
@@ -88,6 +94,21 @@ const HORIZON_FADE_END: f32 = 50000.0;
 const DETAIL_DISTANCE: f32 = 25000.0;
 // Single-scattering albedo of cloud droplets.
 const ALBEDO: f32 = 0.99;
+// The cloud shadow map: SHADOW_SIZE² texels over SHADOW_EXTENT metres,
+// wrapped around the camera. Readers (voxel_lighting.wesl,
+// voxel_trace.wesl, voxel_glass.wesl) repeat the extent.
+const SHADOW_SIZE: u32 = 512u;
+const SHADOW_EXTENT: f32 = 8192.0;
+// Sun light under the thickest cloud, so shadows stay soft.
+const SHADOW_FLOOR: f32 = 0.25;
+// Steps through the layer towards the sun, and straight up per column of
+// the overhead cover.
+const SHADOW_STEPS: u32 = 12u;
+const COVER_STEPS: u32 = 6u;
+// The overhead cover averages the column above a point and four around it
+// this far off, so it follows the clouds of the sky a point sees rather
+// than the one cloud straight above it.
+const COVER_RADIUS: f32 = 800.0;
 
 // --- Noise -----------------------------------------------------------------
 
@@ -593,4 +614,65 @@ fn march(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation
         cloud_transmittance = mix(transmittance, 1.0, horizon);
     }
     textureStore(march_out, texel, vec4(cloud * view.exposure, cloud_transmittance));
+}
+
+// --- Shadows ---------------------------------------------------------------
+
+// Optical depth of the layer above ground point `q` (atmosphere space
+// `q_as`) along `dir`, which climbs with dir.y > 0, in `steps` midpoint
+// samples between the base and the top. The layer is flat this close.
+fn layer_depth(q: vec3<f32>, q_as: vec3<f32>, dir: vec3<f32>, steps: u32, detail: bool) -> f32 {
+    let r_q = length(q_as);
+    let t0 = max(params.inner_radius + params.bottom - r_q, 0.0) / dir.y;
+    let t1 = max(params.inner_radius + params.top - r_q, 0.0) / dir.y;
+    let dt = (t1 - t0) / f32(steps);
+    var tau = 0.0;
+    for (var i = 0u; i < steps; i++) {
+        let t = t0 + (f32(i) + 0.5) * dt;
+        let h = height_fraction(length(q_as + dir * t));
+        tau += cloud_density(q + dir * t, h, 0.0, detail).x * dt;
+    }
+    return tau;
+}
+
+// The cloud shadow map, over the ground (y = 0) around the camera: R the
+// sun's transmittance from the ground point through the layer (floored at
+// SHADOW_FLOOR, one with the sun down), G the cloud cover overhead, 0..1.
+// Texel `id` holds, of the ground points it stands for every
+// SHADOW_EXTENT, the one nearest the camera, so a reader finds a point by
+// wrapping its position. A reader above the ground first slides its point
+// down the sun's direction to y = 0 (with the same clamped elevation
+// as here), so the shadow of a cloud lands where the sun puts it.
+//
+// Each frame refreshes one texel of every 2x2 block, in turn: the clouds
+// drift a fraction of a texel in the four frames a texel waits.
+@compute @workgroup_size(8, 8)
+fn shadow(@builtin(global_invocation_id) id: vec3<u32>) {
+    let phase = params.frame % 4u;
+    let texel = id.xy * 2u + vec2(phase & 1u, phase >> 1u);
+    if any(texel >= vec2(SHADOW_SIZE)) {
+        return;
+    }
+    let texel_size = SHADOW_EXTENT / f32(SHADOW_SIZE);
+    let base = (vec2<f32>(texel) + 0.5) * texel_size;
+    let ground = base + SHADOW_EXTENT * round((params.camera.xz - base) / SHADOW_EXTENT);
+    let q = vec3(ground.x, 0.0, ground.y);
+    let q_as = (params.world_to_atmosphere * vec4(q, 1.0)).xyz;
+
+    var sun = 1.0;
+    if params.sun_dir.y > 0.0 {
+        let dir = normalize(vec3(params.sun_dir.x, max(params.sun_dir.y, 0.1), params.sun_dir.z));
+        sun = max(exp(-layer_depth(q, q_as, dir, SHADOW_STEPS, true)), SHADOW_FLOOR);
+    }
+
+    // Each column's cover is 1 - exp(-2 tau): a thin veil counts a little,
+    // any real cloud fully.
+    var cover = 0.0;
+    for (var k = 0; k < 5; k++) {
+        let angle = f32(k) * HALF_PI + 0.4;
+        let offset = select(vec3(cos(angle), 0.0, sin(angle)) * COVER_RADIUS, vec3(0.0), k == 4);
+        let tau = layer_depth(q + offset, q_as + offset, vec3(0.0, 1.0, 0.0), COVER_STEPS, false);
+        cover += (1.0 - exp(-2.0 * tau)) * 0.2;
+    }
+    textureStore(shadow_out, texel, vec4(sun, cover, 0.0, 1.0));
 }

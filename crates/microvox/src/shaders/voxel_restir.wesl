@@ -185,9 +185,11 @@ struct RestirParams {
     // pass walks.
     sample_base: u32,
     sample_total: u32,
-    _pad2: u32,
-    _pad3: u32,
-    _pad4: u32,
+    // The sun's xz offset per unit of height, sliding a point down to the
+    // cloud shadow map's ground, and one while that map holds clouds.
+    cloud_sun_x: f32,
+    cloud_sun_z: f32,
+    clouds: f32,
 }
 
 // The hot half of a light cache entry: the key every probe compares and

@@ -17,6 +17,13 @@
 //! LUT. The result is fogged with the atmosphere's aerial perspective and
 //! fades into the sky Bevy already drew beyond the aerial-view LUT's range.
 //!
+//! The first camera view also maps the clouds' shadow over the ground
+//! around it each frame, in compute ahead of the voxel lighting: the sun's
+//! transmittance through the layer and the cloud cover overhead, which the
+//! lighting, trace and glass shaders apply to the sun and the sky as they
+//! read them (never to what the light cache keeps, so a drifting shadow
+//! leaves no trail in it).
+//!
 //! One fullscreen pass then composites the march over the sky pixels after
 //! Bevy's sky pass, upsampling with a bilinear filter that skips texels the
 //! sky gate left unmarched, so cloud colour never bleeds onto voxel edges.
@@ -25,7 +32,7 @@
 //! march jitter is fresh every frame with no history, like the rest of the
 //! renderer's sampling.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bevy::asset::{embedded_asset, load_embedded_asset};
 use bevy::camera::{MainPassResolutionOverride, Viewport};
@@ -40,19 +47,19 @@ use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_resource::{
     AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
     BlendComponent, BlendFactor, BlendOperation, BlendState, BufferInitDescriptor, BufferUsages,
-    CachedComputePipelineId, CachedRenderPipelineId, ColorTargetState, ColorWrites,
+    CachedComputePipelineId, CachedRenderPipelineId, ColorTargetState, ColorWrites, ComputePass,
     ComputePassDescriptor, ComputePipelineDescriptor, Extent3d, FilterMode, FragmentState,
     PipelineCache, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType,
-    SamplerDescriptor, ShaderStages, ShaderType, StorageTextureAccess, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-    TextureViewDescriptor,
+    SamplerDescriptor, ShaderStages, ShaderType, StorageTextureAccess, TexelCopyBufferLayout,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureView, TextureViewDescriptor,
     binding_types::{
         sampler, texture_2d, texture_3d, texture_depth_2d, texture_storage_2d, texture_storage_3d,
         uniform_buffer, uniform_buffer_sized,
     },
     encase,
 };
-use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::texture::{CachedTexture, TextureCache};
 use bevy::render::view::{
     ExtractedView, ViewDepthStencilTexture, ViewTarget, ViewUniform, ViewUniformOffset,
@@ -183,12 +190,20 @@ struct CloudParams {
     viewport_size: UVec2,
     /// Unit wind direction on xz (zero in still air), for the downwind lean.
     wind_dir: Vec2,
+    /// World position of the view's camera, the shadow map's centre.
+    camera: Vec3,
 }
 
 /// Edge lengths of the baked noise textures, in texels.
 const SHAPE_SIZE: u32 = 128;
 const DETAIL_SIZE: u32 = 32;
 const WEATHER_SIZE: u32 = 512;
+/// The cloud shadow map's edge in texels; it spans `SHADOW_EXTENT` (in
+/// voxel_clouds.wesl and its readers) metres of ground.
+const SHADOW_SIZE: u32 = 512;
+/// Frames the shadow pass takes to refresh the whole map: one texel of
+/// every 2x2 block each frame.
+const SHADOW_PHASES: u32 = 4;
 /// The march output: cloud radiance (pre-exposed) and transmittance, or a
 /// negative alpha where the sky gate skipped the texel.
 const MARCH_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
@@ -200,11 +215,27 @@ pub(crate) struct CloudTextures {
     shape: TextureView,
     detail: TextureView,
     weather: TextureView,
+    /// The cloud shadow map (R sun transmittance, G overhead cover), wrapped
+    /// around the camera; read with `shadow_sampler`. Starts out cloudless.
+    pub(crate) shadow: TextureView,
+    /// Repeating bilinear sampler for the shadow map.
+    pub(crate) shadow_sampler: Sampler,
     /// The bake's storage views of the three textures; created with the
     /// first view's inputs, since the layout comes from the pipeline cache.
     bake_bind_group: Option<BindGroup>,
     /// Set once the bake dispatches have been recorded.
     baked: AtomicBool,
+    /// Shadow dispatches recorded since the clouds were last switched on:
+    /// until the map has been refreshed whole (`SHADOW_PHASES` of them) it
+    /// holds no clouds or stale ones, and readers are told to skip it.
+    shadow_frames: AtomicU32,
+}
+
+impl CloudTextures {
+    /// Whether the shadow map holds clouds the readers should apply.
+    pub(crate) fn shadow_ready(&self) -> bool {
+        self.shadow_frames.load(Ordering::Relaxed) >= SHADOW_PHASES
+    }
 }
 
 #[derive(Resource)]
@@ -215,7 +246,10 @@ pub(crate) struct CloudPipelines {
     bake_layout: BindGroupLayoutDescriptor,
     /// The march texture and the view's depth, read by the composite.
     composite_layout: BindGroupLayoutDescriptor,
+    /// The parameters, the noise and the shadow map's storage view.
+    shadow_layout: BindGroupLayoutDescriptor,
     march: CachedComputePipelineId,
+    shadow: CachedComputePipelineId,
     bake_shape: CachedComputePipelineId,
     bake_detail: CachedComputePipelineId,
     bake_weather: CachedComputePipelineId,
@@ -230,6 +264,7 @@ fn init_cloud_pipelines(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
     pipeline_cache: Res<PipelineCache>,
 ) {
     // Binding numbers match the declarations in voxel_clouds.wesl; the
@@ -278,6 +313,23 @@ fn init_cloud_pipelines(
             ),
         ),
     );
+    let shadow_layout = BindGroupLayoutDescriptor::new(
+        "microvox_cloud_shadow_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::COMPUTE,
+            (
+                (1, uniform_buffer_sized(false, None)),
+                (7, texture_3d(TextureSampleType::Float { filterable: true })),
+                (8, texture_3d(TextureSampleType::Float { filterable: true })),
+                (9, texture_2d(TextureSampleType::Float { filterable: true })),
+                (10, sampler(SamplerBindingType::Filtering)),
+                (
+                    23,
+                    texture_storage_2d(TextureFormat::Rgba8Unorm, StorageTextureAccess::WriteOnly),
+                ),
+            ),
+        ),
+    );
     let composite_layout = BindGroupLayoutDescriptor::new(
         "microvox_cloud_composite_layout",
         &BindGroupLayoutEntries::sequential(
@@ -302,6 +354,7 @@ fn init_cloud_pipelines(
         })
     };
     let march = compute("microvox_cloud_march", &march_layout, "march".into());
+    let shadow = compute("microvox_cloud_shadow", &shadow_layout, "shadow".into());
     let bake_shape = compute(
         "microvox_cloud_bake_shape",
         &bake_layout,
@@ -340,7 +393,46 @@ fn init_cloud_pipelines(
             })
             .create_view(&TextureViewDescriptor::default())
     };
+    // Filled with no clouds (full sun, no cover) so frames before the first
+    // shadow dispatch, and a renderer without clouds, read clear skies.
+    let shadow_texture = render_device.create_texture(&TextureDescriptor {
+        label: Some("microvox_cloud_shadow"),
+        size: Extent3d {
+            width: SHADOW_SIZE,
+            height: SHADOW_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::STORAGE_BINDING
+            | TextureUsages::TEXTURE_BINDING
+            | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    render_queue.write_texture(
+        shadow_texture.as_image_copy(),
+        &[255, 0, 255, 255].repeat((SHADOW_SIZE * SHADOW_SIZE) as usize),
+        TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(SHADOW_SIZE * 4),
+            rows_per_image: None,
+        },
+        shadow_texture.size(),
+    );
+    let shadow_sampler = render_device.create_sampler(&SamplerDescriptor {
+        label: Some("microvox_cloud_shadow_sampler"),
+        address_mode_u: AddressMode::Repeat,
+        address_mode_v: AddressMode::Repeat,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        ..default()
+    });
     commands.insert_resource(CloudTextures {
+        shadow: shadow_texture.create_view(&TextureViewDescriptor::default()),
+        shadow_sampler,
+        shadow_frames: AtomicU32::new(0),
         shape: noise_texture("microvox_cloud_shape", SHAPE_SIZE, TextureDimension::D3),
         detail: noise_texture("microvox_cloud_detail", DETAIL_SIZE, TextureDimension::D3),
         weather: noise_texture("microvox_cloud_weather", WEATHER_SIZE, TextureDimension::D2),
@@ -360,7 +452,9 @@ fn init_cloud_pipelines(
         march_layout,
         bake_layout,
         composite_layout,
+        shadow_layout,
         march,
+        shadow,
         bake_shape,
         bake_detail,
         bake_weather,
@@ -378,6 +472,8 @@ pub(crate) struct CloudViewInputs {
     march_bind_group: BindGroup,
     composite_bind_group: BindGroup,
     composite: CachedRenderPipelineId,
+    /// The shadow pass's inputs, on the one view that maps the shadow.
+    shadow_bind_group: Option<BindGroup>,
 }
 
 type CloudViewQuery = (
@@ -413,7 +509,12 @@ fn prepare_cloud_inputs(
     mut frame: Local<u32>,
 ) {
     *frame = frame.wrapping_add(1);
+    if !lighting.clouds {
+        textures.shadow_frames.store(0, Ordering::Relaxed);
+    }
     let view_binding = view_uniforms.uniforms.binding();
+    // The first view that draws clouds maps their shadow, for every view.
+    let mut shadow_mapped = false;
     for (entity, view, camera, target, depth, atmosphere_textures, atmosphere, settings) in &views {
         let orthographic = view.clip_from_view.w_axis.w == 1.0;
         let (
@@ -536,6 +637,7 @@ fn prepare_cloud_inputs(
             aerial_view_lut_max_distance: settings.aerial_view_lut_max_distance,
             viewport_size: size,
             wind_dir: clouds.wind.normalize_or_zero(),
+            camera: view.world_from_view.translation(),
         };
         let mut bytes = encase::UniformBuffer::new(Vec::<u8>::new());
         bytes
@@ -570,11 +672,27 @@ fn prepare_cloud_inputs(
             &pipeline_cache.get_bind_group_layout(&pipelines.composite_layout),
             &BindGroupEntries::sequential((&march.default_view, depth_view)),
         );
+        let shadow_bind_group = (!shadow_mapped).then(|| {
+            render_device.create_bind_group(
+                "microvox_cloud_shadow",
+                &pipeline_cache.get_bind_group_layout(&pipelines.shadow_layout),
+                &BindGroupEntries::with_indices((
+                    (1, params_buffer.as_entire_binding()),
+                    (7, &textures.shape),
+                    (8, &textures.detail),
+                    (9, &textures.weather),
+                    (10, &pipelines.noise_sampler),
+                    (23, &textures.shadow),
+                )),
+            )
+        });
+        shadow_mapped = true;
         commands.entity(entity).insert(CloudViewInputs {
             march,
             march_bind_group,
             composite_bind_group,
             composite,
+            shadow_bind_group,
         });
     }
 }
@@ -588,7 +706,75 @@ type CloudDrawQuery = (
     Option<&'static MainPassResolutionOverride>,
 );
 
-/// Marches the cloud layer at low resolution (baking the noise first, once)
+/// Records the noise bake into `compute` unless it already ran; false
+/// while its pipelines are still compiling (nothing to sample yet).
+fn bake_noise(
+    compute: &mut ComputePass,
+    pipeline_cache: &PipelineCache,
+    pipelines: &CloudPipelines,
+    textures: &CloudTextures,
+) -> bool {
+    if textures.baked.load(Ordering::Relaxed) {
+        return true;
+    }
+    let (Some(shape), Some(detail), Some(weather), Some(bind_group)) = (
+        pipeline_cache.get_compute_pipeline(pipelines.bake_shape),
+        pipeline_cache.get_compute_pipeline(pipelines.bake_detail),
+        pipeline_cache.get_compute_pipeline(pipelines.bake_weather),
+        &textures.bake_bind_group,
+    ) else {
+        return false;
+    };
+    compute.set_bind_group(0, bind_group, &[]);
+    compute.set_pipeline(shape);
+    compute.dispatch_workgroups(SHAPE_SIZE / 4, SHAPE_SIZE / 4, SHAPE_SIZE / 4);
+    compute.set_pipeline(detail);
+    compute.dispatch_workgroups(DETAIL_SIZE / 4, DETAIL_SIZE / 4, DETAIL_SIZE / 4);
+    compute.set_pipeline(weather);
+    compute.dispatch_workgroups(WEATHER_SIZE / 8, WEATHER_SIZE / 8, 1);
+    textures.baked.store(true, Ordering::Relaxed);
+    true
+}
+
+/// Maps the clouds' shadow over the ground around the camera (baking the
+/// noise first, once), on the one view that carries the shadow inputs.
+/// Compute only: it touches neither the colour nor the depth target.
+pub(crate) fn draw_voxel_cloud_shadow(
+    view: ViewQuery<&CloudViewInputs, Without<VoxelLightingView>>,
+    mut render_context: RenderContext,
+    pipeline_cache: Res<PipelineCache>,
+    pipelines: Res<CloudPipelines>,
+    textures: Res<CloudTextures>,
+) {
+    let inputs = view.into_inner();
+    let (Some(bind_group), Some(shadow)) = (
+        &inputs.shadow_bind_group,
+        pipeline_cache.get_compute_pipeline(pipelines.shadow),
+    ) else {
+        return;
+    };
+    let diagnostics = render_context.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let mut compute = render_context
+        .command_encoder()
+        .begin_compute_pass(&ComputePassDescriptor {
+            label: Some("microvox_cloud_shadow_pass"),
+            timestamp_writes: None,
+        });
+    let span = diagnostics.pass_span(&mut compute, "microvox_cloud_shadow_pass");
+    if bake_noise(&mut compute, &pipeline_cache, &pipelines, &textures) {
+        compute.set_pipeline(shadow);
+        compute.set_bind_group(0, bind_group, &[]);
+        // One texel of each 2x2 block per frame.
+        compute.dispatch_workgroups(SHADOW_SIZE / 16, SHADOW_SIZE / 16, 1);
+        if !textures.shadow_ready() {
+            textures.shadow_frames.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    span.end(&mut compute);
+}
+
+/// Marches the cloud layer at low resolution/// Marches the cloud layer at low resolution (baking the noise first, once)
 /// and composites it over the sky pixels of the view's colour target.
 pub(crate) fn draw_voxel_clouds(
     view: ViewQuery<CloudDrawQuery, Without<VoxelLightingView>>,
@@ -604,26 +790,10 @@ pub(crate) fn draw_voxel_clouds(
     ) else {
         return;
     };
-    let bake = if textures.baked.load(Ordering::Relaxed) {
-        None
-    } else {
-        match (
-            pipeline_cache.get_compute_pipeline(pipelines.bake_shape),
-            pipeline_cache.get_compute_pipeline(pipelines.bake_detail),
-            pipeline_cache.get_compute_pipeline(pipelines.bake_weather),
-            &textures.bake_bind_group,
-        ) {
-            (Some(shape), Some(detail), Some(weather), Some(bind_group)) => {
-                Some((shape, detail, weather, bind_group))
-            }
-            // Nothing to march through until the noise exists.
-            _ => return,
-        }
-    };
     let diagnostics = render_context.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let size = inputs.march.texture.size();
-    {
+    let marched = {
         let mut compute =
             render_context
                 .command_encoder()
@@ -632,20 +802,18 @@ pub(crate) fn draw_voxel_clouds(
                     timestamp_writes: None,
                 });
         let span = diagnostics.pass_span(&mut compute, "microvox_cloud_pass");
-        if let Some((shape, detail, weather, bind_group)) = bake {
-            compute.set_bind_group(0, bind_group, &[]);
-            compute.set_pipeline(shape);
-            compute.dispatch_workgroups(SHAPE_SIZE / 4, SHAPE_SIZE / 4, SHAPE_SIZE / 4);
-            compute.set_pipeline(detail);
-            compute.dispatch_workgroups(DETAIL_SIZE / 4, DETAIL_SIZE / 4, DETAIL_SIZE / 4);
-            compute.set_pipeline(weather);
-            compute.dispatch_workgroups(WEATHER_SIZE / 8, WEATHER_SIZE / 8, 1);
-            textures.baked.store(true, Ordering::Relaxed);
+        // Nothing to march through until the noise exists.
+        let baked = bake_noise(&mut compute, &pipeline_cache, &pipelines, &textures);
+        if baked {
+            compute.set_pipeline(march);
+            compute.set_bind_group(0, &inputs.march_bind_group, &[view_offset.offset]);
+            compute.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
         }
-        compute.set_pipeline(march);
-        compute.set_bind_group(0, &inputs.march_bind_group, &[view_offset.offset]);
-        compute.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
         span.end(&mut compute);
+        baked
+    };
+    if !marched {
+        return;
     }
     let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("microvox_cloud_composite"),
