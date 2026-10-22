@@ -10,7 +10,12 @@
 //! Each camera view marches the layer in one compute dispatch at a fraction
 //! of its resolution ([`VoxelClouds::scale`]), only where some pixel of a
 //! texel's block shows the sky, so views full of voxels cost almost
-//! nothing. A sample is lit by the sun through a short cone of optical depth
+//! nothing. Steps grow with distance and stretch so every ray reaches the
+//! far side of the layer, and each reads the noise from the textures' mip
+//! chains averaged over the stretch it stands for, so a long step never
+//! makes a scrap of cloud opaque: that is what showed as speckle in the
+//! distance and popped as the camera moved. A sample is lit by the sun
+//! through a short cone of optical depth
 //! taps, with the sun's colour at the sample read from the atmosphere's
 //! transmittance LUT (so undersides glow pink after the ground's sun has set,
 //! and nothing is lit at night), plus a sky ambient read from the sky-view
@@ -30,9 +35,9 @@
 //! Bevy's sky pass, upsampling with a bilinear filter that skips texels the
 //! sky gate left unmarched, so cloud colour never bleeds onto voxel edges.
 //! Every march texel is written each frame (unmarched ones flagged), so the
-//! march texture is never cleared and adds no render pass of its own. The
-//! march jitter is fresh every frame with no history, like the rest of the
-//! renderer's sampling.
+//! march texture is never cleared and adds no render pass of its own. There
+//! is no history: the step jitter is fresh every frame, and kept small by
+//! the fine, averaged steps.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -51,10 +56,10 @@ use bevy::render::render_resource::{
     BlendComponent, BlendFactor, BlendOperation, BlendState, BufferInitDescriptor, BufferUsages,
     CachedComputePipelineId, CachedRenderPipelineId, ColorTargetState, ColorWrites, ComputePass,
     ComputePassDescriptor, ComputePipelineDescriptor, Extent3d, FilterMode, FragmentState,
-    PipelineCache, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType,
-    SamplerDescriptor, ShaderStages, ShaderType, StorageTextureAccess, TexelCopyBufferLayout,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-    TextureView, TextureViewDescriptor,
+    MipmapFilterMode, PipelineCache, RenderPassDescriptor, RenderPipelineDescriptor, Sampler,
+    SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, StorageTextureAccess,
+    TexelCopyBufferLayout, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
+    TextureUsages, TextureView, TextureViewDescriptor,
     binding_types::{
         sampler, texture_2d, texture_3d, texture_depth_2d, texture_storage_2d, texture_storage_3d,
         uniform_buffer, uniform_buffer_sized,
@@ -219,13 +224,24 @@ const PANORAMA_SIZE: UVec2 = UVec2::new(256, 64);
 /// the same, not exposed.
 const MARCH_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
+/// One of the noise textures, with a mip chain so a march step can read the
+/// density averaged over the stretch of ray it stands for.
+struct NoiseTexture {
+    /// All levels, for sampling.
+    view: TextureView,
+    /// One view per level, for the bake and the downsampling to write.
+    levels: Vec<TextureView>,
+    size: u32,
+    dimension: TextureDimension,
+}
+
 /// The noise the cloud density is built from. Baked once by the first
 /// cloud pass that runs, then only sampled.
 #[derive(Resource)]
 pub(crate) struct CloudTextures {
-    shape: TextureView,
-    detail: TextureView,
-    weather: TextureView,
+    shape: NoiseTexture,
+    detail: NoiseTexture,
+    weather: NoiseTexture,
     /// The cloud shadow map (R sun transmittance, G overhead cover), wrapped
     /// around the camera; read with `shadow_sampler`. Starts out cloudless.
     pub(crate) shadow: TextureView,
@@ -240,6 +256,10 @@ pub(crate) struct CloudTextures {
     /// The bake's storage views of the three textures; created with the
     /// first view's inputs, since the layout comes from the pipeline cache.
     bake_bind_group: Option<BindGroup>,
+    /// Each level after the first of each noise texture, filtered from the
+    /// one before: the bind group and the workgroups of its dispatch, and
+    /// whether the texture is 3D. Created with `bake_bind_group`.
+    mip_bind_groups: Vec<(BindGroup, UVec3, bool)>,
     /// Set once the bake dispatches have been recorded.
     baked: AtomicBool,
     /// Shadow dispatches recorded since the clouds were last switched on:
@@ -272,6 +292,11 @@ pub(crate) struct CloudPipelines {
     bake_shape: CachedComputePipelineId,
     bake_detail: CachedComputePipelineId,
     bake_weather: CachedComputePipelineId,
+    /// A level of a 3D and a 2D noise texture in, the next one out.
+    mip_3d_layout: BindGroupLayoutDescriptor,
+    mip_2d_layout: BindGroupLayoutDescriptor,
+    mip_3d: CachedComputePipelineId,
+    mip_2d: CachedComputePipelineId,
     composite_shader: Handle<Shader>,
     /// Composite pipelines by colour target format.
     composite: HashMap<TextureFormat, CachedRenderPipelineId>,
@@ -332,6 +357,38 @@ fn init_cloud_pipelines(
                 ),
                 (
                     22,
+                    texture_storage_2d(TextureFormat::Rgba8Unorm, StorageTextureAccess::WriteOnly),
+                ),
+            ),
+        ),
+    );
+    let mip_3d_layout = BindGroupLayoutDescriptor::new(
+        "microvox_cloud_mip_3d_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::COMPUTE,
+            (
+                (
+                    25,
+                    texture_3d(TextureSampleType::Float { filterable: false }),
+                ),
+                (
+                    26,
+                    texture_storage_3d(TextureFormat::Rgba8Unorm, StorageTextureAccess::WriteOnly),
+                ),
+            ),
+        ),
+    );
+    let mip_2d_layout = BindGroupLayoutDescriptor::new(
+        "microvox_cloud_mip_2d_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::COMPUTE,
+            (
+                (
+                    27,
+                    texture_2d(TextureSampleType::Float { filterable: false }),
+                ),
+                (
+                    28,
                     texture_storage_2d(TextureFormat::Rgba8Unorm, StorageTextureAccess::WriteOnly),
                 ),
             ),
@@ -402,28 +459,43 @@ fn init_cloud_pipelines(
         &bake_layout,
         "bake_weather".into(),
     );
+    let mip_3d = compute("microvox_cloud_mip_3d", &mip_3d_layout, "mip_3d".into());
+    let mip_2d = compute("microvox_cloud_mip_2d", &mip_2d_layout, "mip_2d".into());
 
     let noise_texture = |label, size: u32, dimension| {
-        render_device
-            .create_texture(&TextureDescriptor {
-                label: Some(label),
-                size: Extent3d {
-                    width: size,
-                    height: size,
-                    depth_or_array_layers: if dimension == TextureDimension::D3 {
-                        size
-                    } else {
-                        1
-                    },
+        let mip_level_count = size.ilog2() + 1;
+        let texture = render_device.create_texture(&TextureDescriptor {
+            label: Some(label),
+            size: Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: if dimension == TextureDimension::D3 {
+                    size
+                } else {
+                    1
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension,
-                format: TextureFormat::Rgba8Unorm,
-                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&TextureViewDescriptor::default())
+            },
+            mip_level_count,
+            sample_count: 1,
+            dimension,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        NoiseTexture {
+            view: texture.create_view(&TextureViewDescriptor::default()),
+            levels: (0..mip_level_count)
+                .map(|level| {
+                    texture.create_view(&TextureViewDescriptor {
+                        base_mip_level: level,
+                        mip_level_count: Some(1),
+                        ..default()
+                    })
+                })
+                .collect(),
+            size,
+            dimension,
+        }
     };
     // Filled with no clouds (full sun, no cover) so frames before the first
     // shadow dispatch, and a renderer without clouds, read clear skies.
@@ -509,6 +581,7 @@ fn init_cloud_pipelines(
         detail: noise_texture("microvox_cloud_detail", DETAIL_SIZE, TextureDimension::D3),
         weather: noise_texture("microvox_cloud_weather", WEATHER_SIZE, TextureDimension::D2),
         bake_bind_group: None,
+        mip_bind_groups: Vec::new(),
         baked: AtomicBool::new(false),
     });
     let noise_sampler = render_device.create_sampler(&SamplerDescriptor {
@@ -518,6 +591,7 @@ fn init_cloud_pipelines(
         address_mode_w: AddressMode::Repeat,
         mag_filter: FilterMode::Linear,
         min_filter: FilterMode::Linear,
+        mipmap_filter: MipmapFilterMode::Linear,
         ..default()
     });
     commands.insert_resource(CloudPipelines {
@@ -531,6 +605,10 @@ fn init_cloud_pipelines(
         bake_shape,
         bake_detail,
         bake_weather,
+        mip_3d_layout,
+        mip_2d_layout,
+        mip_3d,
+        mip_2d,
         composite_shader,
         composite: HashMap::default(),
         noise_sampler,
@@ -620,11 +698,38 @@ fn prepare_cloud_inputs(
                 "microvox_cloud_bake",
                 &pipeline_cache.get_bind_group_layout(&pipelines.bake_layout),
                 &BindGroupEntries::with_indices((
-                    (20, &textures.shape),
-                    (21, &textures.detail),
-                    (22, &textures.weather),
+                    (20, &textures.shape.levels[0]),
+                    (21, &textures.detail.levels[0]),
+                    (22, &textures.weather.levels[0]),
                 )),
             ));
+            let mut mip_bind_groups = Vec::new();
+            for noise in [&textures.shape, &textures.detail, &textures.weather] {
+                let d3 = noise.dimension == TextureDimension::D3;
+                for level in 1..noise.levels.len() {
+                    let (layout, entries) = if d3 {
+                        (&pipelines.mip_3d_layout, (25, 26))
+                    } else {
+                        (&pipelines.mip_2d_layout, (27, 28))
+                    };
+                    let bind_group = render_device.create_bind_group(
+                        "microvox_cloud_mip",
+                        &pipeline_cache.get_bind_group_layout(layout),
+                        &BindGroupEntries::with_indices((
+                            (entries.0, &noise.levels[level - 1]),
+                            (entries.1, &noise.levels[level]),
+                        )),
+                    );
+                    let size = (noise.size >> level).div_ceil(4);
+                    let workgroups = if d3 {
+                        UVec3::splat(size)
+                    } else {
+                        UVec3::new(size, size, 1)
+                    };
+                    mip_bind_groups.push((bind_group, workgroups, d3));
+                }
+            }
+            textures.mip_bind_groups = mip_bind_groups;
         }
         let format = target.main_texture_format();
         let composite_layout = pipelines.composite_layout.clone();
@@ -735,9 +840,9 @@ fn prepare_cloud_inputs(
                 (4, &atmosphere_textures.sky_view_lut.default_view),
                 (5, &**atmosphere_sampler),
                 (6, depth_view),
-                (7, &textures.shape),
-                (8, &textures.detail),
-                (9, &textures.weather),
+                (7, &textures.shape.view),
+                (8, &textures.detail.view),
+                (9, &textures.weather.view),
                 (10, &pipelines.noise_sampler),
                 (11, &march.default_view),
             )),
@@ -756,9 +861,9 @@ fn prepare_cloud_inputs(
                     (2, &atmosphere_textures.transmittance_lut.default_view),
                     (4, &atmosphere_textures.sky_view_lut.default_view),
                     (5, &**atmosphere_sampler),
-                    (7, &textures.shape),
-                    (8, &textures.detail),
-                    (9, &textures.weather),
+                    (7, &textures.shape.view),
+                    (8, &textures.detail.view),
+                    (9, &textures.weather.view),
                     (10, &pipelines.noise_sampler),
                     (23, &textures.shadow),
                     (24, &textures.panorama),
@@ -802,10 +907,12 @@ fn bake_noise(
     if textures.baked.load(Ordering::Relaxed) {
         return true;
     }
-    let (Some(shape), Some(detail), Some(weather), Some(bind_group)) = (
+    let (Some(shape), Some(detail), Some(weather), Some(mip_3d), Some(mip_2d), Some(bind_group)) = (
         pipeline_cache.get_compute_pipeline(pipelines.bake_shape),
         pipeline_cache.get_compute_pipeline(pipelines.bake_detail),
         pipeline_cache.get_compute_pipeline(pipelines.bake_weather),
+        pipeline_cache.get_compute_pipeline(pipelines.mip_3d),
+        pipeline_cache.get_compute_pipeline(pipelines.mip_2d),
         &textures.bake_bind_group,
     ) else {
         return false;
@@ -817,6 +924,12 @@ fn bake_noise(
     compute.dispatch_workgroups(DETAIL_SIZE / 4, DETAIL_SIZE / 4, DETAIL_SIZE / 4);
     compute.set_pipeline(weather);
     compute.dispatch_workgroups(WEATHER_SIZE / 8, WEATHER_SIZE / 8, 1);
+    // The mip chains, each level from the one before, in order.
+    for (bind_group, workgroups, d3) in &textures.mip_bind_groups {
+        compute.set_pipeline(if *d3 { mip_3d } else { mip_2d });
+        compute.set_bind_group(0, bind_group, &[]);
+        compute.dispatch_workgroups(workgroups.x, workgroups.y, workgroups.z);
+    }
     textures.baked.store(true, Ordering::Relaxed);
     true
 }
