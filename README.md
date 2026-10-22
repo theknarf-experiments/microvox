@@ -22,6 +22,10 @@ button. The gun fires small hitscan cuts while held; TNT throws once per click,
 falls and bounces in Box3D, then explodes after two seconds. F1/F2/F3 toggle
 shadows, sky light and bloom. Edits last for the current session.
 
+Imported scenes also detach small disconnected pieces near damage: sever a lamp's
+connection to its surroundings and the remaining lamp falls as a Box3D body.
+Existing disconnected decoration stays in place until nearby geometry is edited.
+
 ## Destruction lab
 
 ```sh
@@ -46,16 +50,20 @@ Detached pieces preserve surviving voxels and palette colours, fall and rotate
 as independent Box3D bodies, and can be shot apart again. Mass follows voxel
 volume and density; exact compound cuboids preserve holes and concave shapes.
 
-`StructuralSupport` is opt-in per volume. Six-face connectivity to the model's
-bottom anchor layer determines support, including across storage-chunk boundaries.
+`StructuralSupport` is opt-in and configurable per volume. Its default checks the entire
+model for six-face connectivity to the bottom anchor layer, including across
+storage-chunk boundaries; the lab uses this for full structural collapse.
+`StructuralSupport::after_damage(limit)` checks around edited bricks instead,
+without analysing an entire imported scene on every shot. The example applies
+this to all imported models with a 32,768-voxel limit per disconnected piece.
+Larger pieces stay static, as do pieces touching the bottom anchor layer.
 This is a connectivity model; material strength, bending/stress, impact fracture
-and support shared between separate volumes are future work. The bistro remains
-editable terrain without automatic structural analysis.
+and support shared between separate volumes are future work.
 
 `VoxelDebris` drives root entities with unit scale from Box3D. Moving volumes use
 `VoxelObject` meshes with opaque vertex colours through Bevy's PBR renderer so
 translation and rotation are continuous. Static terrain keeps the mesh-shader
-pipeline. Moving objects cast native shadow maps in the lab; voxel ray-traced
+pipeline. Moving objects cast native shadow maps in every scene; voxel ray-traced
 lighting still samples the static grid.
 
 All occupied voxels, including glass, are solid. Collision uses the full voxel
@@ -135,4 +143,5 @@ shot, charge and explosion counts, and the last blast position.
 cargo test --workspace --all-targets
 cargo test -p microvox --features physics walks_bistro_street -- --ignored --nocapture
 cargo test --workspace bistro_carve_updates_render_and_collision_locally -- --ignored --nocapture
+cargo test --workspace bistro_gun_detaches_street_lamp -- --ignored --nocapture
 ```

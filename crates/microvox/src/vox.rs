@@ -84,6 +84,30 @@ impl VoxModel {
         self.generation
     }
 
+    /// Edited 8³ bricks, including bricks whose last voxel was removed.
+    #[cfg(feature = "physics")]
+    pub(crate) fn edited_bricks_since(&self, revision: u64) -> impl Iterator<Item = IVec3> + '_ {
+        self.edits
+            .iter()
+            .filter(move |(_, changed)| **changed > revision)
+            .map(|(&brick, _)| brick)
+    }
+
+    /// Move a connected fragment into a cropped sparse model.
+    #[cfg(feature = "physics")]
+    pub(crate) fn take_fragment(&mut self, cells: &[IVec3], origin: IVec3) -> Self {
+        let mut builder = Builder::default();
+        for &p in cells {
+            builder.set(p - origin, self.get(p));
+            self.set(p, 0);
+        }
+        builder.finish(
+            self.palette.clone(),
+            self.transmittance.clone(),
+            self.glass_start,
+        )
+    }
+
     /// Change one cell inside the model's fixed bounds. Empty blocks are freed.
     /// Returns false outside the grid or when the value already matches.
     pub fn set(&mut self, pos: IVec3, value: u8) -> bool {

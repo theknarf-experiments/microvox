@@ -3020,7 +3020,9 @@ mod tests {
     #[test]
     #[ignore = "requires assets/scenes/bistro.vox; run explicitly after scenes:voxelize"]
     fn bistro_carve_updates_render_and_collision_locally() {
-        use crate::physics::{VoxelCollider, VoxelPhysics, VoxelPhysicsPlugin, box3d, to_box3d};
+        use crate::physics::{
+            StructuralSupport, VoxelCollider, VoxelPhysics, VoxelPhysicsPlugin, box3d, to_box3d,
+        };
         use bevy::asset::AssetApp;
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3037,8 +3039,11 @@ mod tests {
             .world_mut()
             .resource_mut::<Assets<VoxModel>>()
             .add(model);
-        app.world_mut()
-            .spawn((VoxelVolume::new(handle.clone()), VoxelCollider));
+        app.world_mut().spawn((
+            VoxelVolume::new(handle.clone()),
+            VoxelCollider,
+            StructuralSupport::after_damage(32_768),
+        ));
         app.update();
         let eye = Vec3::new(82.0, 6.715, 88.0);
         let direction = Vec3::NEG_X;

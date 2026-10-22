@@ -106,7 +106,9 @@ use microvox::{
     VoxelWorld, start_recording, stop_recording,
 };
 
-use microvox::physics::{VoxelCollider, VoxelPhysics, VoxelPhysicsPlugin, box3d, to_box3d};
+use microvox::physics::{
+    StructuralSupport, VoxelCollider, VoxelPhysics, VoxelPhysicsPlugin, box3d, to_box3d,
+};
 use player::{Player, PlayerPlugin};
 
 /// The workspace `assets/` directory, resolved at compile time so the binary
@@ -462,6 +464,7 @@ fn setup(
                 commands.spawn((
                     VoxelVolume::new(asset_server.load(*path)),
                     VoxelCollider,
+                    StructuralSupport::after_damage(32_768),
                     Transform::from_xyz(*x, 0.0, 0.0),
                     Name::new(*path),
                 ));
@@ -471,6 +474,7 @@ fn setup(
             let mut volume = commands.spawn((
                 VoxelVolume::new(asset_server.load(path.clone())),
                 VoxelCollider,
+                StructuralSupport::after_damage(32_768),
                 Transform::from_xyz(0.0, 0.0, 0.0),
                 Name::new(path.clone()),
             ));
@@ -508,12 +512,12 @@ fn setup(
             scattering_mediums.add(ScatteringMedium::earth(256, 256)),
         ));
     }
-    // Sun shadows are traced per pixel through the voxel world, so the light
-    // itself casts no shadow maps. The day cycle places it.
+    // Static voxel shadows are ray traced. Moving debris uses native shadow
+    // maps in every scene. The day cycle places the sun.
     commands.spawn((
         DirectionalLight {
             illuminance: lux::RAW_SUNLIGHT,
-            shadow_maps_enabled: matches!(&*scene, Scene::DestructionLab) && options.shadows,
+            shadow_maps_enabled: options.shadows,
             ..default()
         },
         SunDisk::EARTH,
@@ -724,21 +728,18 @@ fn toggle_recording(world: &mut World) {
 /// The cameras a player looks through (not the renderer's lighting views).
 type PlayerCameras = (With<Camera3d>, Without<VoxelLightingView>);
 
-/// Number keys flip the expensive parts of the frame on and off.
+/// Function keys flip the expensive parts of the frame on and off.
 fn handle_toggles(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
     mut lighting: ResMut<VoxelLighting>,
-    scene: Res<Scene>,
     mut sun: Query<&mut DirectionalLight>,
     cameras: Query<(Entity, Has<StaticSkyLight>, Has<Bloom>), PlayerCameras>,
 ) {
     if keys.just_pressed(KeyCode::F1) {
         lighting.sun_shadows = !lighting.sun_shadows;
-        if matches!(&*scene, Scene::DestructionLab) {
-            for mut light in &mut sun {
-                light.shadow_maps_enabled = lighting.sun_shadows;
-            }
+        for mut light in &mut sun {
+            light.shadow_maps_enabled = lighting.sun_shadows;
         }
     }
     if keys.just_pressed(KeyCode::F2) {

@@ -61,6 +61,259 @@ fn cuboids_preserve_concave_geometry_and_cell_count() {
 }
 
 #[test]
+fn imported_hanging_object_detaches_after_gun_damage_with_shared_model() {
+    let mut app = app();
+    let mut model = VoxModel::from_dense(UVec3::new(100, 42, 5), &[0; 21_000], vec![]);
+    for y in 0..40 {
+        model.set(IVec3::new(0, y, 2), 1);
+    }
+    for x in 0..33 {
+        model.set(IVec3::new(x, 39, 2), 1);
+    }
+    for y in 24..39 {
+        model.set(IVec3::new(32, y, 2), 1);
+    }
+    for x in 31..34 {
+        for y in 21..24 {
+            for z in 1..4 {
+                model.set(IVec3::new(x, y, z), 1);
+            }
+        }
+    }
+    // Imported assets may already contain floating/disconnected decoration.
+    model.set(IVec3::new(80, 30, 2), 1);
+    let original_count = model.voxel_count;
+    let handle = app
+        .world_mut()
+        .resource_mut::<Assets<VoxModel>>()
+        .add(model);
+    let pose = Transform::from_xyz(5.0, 2.0, -1.0);
+    let original = app
+        .world_mut()
+        .spawn((
+            VoxelVolume::new(handle.clone()),
+            VoxelCollider,
+            StructuralSupport::after_damage(128),
+            pose,
+        ))
+        .id();
+    app.world_mut().spawn((
+        VoxelVolume::new(handle.clone()),
+        VoxelCollider,
+        StructuralSupport::after_damage(128),
+        Transform::from_xyz(25.0, 2.0, -1.0),
+    ));
+    app.update();
+    assert!(detached(app.world_mut()).is_empty(), "no collapse on load");
+    let removed = shoot(
+        &mut app,
+        pose.transform_point(Vec3::new(3.25, 3.25, 4.0)),
+        Vec3::NEG_Z,
+    );
+    assert!(removed > 0);
+    let fragments = detached(app.world_mut());
+    assert_eq!(fragments.len(), 1, "the severed hanging object should fall");
+    assert_eq!(count(app.world_mut()) + removed, original_count * 2);
+    assert_eq!(
+        app.world()
+            .resource::<Assets<VoxModel>>()
+            .get(&handle)
+            .unwrap()
+            .voxel_count,
+        original_count,
+        "the other instance must remain intact"
+    );
+    let edited_handle = &app.world().get::<VoxelVolume>(original).unwrap().model;
+    assert_ne!(edited_handle.id(), handle.id());
+    assert_ne!(
+        app.world()
+            .resource::<Assets<VoxModel>>()
+            .get(edited_handle)
+            .unwrap()
+            .get(IVec3::new(80, 30, 2)),
+        0,
+        "untouched disconnected decoration should remain static"
+    );
+    let fragment = fragments[0];
+    assert!(
+        app.world()
+            .non_send::<VoxelPhysics>()
+            .dynamic_body(fragment)
+            .is_some()
+    );
+    let start = app.world().get::<Transform>(fragment).unwrap().translation;
+    for _ in 0..45 {
+        app.update();
+    }
+    assert!(
+        app.world()
+            .get::<Transform>(fragment)
+            .unwrap()
+            .translation
+            .y
+            < start.y - 0.3
+    );
+}
+
+#[test]
+fn damage_detachment_preserves_foundations_and_components_above_the_limit() {
+    let mut app = app();
+    let mut model = VoxModel::from_dense(UVec3::new(18, 12, 2), &[0; 432], vec![]);
+    for x in 0..11 {
+        model.set(IVec3::new(x, 10, 0), 1);
+    }
+    for x in 14..17 {
+        model.set(IVec3::new(x, 10, 0), 1);
+    }
+    for y in 0..11 {
+        model.set(IVec3::new(17, y, 1), 1);
+    }
+    model.set(IVec3::new(8, 8, 1), 1);
+    let handle = app
+        .world_mut()
+        .resource_mut::<Assets<VoxModel>>()
+        .add(model);
+    app.world_mut().spawn((
+        VoxelVolume::new(handle.clone()),
+        VoxelCollider,
+        StructuralSupport::after_damage(10),
+    ));
+    app.update();
+    assert!(detached(app.world_mut()).is_empty());
+    app.world_mut()
+        .resource_mut::<Assets<VoxModel>>()
+        .get_mut(&handle)
+        .unwrap()
+        .set(IVec3::new(8, 8, 1), 0);
+    app.update();
+    assert_eq!(detached(app.world_mut()).len(), 1);
+    let model = app
+        .world()
+        .resource::<Assets<VoxModel>>()
+        .get(&handle)
+        .unwrap();
+    assert_eq!(model.voxel_count, 22);
+    assert_ne!(
+        model.get(IVec3::new(0, 10, 0)),
+        0,
+        "large island stays static"
+    );
+    assert_ne!(
+        model.get(IVec3::new(17, 0, 1)),
+        0,
+        "foundation stays static"
+    );
+    assert_eq!(
+        model.get(IVec3::new(14, 10, 0)),
+        0,
+        "small island was released"
+    );
+}
+
+#[test]
+fn damage_detachment_checks_neighbours_of_an_emptied_storage_block() {
+    let mut app = app();
+    let mut model = VoxModel::from_dense(UVec3::new(65, 2, 1), &[0; 130], vec![]);
+    model.set(IVec3::new(31, 0, 0), 1);
+    for x in 31..65 {
+        model.set(IVec3::new(x, 1, 0), 1);
+    }
+    let handle = app
+        .world_mut()
+        .resource_mut::<Assets<VoxModel>>()
+        .add(model);
+    app.world_mut().spawn((
+        VoxelVolume::new(handle.clone()),
+        VoxelCollider,
+        StructuralSupport::after_damage(64),
+    ));
+    app.update();
+    {
+        let mut models = app.world_mut().resource_mut::<Assets<VoxModel>>();
+        let mut model = models.get_mut(&handle).unwrap();
+        for x in 32..64 {
+            model.set(IVec3::new(x, 1, 0), 0);
+        }
+        assert!(!model.block_coords().any(|p| p == IVec3::X));
+    }
+    app.update();
+    assert_eq!(detached(app.world_mut()).len(), 1);
+    assert_eq!(count(app.world_mut()), 3);
+}
+
+#[test]
+#[ignore = "requires assets/scenes/bistro.vox; run explicitly after scenes:voxelize"]
+fn bistro_gun_detaches_street_lamp() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/scenes/bistro.vox"
+    );
+    let model = VoxModel::from_dot_vox(&dot_vox::load(path).unwrap()).unwrap();
+    let before = model.voxel_count;
+    let mut app = app();
+    let handle = app
+        .world_mut()
+        .resource_mut::<Assets<VoxModel>>()
+        .add(model);
+    app.world_mut().spawn((
+        VoxelVolume::new(handle),
+        VoxelCollider,
+        StructuralSupport::after_damage(32_768),
+    ));
+    app.update();
+    assert_eq!(app.world().non_send::<VoxelPhysics>().dynamic_count(), 0);
+    let mut removed = 0;
+    for _ in 0..2 {
+        removed += shoot(
+            &mut app,
+            Vec3::new(82.0, 6.5, 88.0),
+            Vec3::new(-1.0, 0.0, 0.25),
+        );
+    }
+    assert!(removed > 0);
+    assert_eq!(count(app.world_mut()) + removed, before);
+    let fragments = detached(app.world_mut());
+    assert!(!fragments.is_empty(), "severed lamp remained static");
+    let lamp = fragments
+        .into_iter()
+        .max_by_key(|&e| {
+            let volume = app.world().get::<VoxelVolume>(e).unwrap();
+            app.world()
+                .resource::<Assets<VoxModel>>()
+                .get(&volume.model)
+                .unwrap()
+                .voxel_count
+        })
+        .unwrap();
+    let center = app
+        .world()
+        .non_send::<VoxelPhysics>()
+        .objects
+        .get(&lamp)
+        .unwrap()
+        .center;
+    let start = app
+        .world()
+        .get::<Transform>(lamp)
+        .unwrap()
+        .transform_point(center);
+    for _ in 0..90 {
+        app.update();
+    }
+    let end = app
+        .world()
+        .get::<Transform>(lamp)
+        .unwrap()
+        .transform_point(center);
+    assert!(
+        end.y < start.y - 0.3,
+        "lamp didn't fall: {start:?} -> {end:?}"
+    );
+    assert!(end.y > 4.0, "lamp fell through the bistro street: {end:?}");
+    eprintln!("Bistro lamp: removed {removed} cells; centre {start:?} -> {end:?}");
+}
+
+#[test]
 fn gun_severs_both_arch_supports_without_losing_surviving_voxels() {
     let mut app = app();
     lab::spawn(app.world_mut());
